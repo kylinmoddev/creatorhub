@@ -65,7 +65,7 @@ for (const name of packages) {
   // This upstream npm tarball omits its license; retain the upstream copy locally.
   if (!license && name === "react-remove-scroll-bar") license = await readFile("frontend/licenses/react-remove-scroll-bar.txt", "utf8");
   if (!license) throw new Error(`Missing license for bundled package ${name}`);
-  licenses.push(`${name}@${metadata.version}\n${"=".repeat(60)}\n${license}`);
+  licenses.push(`${name}@${metadata.version}\n${"=".repeat(60)}\n${license.replace(/\r\n/g, "\n")}`);
 }
 await writeFile("app/web/workbench-licenses.txt", licenses.join("\n\n"));
 // The bundle is committed: serving the UI needs no build toolchain at startup.

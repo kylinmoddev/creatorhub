@@ -5,7 +5,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 import asyncio
+import errno
 import json
+import shutil
 import uuid as _uuid
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
@@ -25,6 +27,8 @@ from app.platforms.twitter import validate_twitter_publish_files
 from app.platforms.youtube import validate_youtube_publish_files
 from app.platforms.xhs import has_creator_cookies
 from app.progress_hub import progress_hub, run_in_io_pool
+from app.publish_assets import REQUEUEABLE_STATUSES, publish_asset_revision
+from app.publish_visibility import facebook_visibility, validate_visibility, youtube_visibility
 from app.scheduling import utc_iso
 from app.services import login_sessions as login_sessions_service
 from app.services import metadata as metadata_service
@@ -45,15 +49,36 @@ def _write_chunk(handle, data: bytes) -> None:
 async def publish_upload(files: list[UploadFile] = File(...)):
     """上传图集/视频文件(异步流式写盘，不阻塞事件循环),返回本地路径列表。"""
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    available_bytes = shutil.disk_usage(UPLOAD_DIR).free
+    if sum(file.size or 0 for file in files) > available_bytes:
+        raise HTTPException(507, "磁盘空间不足，无法保存全部发布素材")
     saved = []
-    for f in files:
-        ext = Path(f.filename or "").suffix or ".bin"
-        name = f"{_uuid.uuid4().hex}{ext}"
-        dest = UPLOAD_DIR / name
-        with open(dest, "wb") as out:
-            while chunk := await f.read(1 << 20):
-                await run_in_io_pool(_write_chunk, out, chunk)
-        saved.append({"path": str(dest), "name": f.filename})
+    written = []
+    total = 0
+    completed = False
+    try:
+        for f in files:
+            ext = Path(f.filename or "").suffix or ".bin"
+            dest = UPLOAD_DIR / f"{_uuid.uuid4().hex}{ext}"
+            written.append(dest)
+            with dest.open("wb") as out:
+                while chunk := await f.read(1 << 20):
+                    total += len(chunk)
+                    if total > available_bytes:
+                        raise HTTPException(507, "磁盘空间不足，无法保存全部发布素材")
+                    await run_in_io_pool(_write_chunk, out, chunk)
+            if dest.stat().st_size == 0:
+                raise HTTPException(422, f"上传的媒体文件为空：{f.filename}")
+            saved.append({"path": str(dest), "name": f.filename})
+        completed = True
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise HTTPException(507, "磁盘空间不足，无法保存全部发布素材") from exc
+        raise
+    finally:
+        if not completed:
+            for path in written:
+                path.unlink(missing_ok=True)
     return {"files": saved}
 
 
@@ -285,18 +310,52 @@ def _publish_title_cap(platform: str) -> int:
     return {"douyin": 30, "shipinhao": 16, "bilibili": 80, "instagram": 2200, "twitter": 4000, "facebook": 5000, "youtube": 100}.get(str(platform or "").lower(), 20)
 
 
+def _validate_publish_visibility(platform: str, visibility: str) -> str:
+    try:
+        return validate_visibility(platform, visibility)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def _set_youtube_visibility(options: dict, visibility: str | None, default: str = "public") -> str:
+    try:
+        selected = youtube_visibility(options, visibility, default)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    options.pop("publish_as_private", None)
+    options["visibility"] = selected
+    return selected
+
+
+def _set_facebook_visibility(options: dict, visibility: str) -> str:
+    try:
+        selected = facebook_visibility(visibility, options)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    options["privacy"] = selected
+    return selected
+
+
+def _pin_publish_assets(task: PublishTask) -> None:
+    try:
+        task.asset_revision = publish_asset_revision(task)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 def _validate_non_xhs_publish_files(platform: str, media_type: str,
                                     media_paths: list[str]) -> list[str]:
     paths: list[str] = []
     for raw in media_paths:
         path = Path(raw)
-        if path.is_file():
-            try:
-                if path.stat().st_size <= 0:
-                    raise HTTPException(422, f"媒体文件为空，无法发布: {path.name}")
-            except OSError as exc:
-                raise HTTPException(400, f"无法读取媒体文件: {path.name}") from exc
-            paths.append(raw)
+        try:
+            if not path.is_file():
+                raise HTTPException(422, f"媒体文件不存在，无法发布: {path.name}")
+            if path.stat().st_size <= 0:
+                raise HTTPException(422, f"媒体文件为空，无法发布: {path.name}")
+        except OSError as exc:
+            raise HTTPException(400, f"无法读取媒体文件: {path.name}") from exc
+        paths.append(raw)
     if platform == "twitter":
         checked, tw_err = validate_twitter_publish_files(media_type, paths)
         if tw_err:
@@ -353,6 +412,7 @@ async def add_publish(body: PublishIn, request: Request = None):
             save_as_draft = bool(body.save_as_draft)
             bili_opts = dict(body.bili_options or {})
             yt_opts = dict(body.yt_options or {})
+            fb_opts = dict(body.fb_options or {})
             cover_path = _resolve_task_cover_path(
                 acc.platform, body.cover_path, bili_opts, yt_opts
             )
@@ -385,8 +445,13 @@ async def add_publish(body: PublishIn, request: Request = None):
                     raise HTTPException(400, f"该{pname}账号不可发布:请先在账号页完成登录")
             elif not (acc.creator_storage_state or has_creator_cookies(acc.storage_state)):
                 raise HTTPException(400, "该账号不可发布:请对该号完成「小红书扫码登录」或「创作者登录」")
-            allowed_vis = ("public", "friends", "unlisted", "private") if acc.platform == "youtube" else ("public", "friends", "private")
-            vis = body.visibility if body.visibility in allowed_vis else "public"
+            if acc.platform == "youtube":
+                vis = _set_youtube_visibility(
+                    yt_opts, body.visibility if "visibility" in body.model_fields_set else None)
+            elif acc.platform == "facebook":
+                vis = _set_facebook_visibility(fb_opts, body.visibility)
+            else:
+                vis = _validate_publish_visibility(acc.platform, body.visibility)
             title_cap = _publish_title_cap(acc.platform)
             norm_title = (
                 weighted_truncate(body.title.strip(), 20)
@@ -407,11 +472,12 @@ async def add_publish(body: PublishIn, request: Request = None):
                 bili_options_json=json.dumps(bili_opts, ensure_ascii=False),
                 ig_options_json=json.dumps(body.ig_options or {}, ensure_ascii=False),
                 tw_options_json=json.dumps(body.tw_options or {}, ensure_ascii=False),
-                fb_options_json=json.dumps(body.fb_options or {}, ensure_ascii=False),
+                fb_options_json=json.dumps(fb_opts, ensure_ascii=False),
                 yt_options_json=json.dumps(yt_opts, ensure_ascii=False),
                 media_json=json.dumps(paths),
                 scheduled_at=metadata_service._parse_when(body.scheduled_at, acc.timezone_id),
             )
+            _pin_publish_assets(t)
             s.add(t); s.flush()
             return _publish_dict(t)
         payload, _ = submit_once(s, request=request, scope="publish", body=body, create=create)
@@ -424,7 +490,7 @@ async def update_publish(tid: int, body: PublishUpdate):
         t = s.get(PublishTask, tid)
         if not t or t.archived:
             raise HTTPException(404)
-        if t.status not in ("draft", "pending", "failed", "canceled"):
+        if t.status not in (*REQUEUEABLE_STATUSES, "pending"):
             raise HTTPException(400, f"任务状态为 {t.status},不可编辑")
         if t.scheduled_at and not t.scheduled_at_is_utc and "scheduled_at" not in body.model_fields_set:
             raise HTTPException(422, "请确认预约时间，或明确清空时间选择尽快发布")
@@ -457,10 +523,7 @@ async def update_publish(tid: int, body: PublishUpdate):
         if body.publish_action is not None:
             t.publish_action = _norm_publish_action(body.publish_action)
         if body.visibility is not None:
-            allowed_vis = ("public", "friends", "unlisted", "private") if t.platform == "youtube" else ("public", "friends", "private")
-            if body.visibility not in allowed_vis:
-                raise HTTPException(400, "可见范围无效")
-            t.visibility = body.visibility
+            t.visibility = _validate_publish_visibility(t.platform, body.visibility)
         if body.allow_save is not None:
             t.allow_save = body.allow_save
         if body.allow_comment is not None:
@@ -479,6 +542,27 @@ async def update_publish(tid: int, body: PublishUpdate):
             t.fb_options_json = json.dumps(body.fb_options, ensure_ascii=False)
         if body.yt_options is not None:
             t.yt_options_json = json.dumps(body.yt_options, ensure_ascii=False)
+        if t.platform == "youtube" and (body.yt_options is not None or body.visibility is not None):
+            try:
+                yt_opts = json.loads(t.yt_options_json or "{}")
+            except ValueError:
+                yt_opts = {}
+            if not isinstance(yt_opts, dict):
+                yt_opts = {}
+            if body.visibility is not None and body.yt_options is None:
+                yt_opts.pop("visibility", None)
+                yt_opts.pop("publish_as_private", None)
+            t.visibility = _set_youtube_visibility(yt_opts, body.visibility, t.visibility)
+            t.yt_options_json = json.dumps(yt_opts, ensure_ascii=False)
+        if t.platform == "facebook" and (body.fb_options is not None or body.visibility is not None):
+            from app.engine.monitor_helpers import _loads
+            fb_opts = _loads(t.fb_options_json)
+            if not isinstance(fb_opts, dict):
+                fb_opts = {}
+            if body.visibility is not None and body.fb_options is None:
+                fb_opts.pop("privacy", None)
+            t.visibility = _set_facebook_visibility(fb_opts, t.visibility)
+            t.fb_options_json = json.dumps(fb_opts, ensure_ascii=False)
         if "cover_path" in body.model_fields_set:
             new_cover = _validate_cover_path(body.cover_path)
             t.cover_path = new_cover
@@ -535,6 +619,12 @@ async def update_publish(tid: int, body: PublishUpdate):
             t.scheduled_at = metadata_service._parse_when(body.scheduled_at, account.timezone_id if account else "Asia/Shanghai")
             t.scheduled_at_is_utc = True
 
+        if (not t.asset_revision or body.media_paths is not None
+                or "cover_path" in body.model_fields_set
+                or (body.yt_options is not None and "thumbnail_path" in body.yt_options)
+                or (body.bili_options is not None and "cover" in body.bili_options)):
+            _pin_publish_assets(t)
+
         if want_draft:
             t.status = "draft"
             t.error = ""
@@ -558,7 +648,7 @@ async def enqueue_publish_draft(tid: int):
         t = s.get(PublishTask, tid)
         if not t or t.archived:
             raise HTTPException(404, "发布任务不存在")
-        if t.status not in ("draft", "failed", "canceled"):
+        if t.status not in REQUEUEABLE_STATUSES:
             raise HTTPException(400, f"任务状态为 {t.status}，无法重新入队")
         if t.scheduled_at and not t.scheduled_at_is_utc:
             raise HTTPException(422, "请先编辑并确认预约时区，再加入队列")
@@ -574,6 +664,8 @@ async def enqueue_publish_draft(tid: int):
             desc=t.desc,
             allow_empty_for_draft=False,
         )
+        if not t.asset_revision:
+            _pin_publish_assets(t)
         t.status = "pending"
         t.error = ""
         t.blocked_reason = ""

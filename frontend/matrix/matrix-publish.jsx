@@ -8,6 +8,22 @@ import {
   matrixToast,
 } from "./constants";
 
+const PENDING_MATRIX_BATCH = "creatorhub:pending-matrix-publish";
+
+function readPendingBatch() {
+  if (document.documentElement.dataset.preview === "true") return "";
+  try { return sessionStorage.getItem(PENDING_MATRIX_BATCH) || ""; }
+  catch (_) { return ""; }
+}
+
+function rememberBatch(key) {
+  if (document.documentElement.dataset.preview === "true") return;
+  try {
+    if (key) sessionStorage.setItem(PENDING_MATRIX_BATCH, key);
+    else sessionStorage.removeItem(PENDING_MATRIX_BATCH);
+  } catch (_) {}
+}
+
 export function MatrixBatchPublisher({ ctx }) {
   const [accounts, setAccounts] = useState([]);
   const [groups, setGroups] = useState([]);
@@ -21,6 +37,33 @@ export function MatrixBatchPublisher({ ctx }) {
   const [uploadProgress, setUploadProgress] = useState(null); // { percent, loaded, total, speedBps, etaSeconds }
   const uploadAbortRef = useRef(null);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const pendingBatch = useRef(null);
+  const [recoveryKey, setRecoveryKey] = useState(readPendingBatch);
+  const [recoveryPending, setRecoveryPending] = useState(false);
+
+  const checkBatchReceipt = useCallback(async key => {
+    setRecoveryPending(true);
+    try {
+      const receipt = await matrixApi("/api/matrix/publish-batch/receipt", {
+        headers: { "Idempotency-Key": key },
+      });
+      const ids = receipt.task_ids || [];
+      if (pendingBatch.current?.key === key) pendingBatch.current = null;
+      matrixToast(`已找回上次群发的 ${ids.length} 个任务，请在发布记录查看`, "ok", 7000);
+      rememberBatch("");
+      setRecoveryKey("");
+      window.CreatorHubWorkbench?.showSection?.("publish", "records");
+    } catch (err) {
+      matrixToast(err.status === 404 ? "暂未查到上次群发的入队回执" : "暂时无法核对上次群发", "err");
+    } finally {
+      setRecoveryPending(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (recoveryKey) checkBatchReceipt(recoveryKey);
+  }, [recoveryKey, checkBatchReceipt]);
 
   const [title, setTitle] = useState("");
   const [desc, setDesc] = useState("");
@@ -244,6 +287,7 @@ export function MatrixBatchPublisher({ ctx }) {
 
   const submitBatch = async (e, { saveAsDraft = false } = {}) => {
     if (e?.preventDefault) e.preventDefault();
+    if (submittingRef.current || recoveryKey) return;
     if (!selectedAccounts.length) {
       matrixToast("请至少勾选 1 个目标发布账号", "err");
       return;
@@ -257,6 +301,7 @@ export function MatrixBatchPublisher({ ctx }) {
       matrixToast(saveAsDraft ? "暂存本地草稿请填写标题/正文，或上传媒体/封面" : "纯文本发布请填写标题或正文内容，或上传图片/视频素材", "err");
       return;
     }
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       let isoWhen = null;
@@ -265,54 +310,69 @@ export function MatrixBatchPublisher({ ctx }) {
         if (Number.isNaN(dt.getTime())) throw new Error("预约时间格式无效");
         isoWhen = dt.toISOString();
       }
-      let accountMediaOverrides = {};
-      let accountCoverOverrides = {};
-      if (autoVariants && !saveAsDraft && mediaType === "video" && uploadedFiles.length > 0 && selectedAccounts.length >= 1) {
-        setVariantBusyMsg(`正在为 ${selectedAccounts.length} 个账号派生专属防重变体视频（可在右上角活动中心查看实时进度）…`);
-        const varRes = await matrixApi("/api/remix/variants/generate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            account_ids: selectedAccounts.map(a => a.id),
-            source_path: uploadedFiles[0].path,
-            headline: title.trim(),
-            variant_policy: {
-              enabled: true,
-              speed_jitter_range: varSpeedJitter ? [1.01, 1.05] : [1.0, 1.0],
-              color_jitter: Boolean(varColorJitter),
-              auto_platform_aspect: Boolean(varAutoAspect),
-              strip_metadata: true,
-            },
-            wait: true,
-          }),
-        });
-        accountMediaOverrides = varRes.account_media_map || {};
-        accountCoverOverrides = varRes.account_cover_map || {};
-        setVariantBusyMsg("");
+      const payload = {
+        account_ids: selectedAccounts.map(a => a.id),
+        media_type: mediaType,
+        media_paths: uploadedFiles.map(f => f.path),
+        cover_path: coverFile?.path || "",
+        publish_action: publishAction,
+        save_as_draft: Boolean(saveAsDraft),
+        title,
+        desc,
+        topics,
+        scheduled_at: isoWhen,
+        stagger_minutes: Number(staggerMinutes || 0),
+        source_platform: sourceMeta.source_platform,
+        source_content_id: sourceMeta.source_content_id,
+        platform_overrides: overrides,
+        account_media_overrides: {},
+        account_cover_overrides: {},
+      };
+      const useVariants = autoVariants && !saveAsDraft && mediaType === "video" && uploadedFiles.length > 0;
+      const signature = JSON.stringify([payload, useVariants, varSpeedJitter, varColorJitter, varAutoAspect]);
+      if (pendingBatch.current?.signature !== signature) {
+        if (pendingBatch.current?.body) {
+          matrixToast("上次提交的结果仍待核对，请先恢复回执", "err");
+          setRecoveryKey(pendingBatch.current.key);
+          return;
+        }
+        const bytes = crypto.getRandomValues(new Uint8Array(24));
+        const key = Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
+        rememberBatch(key);
+        pendingBatch.current = { key };
+        if (useVariants) {
+          setVariantBusyMsg(`正在为 ${selectedAccounts.length} 个账号派生专属防重变体视频（可在右上角活动中心查看实时进度）…`);
+          const varRes = await matrixApi("/api/remix/variants/generate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              account_ids: payload.account_ids,
+              source_path: payload.media_paths[0],
+              headline: title.trim(),
+              variant_policy: {
+                enabled: true,
+                speed_jitter_range: varSpeedJitter ? [1.01, 1.05] : [1.0, 1.0],
+                color_jitter: Boolean(varColorJitter),
+                auto_platform_aspect: Boolean(varAutoAspect),
+                strip_metadata: true,
+              },
+              wait: true,
+            }),
+          });
+          payload.account_media_overrides = varRes.account_media_map || {};
+          payload.account_cover_overrides = varRes.account_cover_map || {};
+          setVariantBusyMsg("");
+        }
+        // A lost response must retry the same derived files and submission key.
+        pendingBatch.current = { key, signature, body: JSON.stringify(payload) };
       }
-
       const res = await matrixApi("/api/matrix/publish-batch", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          account_ids: selectedAccounts.map(a => a.id),
-          media_type: mediaType,
-          media_paths: uploadedFiles.map(f => f.path),
-          cover_path: coverFile?.path || "",
-          publish_action: publishAction,
-          save_as_draft: Boolean(saveAsDraft),
-          title,
-          desc,
-          topics,
-          scheduled_at: isoWhen,
-          stagger_minutes: Number(staggerMinutes || 0),
-          source_platform: sourceMeta.source_platform,
-          source_content_id: sourceMeta.source_content_id,
-          platform_overrides: overrides,
-          account_media_overrides: accountMediaOverrides,
-          account_cover_overrides: accountCoverOverrides,
-        }),
+        headers: { "Content-Type": "application/json", "Idempotency-Key": pendingBatch.current.key },
+        body: pendingBatch.current.body,
       });
+      pendingBatch.current = null;
+      rememberBatch("");
       const kindLabel = saveAsDraft
         ? "本地草稿"
         : (publishAction === "draft" ? "平台草稿推送任务" : "跨账号发布任务");
@@ -333,8 +393,13 @@ export function MatrixBatchPublisher({ ctx }) {
       if (typeof window.refreshPublish === "function") window.refreshPublish();
       window.CreatorHubWorkbench?.showSection?.("publish", "records");
     } catch (err) {
+      if (!pendingBatch.current?.body || [400, 404, 410, 413, 422].includes(err.status)) {
+        pendingBatch.current = null;
+        rememberBatch("");
+      }
       matrixToast("矩阵群发提交失败：" + err.message, "err");
     } finally {
+      submittingRef.current = false;
       setVariantBusyMsg("");
       setSubmitting(false);
     }
@@ -656,6 +721,20 @@ export function MatrixBatchPublisher({ ctx }) {
                       }))}
                       placeholder={`可选：单独覆盖${meta.name}标题（留空沿用主标题）`}
                     />
+                    {pfId === "youtube" && <SelectBox
+                      full
+                      ariaLabel="YouTube 可见范围"
+                      value={ov.visibility || "public"}
+                      options={[
+                        { value: "public", label: "公开" },
+                        { value: "unlisted", label: "不公开列出" },
+                        { value: "private", label: "私享" },
+                      ]}
+                      onChange={value => setOverrides(prev => ({
+                        ...prev,
+                        [pfId]: { ...prev[pfId], visibility: value },
+                      }))}
+                    />}
                   </div>
                 );
               })}
@@ -663,7 +742,16 @@ export function MatrixBatchPublisher({ ctx }) {
           )}
 
           <div className="mx-pub-submit-box">
-            <button type="submit" disabled={submitting || uploading || uploadingCover || selectedAccounts.length === 0}>
+            {recoveryKey && <div role="status">
+              <p>上次群发的入队结果待核对。</p>
+              <button type="button" className="ghost" disabled={recoveryPending}
+                      onClick={() => checkBatchReceipt(recoveryKey)}>重新查询回执</button>
+              <button type="button" className="ghost" disabled={recoveryPending}
+                      onClick={() => { pendingBatch.current = null; rememberBatch(""); setRecoveryKey(""); }}>
+                核对发布记录后开始新批次
+              </button>
+            </div>}
+            <button type="submit" disabled={Boolean(recoveryKey) || submitting || uploading || uploadingCover || selectedAccounts.length === 0}>
               <Icon name="send" />
               <span>
                 {submitting

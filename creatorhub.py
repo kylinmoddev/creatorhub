@@ -18,8 +18,10 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
 import webbrowser
 from pathlib import Path
+from app.processes import copy_private_default
 
 
 ROOT = Path(__file__).resolve().parent
@@ -71,13 +73,25 @@ def ensure_config() -> None:
         return
     if not CONFIG_EXAMPLE.exists():
         raise RuntimeError("缺少 config.example.yaml")
-    shutil.copy2(CONFIG_EXAMPLE, CONFIG_FILE)
-    log("已生成 config.yaml（后续可在网页设置中调整常用配置）")
+    if copy_private_default(CONFIG_EXAMPLE, CONFIG_FILE):
+        log("已生成 config.yaml（后续可在网页设置中调整常用配置）")
+
+
+def verify_venv_python(python: Path) -> None:
+    try:
+        subprocess.run(
+            [str(python), "-c", f"import sys; sys.exit(sys.version_info < {MIN_PYTHON!r})"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(
+            "项目的 .venv 已失效或 Python 版本过旧。请将 .venv 移到其他位置保留备份，再运行安装。"
+        ) from exc
 
 
 def ensure_venv() -> Path:
     python = venv_python()
     if python.exists():
+        verify_venv_python(python)
         return python
     ensure_supported_python()
     log("首次运行：正在创建隔离的 Python 环境 .venv")
@@ -209,17 +223,18 @@ def browser_url(host: str, port: int) -> str:
     return f"http://{browser_host}:{port}"
 
 
-def open_browser_when_ready(url: str) -> None:
+def open_browser_when_ready(url: str, instance: str) -> None:
     health_url = f"{url}/health"
     for _ in range(120):
         try:
             with urllib.request.urlopen(health_url, timeout=1) as response:
-                if response.status == 200:
+                if response.status == 200 and response.headers.get("X-CreatorHub-Instance") == instance:
                     log(f"服务已就绪：{url}")
                     webbrowser.open(url)
                     return
         except Exception:
-            time.sleep(0.5)
+            pass
+        time.sleep(0.5)
 
 
 def start(
@@ -239,16 +254,20 @@ def start(
     python = venv_python()
     if not python.exists():
         raise RuntimeError("尚未安装运行环境，请先运行：python creatorhub.py install")
+    verify_venv_python(python)
 
     config_host, config_port = read_server_defaults()
     selected_host = host or config_host
     selected_port = port or config_port
     url = browser_url(selected_host, selected_port)
 
+    env = {}
     if not no_open:
+        instance = uuid.uuid4().hex
+        env["CREATORHUB_LAUNCH_INSTANCE"] = instance
         threading.Thread(
             target=open_browser_when_ready,
-            args=(url,),
+            args=(url, instance),
             daemon=True,
         ).start()
 
@@ -267,7 +286,7 @@ def start(
         command.append("--reload")
 
     log(f"启动中，按 Ctrl+C 停止；访问地址：{url}（日志保存于 logs/app.log 与 logs/error.log）")
-    run(command)
+    run(command, env=env)
 
 
 def build_parser() -> argparse.ArgumentParser:

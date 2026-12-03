@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 import os
 import subprocess
@@ -71,6 +72,19 @@ def _content_local_media_paths(rec: ContentRecord) -> list[Path]:
     except OSError:
         return []
     return sorted(candidates, key=_content_media_sort_key)
+
+
+def content_media_revision(paths: list[Path]) -> str:
+    if not paths:
+        return ""
+    digest = sha256()
+    try:
+        for path in paths:
+            stat = path.stat()
+            digest.update(repr((str(path), stat.st_size, stat.st_mtime_ns)).encode("utf-8"))
+    except OSError:
+        return ""
+    return digest.hexdigest()
 
 
 def _content_capture_bounds(start: datetime | None, end: datetime | None):

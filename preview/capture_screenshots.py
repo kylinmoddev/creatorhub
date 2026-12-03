@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -39,11 +40,12 @@ SCENES = (
     Scene("overview-xiaohongshu.png", "overview", ".mx-overview", platform="xhs"),
     Scene("accounts-list.png", "accounts", ".mx-acc-wrap"),
     Scene("accounts-proxy.png", "accounts", "#proxy-table tbody tr", subtab="代理池"),
-    Scene("monitor-posts.png", "monitors", "#content-table input[data-id]", subtab="作品记录"),
+    Scene("monitor-posts.png", "monitors", "#content-cards input[data-id]:visible, #content-table input[data-id]:visible", subtab="作品记录"),
     Scene("monitor-create.png", "monitors", "#mon-table button", action="monitor"),
     Scene("monitor-comments.png", "comments", "#comment-table input[data-id]", subtab="评论记录"),
-    Scene("publish-workflow.png", "publish", "#pub-title", subtab="撰写内容", action="publish"),
+    Scene("publish-workflow.png", "publish", "#pub-title", subtab="单号精细发布", action="publish"),
     Scene("share-download.png", "share-download", "#sd-history-body input[data-id]", action="download"),
+    Scene("diagnostics.png", "settings", "#diag-publish-due", subtab="日志与诊断", action="diagnostics"),
     Scene("autocomment-rules.png", "autocomment", "#ac-rule-table tr"),
     Scene("account-hub-dm.png", "hub", "#hub-acc", theme="dark", subtab="单账号精细管理", action="dm"),
 )
@@ -74,6 +76,8 @@ def prepare(page, scene: Scene) -> None:
         page.locator(".wb-preview-copy").get_by_text("把日常剪成一段小电影", exact=True).wait_for()
     elif scene.action == "download":
         page.locator("#sd-text").fill("示例作品 · 城市漫游 https://v.douyin.com/DEMO/")
+    elif scene.action == "diagnostics":
+        page.get_by_text("1 项，最早到期于15 秒前", exact=True).wait_for()
     elif scene.action == "dm":
         page.locator('[data-hubtab="dm"]').click()
         page.locator('#dm-convs [data-conv="DEMO_CONVERSATION"]').click()
@@ -87,7 +91,30 @@ def prepare(page, scene: Scene) -> None:
     }""")
 
 
-def capture() -> None:
+def verify_demo_exports(page) -> None:
+    from openpyxl import load_workbook
+
+    routes = (
+        ("GET", "/api/reports/share-download-history.xlsx", ("作品", "平台", "下载状态")),
+        ("GET", "/api/collections/1/export.xlsx", ("关键词", "作品", "平台")),
+        ("POST", "/api/transcripts/export.xlsx", ("作品", "文案", "状态")),
+    )
+    for method, path, expected_columns in routes:
+        data = page.evaluate("""async ([method, path]) => {
+            const response = await fetch(path, {method});
+            if (!response.ok) throw new Error(`Export failed: ${response.status} ${path}`);
+            return Array.from(new Uint8Array(await response.arrayBuffer()));
+        }""", [method, path], isolated_context=False)
+        with BytesIO(bytes(data)) as stream:
+            workbook = load_workbook(stream, read_only=True)
+            try:
+                assert workbook.active.title == "演示数据" and workbook.active.max_row > 1, path
+                assert next(workbook.active.values) == expected_columns, path
+            finally:
+                workbook.close()
+
+
+def capture(*, check_only: bool = False, bundled_chromium: bool = False) -> None:
     from patchright.sync_api import sync_playwright
 
     staging_root = ROOT / "_site"
@@ -95,20 +122,20 @@ def capture() -> None:
     # The builder and cleanup only touch this freshly allocated local directory.
     with tempfile.TemporaryDirectory(prefix="screenshots-", dir=staging_root) as directory:
         staging = Path(directory).resolve()
-        site = staging / "site"
+        site = staging / "creatorhub"
         build(site)
 
         class QuietHandler(SimpleHTTPRequestHandler):
             def log_message(self, *_args):
                 pass
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=str(site)))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=str(staging)))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         origin = f"http://127.0.0.1:{server.server_port}"
         try:
             with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(channel="chrome", headless=True)
+                browser = playwright.chromium.launch(channel=None if bundled_chromium else "chrome", headless=True)
                 try:
                     for scene in SCENES:
                         context = browser.new_context(
@@ -129,6 +156,7 @@ def capture() -> None:
 
                             context.route("**/*", route_request)
                             context.add_init_script(
+                                "localStorage.setItem('dym-global', '0');"
                                 "localStorage.setItem('dym-pf', " + json.dumps(scene.platform) + ");"
                                 "localStorage.setItem('creatorhub-appearance', " + json.dumps(json.dumps({
                                     "theme": scene.theme, "density": "comfortable", "motion": "reduced",
@@ -139,12 +167,12 @@ def capture() -> None:
                             page.on("response", lambda response: errors.append(f"HTTP {response.status}: {response.url}")
                                     if response.status >= 400 else None)
                             page.clock.set_fixed_time(CAPTURE_TIME)
-                            page.goto(origin, wait_until="networkidle")
+                            page.goto(origin + "/creatorhub/", wait_until="networkidle")
                             page.get_by_role("button", name="关闭新手向导", exact=True).click()
-                            page.locator(".wb-attention").wait_for()
                             page.wait_for_function("document.querySelector('#stat-acc').textContent === '1'")
-                            page.wait_for_function("document.querySelector('[data-overview-state=active]').textContent === '1'")
                             prepare(page, scene)
+                            if check_only and scene == SCENES[0]:
+                                verify_demo_exports(page)
                             assert page.locator("html").get_attribute("data-theme") == scene.theme
                             assert page.locator("body").evaluate("(body, pf) => body.classList.contains('pf-' + pf)", scene.platform)
                             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), scene.filename
@@ -161,6 +189,10 @@ def capture() -> None:
             server.server_close()
             thread.join(timeout=5)
 
+        if check_only:
+            print(f"Verified {len(SCENES)} preview scenes")
+            return
+
         # Publish only after every scene passed, so failed runs leave old images intact.
         destination = ROOT / "assets" / "screenshots"
         destination.mkdir(parents=True, exist_ok=True)
@@ -170,4 +202,10 @@ def capture() -> None:
 
 
 if __name__ == "__main__":
-    capture()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Capture CreatorHub demo scenes.")
+    parser.add_argument("--check", action="store_true", help="verify scenes without replacing screenshots")
+    parser.add_argument("--bundled-chromium", action="store_true", help="use the Patchright browser")
+    args = parser.parse_args()
+    capture(check_only=args.check, bundled_chromium=args.bundled_chromium)

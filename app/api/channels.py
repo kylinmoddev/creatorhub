@@ -292,6 +292,7 @@ async def start_channels_protocol_proxy(
     """一键检查/安装根证书、启动内置选择性本地视频号 HTTPS 代理并持久化下次自动恢复配置。"""
     app_runtime.channels_proxy.configure_data_dir(Path(app_runtime.cfg.db_path).resolve().parent)
     cert_installed_now = False
+    installed_thumbprint = ""
     if body.auto_install_cert and body.enable_system_proxy:
         ca_before = await asyncio.to_thread(app_runtime.channels_proxy.ca.trust_status)
         if not ca_before.get("trusted") and (
@@ -304,16 +305,23 @@ async def start_channels_protocol_proxy(
                     str(cert_res.get("error") or "尚未完成本地根证书信任授权，请在系统弹窗中点击「是」后重试"),
                 )
             cert_installed_now = True
+            installed_thumbprint = str(cert_res.get("thumbprint") or "")
 
     try:
         proxy_state = await app_runtime.channels_proxy.start(
             proxy_port=body.proxy_port,
             enable_system_proxy_flag=body.enable_system_proxy,
         )
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    except (OSError, ChannelsProtocolTransportError) as exc:
-        raise HTTPException(409, str(exc)) from exc
+    except (ValueError, OSError, ChannelsProtocolTransportError) as exc:
+        detail = str(exc)
+        if cert_installed_now and installed_thumbprint:
+            rollback = await asyncio.to_thread(
+                app_runtime.channels_proxy.ca.uninstall_trust,
+                expected_thumbprint=installed_thumbprint,
+            )
+            if not rollback.get("ok"):
+                detail += "；本次安装的根证书未能回退，请在设置中检查证书状态。"
+        raise HTTPException(422 if isinstance(exc, ValueError) else 409, detail) from exc
 
     if body.apply_to_config:
         if app_runtime.channels_bridge.status(include_processes=False).get("running"):

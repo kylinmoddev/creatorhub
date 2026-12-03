@@ -62,6 +62,12 @@ jobs:
         run: python -m pip install -r requirements.txt -r desktop/requirements-build.txt -c desktop/constraints-windows.txt
       - name: Package Python, application and offline guide
         run: python desktop/build_windows.py --version $env:APP_VERSION
+      - name: Check frozen application
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path "dist/windows/CreatorHub/CreatorHub.exe").Path
+          $check = Start-Process -FilePath $exe -ArgumentList "--update-health-check" -Wait -PassThru
+          if ($check.ExitCode -ne 0) { throw "Frozen application check failed ($($check.ExitCode))" }
       - name: Download verified WebView2 bootstrapper
         run: ./desktop/prepare_webview2.ps1
       - name: Compile installer

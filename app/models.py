@@ -337,6 +337,13 @@ class ContentRecord(SQLModel, table=True):
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
 
+class ContentMediaCleanup(SQLModel, table=True):
+    """File cleanup scheduled in the same transaction as record deletion."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    path: str
+    file_version_json: str
+
+
 class CommentWatchIdReservation(SQLModel, table=True):
     """Do not assign a deleted comment monitor's ID to a new task."""
     __table_args__ = {"sqlite_autoincrement": True}
@@ -386,6 +393,7 @@ class PublishTask(SQLModel, table=True):
     topics: str = ""                                   # 话题,逗号分隔(不带 #)
     location: str = ""                                 # 视频号:位置 POI(可选,best-effort)
     media_json: str = ""                               # 本地文件路径列表(JSON)
+    asset_revision: str = ""                           # 用户确认时的本地文件版本
     cover_path: str = ""                               # 可选自定义封面本地图片路径(.jpg/.jpeg/.png/.webp)
     publish_action: str = "publish"                    # publish(直接发布) | draft(暂存到目标平台草稿箱)
     visibility: str = "public"                         # 抖音:public 公开 | friends 好友可见 | private 仅自己可见
@@ -640,9 +648,11 @@ class WebhookEvent(SQLModel, table=True):
     aggregate_type: str = ""
     aggregate_id: str = Field(default="", index=True)
     payload_json: str = "{}"
-    status: str = Field(default="pending", index=True)  # pending | delivered | partial | failed
+    status: str = Field(default="pending", index=True)  # pending | delivered | partial | failed | uncertain | skipped
     attempts: int = 0
     delivered_count: int = 0
+    delivered_subscriptions_json: str = "[]"
+    target_subscriptions_json: str = ""
     last_error: str = ""
     created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
     delivered_at: Optional[datetime] = None

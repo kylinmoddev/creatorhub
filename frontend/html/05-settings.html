@@ -1393,6 +1393,16 @@
       <h2>日志与诊断 <span class="sub">精简运行记录 · 自动脱敏 · 一键导出反馈</span></h2>
     </div>
     <div class="diag-layout">
+      <section id="diag-task-runtime" aria-labelledby="diag-task-title">
+        <h3 id="diag-task-title">后台任务</h3>
+        <dl class="form-grid">
+          <div><dt>监控上次检查</dt><dd id="diag-monitor-tick">—</dd></div>
+          <div><dt>发布调度上次检查</dt><dd id="diag-publish-tick">—</dd></div>
+          <div><dt>到期发布</dt><dd id="diag-publish-due">—</dd></div>
+          <div><dt>发布异常</dt><dd id="diag-publish-issues">—</dd></div>
+        </dl>
+        <p id="diag-task-status" role="status"></p>
+      </section>
       <!-- 1. 顶部问题反馈与一键导出工作区 -->
       <div class="diag-hero">
         <div class="diag-hero-top">

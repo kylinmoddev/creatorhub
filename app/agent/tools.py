@@ -5,13 +5,13 @@ from datetime import datetime, timedelta
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlmodel import select
 
 from ..db import get_session
 from ..models import (AccountActionTask, AccountOperationLog, AccountStatSnapshot,
                       AccountWork, CommentTask, ContentTranscript, DouyinAccount, KeywordCollectionJob,
-                      MonitorTarget, PublishTask, RiskEvent)
+                      MonitorTarget, PublishTask, RiskEvent, ShareDownloadRecord)
 from ..risk import classify_platform_error
 from .privacy import redact
 
@@ -189,22 +189,42 @@ def get_metrics(args: MetricsArgs) -> dict:
                                 "未主动访问平台；数据新鲜度以各记录同步时间为准"]}
 
 
+def _scoped_transcript_query(platform: str, account_id: int | None):
+    query = select(ContentTranscript)
+    if platform:
+        query = query.where(ContentTranscript.platform == platform)
+    if account_id is not None:
+        # Monitor and collection jobs can be reassigned after capture. Their
+        # current account cannot establish which account a historical record used.
+        owned_sources = []
+        for kind, model in (("own", AccountWork), ("share", ShareDownloadRecord)):
+            matching_record = select(model.id).where(
+                model.id == ContentTranscript.source_id,
+                model.platform == ContentTranscript.platform,
+                model.account_id == account_id,
+                func.trim(model.item_id) == ContentTranscript.item_key,
+            ).exists()
+            owned_sources.append(and_(ContentTranscript.source_kind == kind, matching_record))
+        query = query.where(ContentTranscript.item_key != "", or_(*owned_sources))
+    return query
+
+
 def list_media_transcripts(args: ListTranscriptsArgs) -> dict:
     import json as _json
 
     q_low = args.q.strip().lower()
     with get_session() as s:
-        query = select(ContentTranscript)
-        if args.platform:
-            query = query.where(ContentTranscript.platform == args.platform)
+        query = _scoped_transcript_query(args.platform, args.account_id)
         if args.source_kind:
             query = query.where(ContentTranscript.source_kind == args.source_kind)
         if args.status:
             query = query.where(ContentTranscript.status == args.status)
-        rows = s.exec(query.order_by(ContentTranscript.id.desc()).limit(250 if q_low else args.limit + 1)).all()
+        search_window = 250
+        rows = s.exec(query.order_by(ContentTranscript.id.desc()).limit(search_window + 1 if q_low else args.limit + 1)).all()
+        search_limited = bool(q_low and len(rows) > search_window)
         if q_low:
             rows = [
-                r for r in rows
+                r for r in rows[:search_window]
                 if q_low in f"{r.title} {r.author_name} {r.item_key} {r.polished_text} {r.raw_transcript}".lower()
             ]
         out = []
@@ -226,7 +246,8 @@ def list_media_transcripts(args: ListTranscriptsArgs) -> dict:
             out.append(item)
         return {
             "transcripts": out,
-            "truncated": len(rows) > args.limit,
+            "truncated": search_limited or len(rows) > args.limit,
+            "keyword_search_window_limited": search_limited,
             "note": "仅返回本地已提取的文案记录，不触发付费语音转写或访问外部平台",
         }
 
@@ -237,9 +258,7 @@ def get_media_transcript(args: GetTranscriptArgs) -> dict:
     if args.transcript_id is None and not (args.source_kind and args.source_id):
         raise ValueError("请提供 transcript_id，或同时提供 source_kind 与 source_id")
     with get_session() as s:
-        query = select(ContentTranscript)
-        if args.platform:
-            query = query.where(ContentTranscript.platform == args.platform)
+        query = _scoped_transcript_query(args.platform, args.account_id)
         if args.transcript_id is not None:
             query = query.where(ContentTranscript.id == args.transcript_id)
         else:

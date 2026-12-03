@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from sqlmodel import select
 
 from app import runtime as app_runtime
+from app.agent.config import shared_model_endpoint
 from app.agent.config import AgentSettings, get_settings as get_agent_channel_settings
 from app.ai_copywriting import get_shared_channels_summary
 from app.db import get_session
@@ -730,7 +731,7 @@ def resolve_runtime_tts(
     eff_provider = eff_cfg.tts_provider
     if eff_cfg.tts_source == "channel":
         ch_settings: AgentSettings = get_agent_channel_settings(eff_cfg.tts_channel_id or None)
-        base_url = ch_settings.base_url
+        base_url = shared_model_endpoint(ch_settings)
         api_key = ch_settings.api_key
         path_mode = ch_settings.api_path_mode
         if "siliconflow" in (urlsplit(base_url).hostname or "").lower():
@@ -740,7 +741,7 @@ def resolve_runtime_tts(
         tr = get_transcript_settings()
         if tr.asr_source == "channel":
             ch_settings = get_agent_channel_settings(tr.asr_channel_id or None)
-            base_url = ch_settings.base_url
+            base_url = shared_model_endpoint(ch_settings)
             api_key = ch_settings.api_key
             path_mode = ch_settings.api_path_mode
             provider_label = f"复用文案提取渠道 ({ch_settings.display_name or '共享渠道'})"
@@ -816,7 +817,7 @@ def resolve_runtime_director(
         return None
     return {
         "provider": ch_settings.provider,
-        "base_url": ch_settings.base_url,
+        "base_url": shared_model_endpoint(ch_settings),
         "api_key": ch_settings.api_key,
         "api_path_mode": ch_settings.api_path_mode,
         "model": model,
@@ -828,7 +829,7 @@ def resolve_runtime_director(
         "source_label": ch_settings.display_name or (chosen_channel or "默认共享渠道"),
         "connection": make_llm_connection({
             "provider": ch_settings.provider,
-            "base_url": ch_settings.base_url,
+            "base_url": shared_model_endpoint(ch_settings),
             "api_key": ch_settings.api_key,
             "api_path_mode": ch_settings.api_path_mode,
         }),

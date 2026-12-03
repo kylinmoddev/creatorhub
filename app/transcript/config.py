@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.agent.config import shared_model_endpoint
 from app.agent.config import (
     AgentSettings,
     ConnectionSettings,
@@ -729,7 +730,7 @@ def resolve_runtime_asr(
     auto_reused = False
     if cfg.asr_source == "channel":
         ch_settings: AgentSettings = get_agent_channel_settings(cfg.asr_channel_id or None)
-        base_url = ch_settings.base_url
+        base_url = shared_model_endpoint(ch_settings)
         api_key = ch_settings.api_key
         path_mode = ch_settings.api_path_mode
         provider_label = ch_settings.display_name or "共享渠道"
@@ -737,7 +738,7 @@ def resolve_runtime_asr(
         _, auto_asr = _enrich_channels_capabilities(get_shared_channels_summary())
         if auto_asr:
             ch_settings = get_agent_channel_settings(auto_asr["channel_id"])
-            base_url = ch_settings.base_url
+            base_url = shared_model_endpoint(ch_settings)
             api_key = ch_settings.api_key
             path_mode = ch_settings.api_path_mode
             asr_model = auto_asr["model"]
@@ -799,7 +800,7 @@ def resolve_runtime_llm(
         chosen_channel = (channel_id_override or cfg.llm_channel_id or "").strip() or None
         ch_settings: AgentSettings = get_agent_channel_settings(chosen_channel)
         provider = ch_settings.provider
-        base_url = ch_settings.base_url
+        base_url = shared_model_endpoint(ch_settings)
         api_key = ch_settings.api_key
         api_path_mode = ch_settings.api_path_mode
         raw_models = [{"id": m.id, "name": m.name} for m in (ch_settings.models or [])]
@@ -850,7 +851,7 @@ def resolve_runtime_vision(cfg: TranscriptSettings | None = None) -> dict[str, A
             return None
         return {
             "provider": ch_settings.provider,
-            "base_url": ch_settings.base_url,
+            "base_url": shared_model_endpoint(ch_settings),
             "api_key": ch_settings.api_key,
             "api_path_mode": ch_settings.api_path_mode,
             "model": model,

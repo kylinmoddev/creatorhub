@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .config import ConnectionSettings
+from .config import ConnectionSettings, secure_model_endpoint
 from .privacy import redact
 
 MAX_MODELS = 1000
@@ -65,6 +65,8 @@ def parse_models(payload, api_key: str = "") -> dict:
 async def discover_models(settings: ConnectionSettings) -> dict:
     if not settings.base_url:
         raise CatalogError("请先填写模型基础地址。")
+    if not secure_model_endpoint(settings.base_url):
+        raise CatalogError("外部模型渠道须使用 HTTPS。本机模型可使用 localhost 或回环 IP 的 HTTP 地址。")
     if settings.base_url.endswith("/models"):
         raise CatalogError("请填写模型基础地址（例如 https://HOST/v1），不要带 /models。")
     headers = {"Accept": "application/json"}

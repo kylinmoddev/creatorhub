@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from app.agent.privacy import redact
 from app.db import get_session
 from app.models import ContentTranscript, TranscriptBatchJob
 from app.progress_hub import run_in_io_pool
+from app.upload_budget import MAX_TRANSCRIPT_UPLOAD_BYTES as MAX_UPLOAD_TOTAL_BYTES
 from app.transcript.analyzer import TranscriptAnalyzeError, test_llm_connection
 from app.transcript.asr import TranscriptAsrError, test_asr_connection
 from app.transcript.config import (
@@ -56,7 +58,6 @@ from app.transcript.pipeline import (
 router = APIRouter()
 
 TRANSCRIPT_UPLOAD_DIR = Path("./data/uploads/transcripts")
-MAX_UPLOAD_TOTAL_BYTES = 1024 * 1024 * 1024  # 1 GB 上限
 
 
 def _write_chunk(handle, data: bytes) -> None:
@@ -228,6 +229,7 @@ async def extract_upload_endpoint(
 
     TRANSCRIPT_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     saved_paths: list[Path] = []
+    staged_paths: list[Path] = []
     total_written = 0
     exts: set[str] = set()
 
@@ -239,6 +241,7 @@ async def extract_upload_endpoint(
             exts.add(ext)
             safe_name = f"{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}{ext}"
             dest = TRANSCRIPT_UPLOAD_DIR / safe_name
+            staged_paths.append(dest)
             with dest.open("wb") as out_fh:
                 while chunk := await uf.read(1 << 20):
                     total_written += len(chunk)
@@ -251,8 +254,8 @@ async def extract_upload_endpoint(
             saved_paths.append(dest)
             if not title.strip() and uf.filename:
                 title = Path(uf.filename).stem
-    except HTTPException:
-        for p in saved_paths:
+    except (Exception, asyncio.CancelledError):
+        for p in staged_paths:
             p.unlink(missing_ok=True)
         raise
 

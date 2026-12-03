@@ -10,7 +10,7 @@
 
 ## 本地构建与阅读
 
-在仓库根目录运行（可使用项目虚拟环境 Python）：
+在仓库根目录使用已安装 `openpyxl` 的 Python 运行（项目虚拟环境已包含该依赖）：
 
 ```sh
 python preview/build_preview.py _site

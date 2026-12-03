@@ -39,32 +39,14 @@ from app.platforms.tiktok import publish_tiktok
 from app.platforms.twitter import publish_twitter, trim_to_twitter_limit
 from app.platforms.xhs import publish_xhs
 from app.progress_hub import progress_hub
+from app.publish_assets import publish_asset_revision, publish_assets
+from app.publish_visibility import facebook_visibility, validate_visibility, youtube_visibility
 from app.risk import OperationKind, RiskCategory
 from app.transport_matrix import resolve_transport
 
 
 class PublishJobMixin:
     # ── 发布(小红书创作平台)+ 跨平台转发 ──
-    def _content_files(self, rec: ContentRecord) -> list:
-        """收集一条作品记录在本地的媒体文件路径。"""
-        if not rec.local_path:
-            return []
-        p = Path(rec.local_path)
-        if p.is_file():
-            return [str(p)]
-        folder = p if p.is_dir() else p.parent
-        if not folder.exists():
-            return []
-        # 文件名形如 {aweme_id}_{title}_{index}.{ext};按末尾数字序号排(而非字典序,
-        # 否则 10 张以上会 _10 排到 _2 前面 —— 图集顺序错乱、封面选错)。
-        def _idx_key(f: Path):
-            tail = f.stem.rsplit("_", 1)[-1]
-            return (0, int(tail)) if tail.isdigit() else (1, f.name)
-        cands = [f for f in folder.glob(f"{rec.aweme_id}_*")
-                 if f.is_file() and not f.name.endswith(".part")
-                 and ".cover." not in f.name.lower()]
-        return [str(f) for f in sorted(cands, key=_idx_key)]
-
     def create_relay_publish(self, content_id: int, account_id: int,
                              target_platform: str = "xhs",
                              title: Optional[str] = None, desc: Optional[str] = None,
@@ -74,6 +56,7 @@ class PublishJobMixin:
                              save_as_draft: bool = False,
                              visibility: str = "public", allow_save: bool = True,
                              media_order: Optional[list] = None,
+                             media_revision: str | None = None,
                              scheduled_at: Optional[datetime] = None,
                              session=None
                              ) -> Optional[int]:
@@ -83,6 +66,8 @@ class PublishJobMixin:
         target_platform: xhs / douyin / shipinhao。
         title/desc/topics 为 None 时沿用作品原始内容;传了则用编辑后的值(发布前可改)。
         """
+        from app.services.contents import _content_local_media_paths, content_media_revision
+
         with (nullcontext(session) if session is not None else get_session()) as s:
             acc_row = s.get(DouyinAccount, account_id) if account_id else None
             if acc_row and str(acc_row.account_role or "hybrid").strip().lower() == "crawler":
@@ -90,7 +75,10 @@ class PublishJobMixin:
             rec = s.get(ContentRecord, content_id)
             if not rec:
                 return None
-            files = self._content_files(rec)
+            paths = _content_local_media_paths(rec)
+            if media_revision is not None and media_revision != content_media_revision(paths):
+                raise ValueError("素材清单已变化，请重新打开预览并确认选中的文件")
+            files = [str(path) for path in paths]
             if not files:
                 return None
             # 转发前若在弹窗里剔除/调序了图片,media_order 是保留下来的原始序号(按新顺序)。
@@ -153,6 +141,7 @@ class PublishJobMixin:
                 scheduled_at=scheduled_at,
                 source_platform=rec.platform, source_content_id=rec.id,
             )
+            task.asset_revision = publish_asset_revision(task)
             s.add(task); s.flush()
             if session is None:
                 s.commit(); s.refresh(task)
@@ -305,7 +294,18 @@ class PublishJobMixin:
         if not loop.is_closed():
             loop.create_task(self._process_publish())
 
+    async def _poll_publish_queue(self):
+        while self._running:
+            try:
+                await self._process_publish()
+                self._last_publish_tick_at = datetime.utcnow()
+            except Exception:
+                log.exception("预约发布队列检查失败")
+            await asyncio.sleep(15)
+
     async def _process_publish(self):
+        if not self._running:
+            return
         worker = getattr(self, "_publish_worker_task", None)
         if worker is not None and not worker.done():
             return
@@ -461,7 +461,8 @@ class PublishJobMixin:
                         "error": "当前已有另一条发布任务正在执行，请等待完成后再试",
                     }
                 async with pub_sem:
-                    return await self._publish_task_locked(task_id)
+                    return await self._publish_task_locked(
+                        task_id, scheduled=scheduled, expected_account_id=account_id)
         except _AccountCheckBusy:
             if await has_active_open_browser(account_id):
                 self._mark_publish_open_browser_blocked(
@@ -486,18 +487,23 @@ class PublishJobMixin:
         finally:
             self._publishing.discard(task_id)
 
-    async def _publish_task_locked(self, task_id: int) -> dict:
+    async def _publish_task_locked(self, task_id: int, *, scheduled: bool,
+                                   expected_account_id: int | None) -> dict:
         with get_session() as s:
             t = s.get(PublishTask, task_id)
             if not t:
                 return {"ok": False, "error": "任务不存在"}
-            if t.status not in ("pending", "failed"):
+            if t.status != "pending" and (scheduled or t.status != "failed"):
                 return {"ok": False, "error": f"任务状态为 {t.status}"}
+            if t.account_id != expected_account_id:
+                return {"ok": False, "deferred": True, "error": "绑定账号已变化，请重新执行"}
             if t.scheduled_at and not t.scheduled_at_is_utc:
                 return {"ok": False, "error": "请先编辑并确认预约时区，再执行发布"}
             deferred = self._task_deferral(t)
             if deferred:
                 return deferred
+            if scheduled and not self._task_due(t, datetime.utcnow()):
+                return {"ok": False, "deferred": True, "error": "尚未到预约发布时间"}
             acc = s.get(DouyinAccount, t.account_id) if t.account_id else None
             if not acc:
                 t.status = "failed"
@@ -584,14 +590,33 @@ class PublishJobMixin:
             tw_options = _loads(getattr(t, "tw_options_json", "{}") or "{}")
             fb_options = _loads(getattr(t, "fb_options_json", "{}") or "{}")
             yt_options = _loads(getattr(t, "yt_options_json", "{}") or "{}")
+            try:
+                if platform == "youtube":
+                    visibility = youtube_visibility(
+                        yt_options if isinstance(yt_options, dict) else {}, None, visibility)
+                elif platform == "facebook":
+                    visibility = facebook_visibility(
+                        visibility, fb_options if isinstance(fb_options, dict) else {})
+                else:
+                    visibility = validate_visibility(platform, visibility)
+            except ValueError as exc:
+                t.status, t.error = "failed", str(exc)
+                s.add(t)
+                s.commit()
+                return {"ok": False, "error": t.error}
             location = getattr(t, "location", "") or ""
-            cover_path = str(getattr(t, "cover_path", "") or "").strip()
-            if not cover_path and platform == "youtube" and isinstance(yt_options, dict):
-                cover_path = str(yt_options.get("thumbnail_path") or "").strip()
-            elif not cover_path and platform == "bilibili" and isinstance(bili_options, dict):
-                cover_path = str(bili_options.get("cover") or "").strip()
-            platform = t.platform
-            files = _loads_list(t.media_json)
+            try:
+                files, cover_path = publish_assets(t)
+                current_revision = publish_asset_revision(t)
+                if t.asset_revision and current_revision != t.asset_revision:
+                    raise ValueError("发布素材或封面已变化，请重新选择文件后入队")
+                if scheduled and t.scheduled_at and (files or cover_path) and not t.asset_revision:
+                    raise ValueError("旧预约缺少素材版本，请编辑并确认素材后重新入队")
+            except ValueError as exc:
+                t.status, t.error = "failed", str(exc)
+                s.add(t)
+                s.commit()
+                return {"ok": False, "error": t.error}
             t.status = "publishing"; t.error = ""
             self._clear_row_block(t)
             s.add(t); s.commit()

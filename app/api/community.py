@@ -145,10 +145,11 @@ async def create_live_lead(body: LiveLeadIn):
             tags=json.dumps(collections_service._collection_keywords(body.tags), ensure_ascii=False),
             score=max(0, min(int(body.score or 0), 100)),
             occurred_at=body.occurred_at)
-        session.add(row); session.commit(); session.refresh(row)
+        session.add(row); session.flush()
         lead_id = row.id
-    emit_event("live.lead.created", {"lead_id": lead_id, **body.model_dump(mode="json")},
-               aggregate_type="live_lead", aggregate_id=str(lead_id))
+        emit_event("live.lead.created", {"lead_id": lead_id, **body.model_dump(mode="json")},
+                   aggregate_type="live_lead", aggregate_id=str(lead_id), session=session)
+        session.commit()
     return {"id": lead_id, "status": "new"}
 
 
@@ -193,8 +194,9 @@ async def update_live_lead(lead_id: int, body: LiveLeadUpdate):
         if body.score is not None:
             row.score = max(0, min(int(body.score), 100))
         row.updated_at = datetime.utcnow()
-        session.add(row); session.commit(); session.refresh(row)
+        session.add(row)
         status = row.status
-    emit_event("live.lead.updated", {"lead_id": lead_id, "status": status},
-               aggregate_type="live_lead", aggregate_id=str(lead_id))
+        emit_event("live.lead.updated", {"lead_id": lead_id, "status": status},
+                   aggregate_type="live_lead", aggregate_id=str(lead_id), session=session)
+        session.commit()
     return {"ok": True, "id": lead_id, "status": status}

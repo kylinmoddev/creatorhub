@@ -46,12 +46,14 @@ def version() -> str:
 
 
 def prepare_home(home: Path) -> None:
+    from app.processes import copy_private_default
+
     home.mkdir(parents=True, exist_ok=True)
     for name in ("logs", "backups", "runtime"):
         (home / name).mkdir(exist_ok=True)
     config = home / "config.yaml"
     if not config.exists():
-        shutil.copy2(resources() / "config.example.yaml", config)
+        copy_private_default(resources() / "config.example.yaml", config)
 
 
 def snapshot(home: Path) -> Path:
@@ -63,34 +65,42 @@ def snapshot(home: Path) -> Path:
     if not db.is_absolute():
         db = home / db
     filename = home / "backups" / f"settings-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.zip"
-    with zipfile.ZipFile(filename, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.write(config, "config.yaml")
-        if db.is_file():
-            temp = home / "runtime" / f"snapshot-{uuid.uuid4().hex}.db"
-            try:
-                with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(temp)) as destination:
-                    source.backup(destination)
-                archive.write(temp, "database.db")
-            finally:
-                temp.unlink(missing_ok=True)
-        archive.writestr("README.txt", "配置与数据库快照，不包含媒体和账号 Profile。\n恢复时停止服务，将 database.db 放回 config.yaml 中 storage.db_path 对应位置。\n完整迁移请另行备份整个 user-data 及自定义目录。\n")
+    staged = filename.with_name(f".snapshot-{uuid.uuid4().hex}.tmp")
+
+    def private_open(path, flags):
+        return os.open(path, flags, 0o600)
+
+    try:
+        with open(staged, "xb", opener=private_open) as handle:
+            with zipfile.ZipFile(handle, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.write(config, "config.yaml")
+                if db.is_file():
+                    temp = home / "runtime" / f"snapshot-{uuid.uuid4().hex}.db"
+                    try:
+                        with open(temp, "xb", opener=private_open):
+                            pass
+                        with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(temp)) as destination:
+                            source.backup(destination)
+                        archive.write(temp, "database.db")
+                    finally:
+                        temp.unlink(missing_ok=True)
+                archive.writestr("README.txt", "配置与数据库快照，可能含账号或模型凭据，请妥善保管。\n恢复时停止服务，将 database.db 放回 config.yaml 中 storage.db_path 对应位置。\n完整迁移请另行备份整个 user-data 及自定义目录。\n")
+        staged.replace(filename)
+    finally:
+        staged.unlink(missing_ok=True)
     return filename
 
 
 class InstanceLock:
     def __init__(self, home: Path, name="desktop.lock"):
-        self.file = (home / "runtime" / name).open("a+b")
-        self.file.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            try:
-                msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError:
-                self.file.close()
-                raise RuntimeError("本地服务仍在使用此数据目录，请等待旧服务退出后重试。" if name == "service.lock" else "启动管理器已经打开，请检查任务栏或系统托盘。")
-        else:
-            import fcntl
-            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        from app.processes import lock_file
+
+        try:
+            self.file = lock_file(home / "runtime" / name)
+        except OSError as exc:
+            if name == "service.lock":
+                raise RuntimeError("无法锁定本地服务，请检查旧服务是否仍在运行及目录权限。") from exc
+            raise RuntimeError("无法锁定启动管理器，请检查任务栏或系统托盘及目录权限。") from exc
 
     def close(self):
         self.file.close()

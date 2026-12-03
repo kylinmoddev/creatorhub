@@ -9,7 +9,7 @@ import json
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, StrictInt
+from pydantic import BaseModel, Field, StrictInt
 from sqlalchemy import func, or_
 from sqlmodel import select
 
@@ -18,6 +18,7 @@ from app.db import get_session
 from app.models import ContentRecord, DouyinAccount, MonitorTarget
 from app.platforms.xhs import has_creator_cookies
 from app.services import contents as contents_service
+from app.services.content_cleanup import clean_content_media, schedule_content_cleanup
 from app.services import metadata as metadata_service
 from app.services import share_downloads as share_downloads_service
 from app.services import thumb_cache
@@ -255,6 +256,7 @@ async def content_media(cid: int):
             {
                 "kind": "image" if p.suffix.lower() in contents_service._CONTENT_IMAGE_EXTS else "video",
                 "url": f"/api/contents/{rec.id}/local-media/{idx}",
+                "index": idx,
             }
             for idx, p in enumerate(local_paths)
         ]
@@ -278,6 +280,7 @@ async def content_media(cid: int):
             "media_type": rec.media_type,
             "cover_url": f"/api/contents/{rec.id}/cover" if has_cover else "",
             "local_path": rec.local_path, "medias": medias,
+            "media_revision": contents_service.content_media_revision(local_paths),
             "local_url": local_video["url"] if local_video else "",
         }
 
@@ -358,49 +361,33 @@ async def batch_download_contents(body: contents_service.ContentBatchDownloadIn)
     return app_runtime.engine.enqueue_batch_content_downloads(record_ids)
 
 
-def _delete_content_files(rec: ContentRecord):
-    """只删除该作品自己的文件(按 aweme_id 前缀),不动作者文件夹其它内容。"""
-    if not rec.local_path:
-        return 0
-    p = Path(rec.local_path)
-    folder = p if p.is_dir() else p.parent
-    if not folder.exists():
-        return 0
-    n = 0
-    for f in folder.glob(f"{rec.aweme_id}_*"):
-        try:
-            f.unlink(); n += 1
-        except Exception:
-            pass
-    return n
-
-
 @router.delete("/api/contents/{cid}")
 async def del_content(cid: int, with_file: bool = True):
-    removed = 0
-    with get_session() as s:
-        rec = s.get(ContentRecord, cid)
-        if not rec:
+    with get_session() as session:
+        record = session.get(ContentRecord, cid)
+        if not record:
             raise HTTPException(404, "记录不存在")
-        if with_file:
-            removed = _delete_content_files(rec)
-        s.delete(rec); s.commit()
-    return {"ok": True, "files_removed": removed}
+        cleanup_ids = schedule_content_cleanup(session, record) if with_file else []
+        session.delete(record)
+        session.commit()
+    return {"ok": True, "files_removed": clean_content_media(cleanup_ids)}
 
 
 @router.post("/api/contents/batch-delete")
 async def batch_del_contents(body: contents_service.IdsIn):
-    deleted = removed = 0
-    with get_session() as s:
-        for cid in body.ids:
-            rec = s.get(ContentRecord, cid)
-            if not rec:
+    deleted = 0
+    cleanup_ids = []
+    with get_session() as session:
+        for cid in dict.fromkeys(body.ids):
+            record = session.get(ContentRecord, cid)
+            if not record:
                 continue
             if body.with_file:
-                removed += _delete_content_files(rec)
-            s.delete(rec); deleted += 1
-        s.commit()
-    return {"ok": True, "deleted": deleted, "files_removed": removed}
+                cleanup_ids.extend(schedule_content_cleanup(session, record))
+            session.delete(record)
+            deleted += 1
+        session.commit()
+    return {"ok": True, "deleted": deleted, "files_removed": clean_content_media(cleanup_ids)}
 
 
 class RepostIn(BaseModel):
@@ -416,13 +403,14 @@ class RepostIn(BaseModel):
     visibility: str = "public"           # 抖音:public | friends | private
     allow_save: bool = True              # 抖音:是否允许他人保存
     media_order: list[StrictInt] | None = None  # 剔除/调序后保留的图片原始序号(按新顺序);None=全部原序
+    media_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 async def _repost_content(cid: int, body: RepostIn, target_platform: str, request: Request = None):
     """把已下载作品转成目标平台(xhs / douyin / shipinhao / kuaishou / tiktok)的发布任务。"""
     if not app_runtime.engine:
         raise HTTPException(503, "引擎未就绪")
-    from app.api.publishing import _norm_publish_action, _validate_cover_path
+    from app.api.publishing import _norm_publish_action, _validate_cover_path, _validate_publish_visibility
     with get_session() as s:
         def create():
             rec = s.get(ContentRecord, cid)
@@ -450,8 +438,9 @@ async def _repost_content(cid: int, body: RepostIn, target_platform: str, reques
                     cover_path=cover_path,
                     publish_action=publish_action,
                     save_as_draft=bool(body.save_as_draft),
-                    visibility=body.visibility if body.visibility in ("public", "friends", "private") else "public",
+                    visibility=_validate_publish_visibility(target_platform, body.visibility),
                     allow_save=bool(body.allow_save), media_order=body.media_order,
+                    media_revision=body.media_revision,
                     scheduled_at=metadata_service._parse_when(body.scheduled_at, acc.timezone_id), session=s)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc

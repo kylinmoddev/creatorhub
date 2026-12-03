@@ -12,17 +12,21 @@ import uuid
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field as PydanticField
-from sqlalchemy import func
+from sqlalchemy import func, tuple_
 from sqlmodel import select
 
 from app import runtime as app_runtime
 from app.api.accounts import _clean_account_tags, _parse_account_tags
 from app.api.publishing import (
     _norm_publish_action,
+    _pin_publish_assets,
     _publish_dict,
     _publish_title_cap,
     _resolve_task_cover_path,
+    _set_facebook_visibility,
+    _set_youtube_visibility,
     _validate_non_xhs_publish_files,
+    _validate_publish_visibility,
 )
 from app.browser.backends import ACCOUNT_BROWSER_BACKENDS, LOCAL_BACKEND
 from app.browser.manager import normalize_proxy
@@ -54,6 +58,7 @@ from app.platforms.rednote import has_web_session as rednote_has_web_session, we
 from app.platforms.xhs import has_creator_cookies
 from app.progress_hub import progress_hub
 from app.scheduling import utc_iso
+from app.submissions import get_submission_receipt, submit_once
 from app.services import account_profiles as account_profiles_service
 from app.services import browser_runtimes as browser_runtimes_service
 from app.services import contents as contents_service
@@ -1530,7 +1535,7 @@ def _resolve_record_local_files(source_kind: str, rec: Any) -> list[Path]:
 
 
 @router.get("/api/matrix/media-hub")
-async def list_media_hub(
+def list_media_hub(
     platform: str = "",
     source_kind: str = "all",
     media_type: str = "",
@@ -1554,24 +1559,81 @@ async def list_media_hub(
 
     unified: list[dict[str, Any]] = []
     source_counts = {"monitor": 0, "collection": 0, "own": 0, "share": 0, "local": 0, "remix": 0}
+    paged_total = None
+    windowed = src == "all" and sort == "latest" and not query_text
+    omitted = {}
+    common_order = {
+        "monitor": (ContentRecord, ContentRecord.created_at, ContentRecord.like_count),
+        "collection": (KeywordCollectionContent, KeywordCollectionContent.created_at, KeywordCollectionContent.like_count),
+        "own": (AccountWork, func.coalesce(AccountWork.fetched_at, AccountWork.created_at), AccountWork.like_count),
+        "share": (ShareDownloadRecord, ShareDownloadRecord.created_at, None),
+    }
 
     with get_session() as session:
+        def row_count(statement):
+            count = statement.with_only_columns(func.count(), maintain_column_froms=True)
+            return session.scalar(count) or 0
+
+        def selected_rows(kind, statement):
+            if src not in {"all", kind}:
+                source_counts[kind] = row_count(statement)
+                return ()
+            if windowed and kind in common_order:
+                source_counts[kind] = row_count(statement)
+                model, captured, likes = common_order[kind]
+                if (kind == "own" and local_only) or (kind == "share" and min_likes):
+                    return ()
+                if local_only:
+                    if kind == "share":
+                        statement = statement.where(ShareDownloadRecord.status == "done")
+                    else:
+                        statement = statement.where(model.download_status == "done", model.local_path != "")
+                if m_type in {"video", "images"}:
+                    if kind == "share":
+                        is_image = func.coalesce(ShareDownloadRecord.media_type, "").in_(("images", "image", "gallery"))
+                        statement = statement.where(is_image if m_type == "images" else ~is_image)
+                    else:
+                        statement = statement.where(model.media_type == m_type)
+                if transcript_only:
+                    latest_status = select(ContentTranscript.status).where(
+                        ContentTranscript.source_kind == kind, ContentTranscript.source_id == model.id
+                    ).order_by(ContentTranscript.id.desc()).limit(1).scalar_subquery()
+                    statement = statement.where(latest_status == "done")
+                order = [captured.desc()]
+                if likes is not None:
+                    visible_likes = func.coalesce(likes, 0)
+                    statement = statement.where(visible_likes >= min_likes)
+                    order.append(visible_likes.desc())
+                order.append(model.id.asc())
+                visible = row_count(statement)
+                limit = min(page * page_size, visible)
+                omitted[kind] = max(0, visible - limit)
+                statement = statement.order_by(*order).limit(limit)
+            return session.exec(statement.execution_options(yield_per=256))
+
         # 一次性加载最新文案状态索引，供卡片徽章和「仅已提文案」快筛使用
         tr_map: dict[tuple[str, int], dict[str, Any]] = {}
-        for tr_id, tr_sk, tr_sid, tr_st, tr_pr in session.exec(
-            select(
-                ContentTranscript.id,
-                ContentTranscript.source_kind,
-                ContentTranscript.source_id,
-                ContentTranscript.status,
-                ContentTranscript.analysis_preset,
-            ).order_by(ContentTranscript.id.asc())
-        ).all():
-            tr_map[(str(tr_sk), int(tr_sid or 0))] = {
-                "transcript_id": int(tr_id or 0),
-                "transcript_status": str(tr_st or ""),
-                "transcript_preset": str(tr_pr or ""),
-            }
+        transcripts = select(
+            ContentTranscript.id,
+            ContentTranscript.source_kind,
+            ContentTranscript.source_id,
+            ContentTranscript.status,
+            ContentTranscript.analysis_preset,
+        )
+        if src != "all":
+            transcripts = transcripts.where(ContentTranscript.source_kind == src)
+        def read_transcript_statuses(session, statement):
+            for tr_id, tr_sk, tr_sid, tr_st, tr_pr in session.exec(
+                    statement.order_by(ContentTranscript.id.asc()).execution_options(yield_per=256)):
+                tr_map[(str(tr_sk), int(tr_sid or 0))] = {
+                    "transcript_id": int(tr_id or 0),
+                    "transcript_status": str(tr_st or ""),
+                    "transcript_preset": str(tr_pr or ""),
+                }
+        if not windowed:
+            read_transcript_statuses(session, transcripts)
+        elif transcript_only:
+            read_transcript_statuses(session, transcripts.where(ContentTranscript.source_kind.in_(("local", "remix"))))
         mon_map = {}
         for m in session.exec(select(MonitorTarget)).all():
             if m.id is not None:
@@ -1586,10 +1648,27 @@ async def list_media_hub(
         m_stmt = select(ContentRecord)
         if pf_filter:
             m_stmt = m_stmt.where(ContentRecord.platform == pf_filter)
-        for r in session.exec(m_stmt).all():
-            source_counts["monitor"] += 1
-            if src not in {"all", "monitor"}:
-                continue
+        if src == "monitor" and not query_text and not transcript_only:
+            source_counts["monitor"] = row_count(m_stmt)
+            if local_only:
+                m_stmt = m_stmt.where(ContentRecord.download_status == "done", ContentRecord.local_path != "")
+            if m_type in {"video", "images"}:
+                m_stmt = m_stmt.where(ContentRecord.media_type == m_type)
+            if min_likes:
+                m_stmt = m_stmt.where(ContentRecord.like_count >= min_likes)
+            paged_total = row_count(m_stmt)
+            page = min(page, max(1, (paged_total + page_size - 1) // page_size))
+            captured = ContentRecord.created_at.desc()
+            liked = func.coalesce(ContentRecord.like_count, 0).desc()
+            order = {
+                "likes_desc": (liked, captured),
+                "comments_desc": (func.coalesce(ContentRecord.comment_count, 0).desc(), liked),
+                "publish_desc": (func.coalesce(ContentRecord.create_time, 0).desc(), captured),
+            }.get(sort, (captured, liked))
+            m_stmt = m_stmt.order_by(*order, ContentRecord.id.asc()).offset((page - 1) * page_size).limit(page_size)
+        for r in selected_rows("monitor", m_stmt):
+            if paged_total is None and not windowed:
+                source_counts["monitor"] += 1
             local_ready = bool(r.download_status == "done" and r.local_path)
             if local_only and not local_ready:
                 continue
@@ -1632,10 +1711,9 @@ async def list_media_hub(
         k_stmt = select(KeywordCollectionContent)
         if pf_filter:
             k_stmt = k_stmt.where(KeywordCollectionContent.platform == pf_filter)
-        for r in session.exec(k_stmt).all():
-            source_counts["collection"] += 1
-            if src not in {"all", "collection"}:
-                continue
+        for r in selected_rows("collection", k_stmt):
+            if not windowed:
+                source_counts["collection"] += 1
             local_ready = bool(r.download_status == "done" and r.local_path)
             if local_only and not local_ready:
                 continue
@@ -1678,10 +1756,9 @@ async def list_media_hub(
         o_stmt = select(AccountWork)
         if pf_filter:
             o_stmt = o_stmt.where(AccountWork.platform == pf_filter)
-        for r in session.exec(o_stmt).all():
-            source_counts["own"] += 1
-            if src not in {"all", "own"}:
-                continue
+        for r in selected_rows("own", o_stmt):
+            if not windowed:
+                source_counts["own"] += 1
             if local_only:
                 continue
             if m_type in {"video", "images"} and r.media_type != m_type:
@@ -1724,10 +1801,9 @@ async def list_media_hub(
                 "twitter": ("twitter", "x"),
             }.get(pf_filter, (pf_filter,))
             s_stmt = s_stmt.where(ShareDownloadRecord.platform.in_(share_pf_aliases))
-        for r in session.exec(s_stmt).all():
-            source_counts["share"] += 1
-            if src not in {"all", "share"}:
-                continue
+        for r in selected_rows("share", s_stmt):
+            if not windowed:
+                source_counts["share"] += 1
             local_ready = r.status == "done"
             if local_only and not local_ready:
                 continue
@@ -1771,10 +1847,8 @@ async def list_media_hub(
         l_stmt = select(ContentTranscript).where(ContentTranscript.source_kind == "local")
         if pf_filter:
             l_stmt = l_stmt.where(ContentTranscript.platform == pf_filter)
-        for r in session.exec(l_stmt).all():
+        for r in selected_rows("local", l_stmt):
             source_counts["local"] += 1
-            if src not in {"all", "local"}:
-                continue
             local_files = _resolve_record_local_files("local", r)
             local_ready = len(local_files) > 0
             if local_only and not local_ready:
@@ -1888,19 +1962,20 @@ async def list_media_hub(
                 "_captured_ts": ts_dt.timestamp() if ts_dt else 0,
             })
 
-    # 附加文案提取状态标记并支持「仅已提文案」筛选
-    filtered_unified: list[dict[str, Any]] = []
-    for row in unified:
+    def add_transcript_status(row):
         tr_info = tr_map.get((row["source_kind"], int(row["id"] or 0)))
-        if row["source_kind"] == "local" and not tr_info:
-            tr_info = tr_map.get(("local", int(row["id"] or 0)))
         row["transcript_id"] = tr_info["transcript_id"] if tr_info else None
         row["transcript_status"] = tr_info["transcript_status"] if tr_info else ""
         row["transcript_preset"] = tr_info["transcript_preset"] if tr_info else ""
-        if transcript_only and row["transcript_status"] != "done":
-            continue
-        filtered_unified.append(row)
-    unified = filtered_unified
+
+    if not windowed:
+        for row in unified:
+            add_transcript_status(row)
+        if transcript_only:
+            unified = [row for row in unified if row["transcript_status"] == "done"]
+    elif transcript_only:
+        unified = [row for row in unified if row["source_kind"] in common_order
+                   or tr_map.get((row["source_kind"], row["id"]), {}).get("transcript_status") == "done"]
 
     if sort == "likes_desc":
         unified.sort(key=lambda x: (x["like_count"], x["_captured_ts"]), reverse=True)
@@ -1911,12 +1986,20 @@ async def list_media_hub(
     else:
         unified.sort(key=lambda x: (x["_captured_ts"], x["like_count"]), reverse=True)
 
-    total = len(unified)
+    total = len(unified) + sum(omitted.values()) if paged_total is None else paged_total
     pages = max(1, (total + page_size - 1) // page_size)
     page = min(page, pages)
+    page_rows = unified[(page - 1) * page_size : page * page_size] if paged_total is None else unified
+    if windowed and page_rows:
+        references = [(row["source_kind"], row["id"]) for row in page_rows]
+        with get_session() as session:
+            read_transcript_statuses(session, transcripts.where(tuple_(
+                ContentTranscript.source_kind, ContentTranscript.source_id).in_(references)))
+        for row in page_rows:
+            add_transcript_status(row)
     items = [
         {k: v for k, v in row.items() if k != "_captured_ts"}
-        for row in unified[(page - 1) * page_size : page * page_size]
+        for row in page_rows
     ]
 
     return {
@@ -2285,7 +2368,27 @@ class MatrixBatchPublishIn(BaseModel):
 
 
 @router.post("/api/matrix/publish-batch")
-async def create_matrix_batch_publish(body: MatrixBatchPublishIn):
+async def create_matrix_batch_publish(body: MatrixBatchPublishIn, request: Request = None):
+    with get_session() as session:
+        payload, _ = submit_once(
+            session, request=request, scope="matrix-publish", body=body,
+            create=lambda: _create_matrix_batch_publish(session, body),
+        )
+    return payload
+
+
+@router.get("/api/matrix/publish-batch/receipt")
+async def matrix_publish_receipt(request: Request):
+    with get_session() as session:
+        receipt = get_submission_receipt(
+            session, scope="matrix-publish", key=request.headers.get("idempotency-key", ""))
+    if receipt is None:
+        raise HTTPException(404, "尚无此批次的入队回执")
+    return {"created_count": receipt["created_count"],
+            "task_ids": [task["id"] for task in receipt["tasks"]]}
+
+
+def _create_matrix_batch_publish(session, body: MatrixBatchPublishIn) -> dict:
     target_ids = [int(x) for x in (body.account_ids or []) if int(x) > 0]
     seen_ids: set[int] = set()
     ordered_ids: list[int] = []
@@ -2304,130 +2407,131 @@ async def create_matrix_batch_publish(body: MatrixBatchPublishIn):
     created_tasks: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
 
-    with get_session() as session:
-        for idx, aid in enumerate(ordered_ids):
-            acc = session.get(DouyinAccount, aid)
-            if not acc or acc.platform not in ALL_PLATFORMS:
-                skipped.append({"account_id": aid, "reason": "账号不存在或平台不支持"})
-                continue
-            if str(acc.account_role or "hybrid").strip().lower() == "crawler":
-                skipped.append({
-                    "account_id": aid,
-                    "account_name": _account_display_name(acc, aid),
-                    "platform": acc.platform,
-                    "reason": "账号角色为「仅采集号 (crawler)」，已禁止执行作品发布",
-                })
-                continue
-            has_read, has_creator = _account_login_flags(acc)
-            if acc.status == "invalid" or (acc.platform == "xhs" and not has_creator) or (
-                acc.platform != "xhs" and not (has_creator or has_read or acc.cookie)
-            ):
-                skipped.append({
-                    "account_id": aid,
-                    "account_name": _account_display_name(acc, aid),
-                    "platform": acc.platform,
-                    "reason": "账号登录态失效或未完成创作者授权",
-                })
-                continue
+    for idx, aid in enumerate(ordered_ids):
+        acc = session.get(DouyinAccount, aid)
+        if not acc or acc.platform not in ALL_PLATFORMS:
+            skipped.append({"account_id": aid, "reason": "账号不存在或平台不支持"})
+            continue
+        if str(acc.account_role or "hybrid").strip().lower() == "crawler":
+            skipped.append({
+                "account_id": aid,
+                "account_name": _account_display_name(acc, aid),
+                "platform": acc.platform,
+                "reason": "账号角色为「仅采集号 (crawler)」，已禁止执行作品发布",
+            })
+            continue
+        has_read, has_creator = _account_login_flags(acc)
+        if acc.status == "invalid" or (acc.platform == "xhs" and not has_creator) or (
+            acc.platform != "xhs" and not (has_creator or has_read or acc.cookie)
+        ):
+            skipped.append({
+                "account_id": aid,
+                "account_name": _account_display_name(acc, aid),
+                "platform": acc.platform,
+                "reason": "账号登录态失效或未完成创作者授权",
+            })
+            continue
 
-            ov = body.platform_overrides.get(acc.platform)
-            eff_title = (ov.title if (ov and ov.title is not None) else body.title).strip()
-            eff_desc = ov.desc if (ov and ov.desc is not None) else body.desc
-            eff_topics = (ov.topics if (ov and ov.topics is not None) else body.topics).strip()
-            eff_vis = (ov.visibility if ov else "public")
-            allowed_vis = {"public", "friends", "unlisted", "private"} if acc.platform == "youtube" else {"public", "friends", "private"}
-            if eff_vis not in allowed_vis:
-                eff_vis = "public"
-            bili_opts = dict((ov.bili_options if ov else {}) or {})
-            yt_opts = dict((ov.yt_options if ov else {}) or {})
-            acc_cov_ov = (body.account_cover_overrides.get(aid) or "").strip()
-            raw_cover = (
-                acc_cov_ov
-                or (ov.cover_path if (ov and ov.cover_path is not None) else body.cover_path)
-                or ""
-            )
+        ov = body.platform_overrides.get(acc.platform)
+        eff_title = (ov.title if (ov and ov.title is not None) else body.title).strip()
+        eff_desc = ov.desc if (ov and ov.desc is not None) else body.desc
+        eff_topics = (ov.topics if (ov and ov.topics is not None) else body.topics).strip()
+        bili_opts = dict((ov.bili_options if ov else {}) or {})
+        yt_opts = dict((ov.yt_options if ov else {}) or {})
+        fb_opts = dict((ov.fb_options if ov else {}) or {})
+        acc_cov_ov = (body.account_cover_overrides.get(aid) or "").strip()
+        raw_cover = (
+            acc_cov_ov
+            or (ov.cover_path if (ov and ov.cover_path is not None) else body.cover_path)
+            or ""
+        )
 
-            # 校验该平台媒体合法性（优先使用账号专属派生变体文件覆盖）
-            acc_media_ov = [str(p).strip() for p in (body.account_media_overrides.get(aid) or []) if str(p).strip()]
-            candidate_paths = acc_media_ov if acc_media_ov else list(body.media_paths or [])
-            if acc.platform == "twitter" and body.media_type == "images" and len(candidate_paths) > 4:
-                candidate_paths = candidate_paths[:4]
-            if acc.platform == "instagram" and len(candidate_paths) > 10:
-                candidate_paths = candidate_paths[:10]
-            if acc.platform == "facebook" and body.media_type == "images" and len(candidate_paths) > 20:
-                candidate_paths = candidate_paths[:20]
+        # 校验该平台媒体合法性（优先使用账号专属派生变体文件覆盖）
+        acc_media_ov = [str(p).strip() for p in (body.account_media_overrides.get(aid) or []) if str(p).strip()]
+        candidate_paths = acc_media_ov if acc_media_ov else list(body.media_paths or [])
+        if acc.platform == "twitter" and body.media_type == "images" and len(candidate_paths) > 4:
+            candidate_paths = candidate_paths[:4]
+        if acc.platform == "instagram" and len(candidate_paths) > 10:
+            candidate_paths = candidate_paths[:10]
+        if acc.platform == "facebook" and body.media_type == "images" and len(candidate_paths) > 20:
+            candidate_paths = candidate_paths[:20]
 
-            try:
-                eff_cover = _resolve_task_cover_path(acc.platform, raw_cover, bili_opts, yt_opts)
-                if eff_cover:
-                    if acc.platform == "youtube":
-                        yt_opts["thumbnail_path"] = eff_cover
-                    elif acc.platform == "bilibili":
-                        bili_opts["cover"] = eff_cover
-                if save_as_draft and not candidate_paths:
-                    if not (eff_title or eff_desc.strip() or eff_cover):
-                        raise ValueError("暂存本地草稿请至少填写标题/正文或上传媒体/封面")
-                    paths = []
-                elif acc.platform in {"xhs", "rednote"}:
-                    from app.platforms.xhs.media import validate_publish_files
-                    paths = validate_publish_files(body.media_type, candidate_paths)
-                else:
-                    paths = _validate_non_xhs_publish_files(acc.platform, body.media_type, candidate_paths)
-                    if acc.platform in {"twitter", "facebook"} and not paths and not (eff_title or eff_desc.strip()):
-                        raise ValueError(f"{'Twitter' if acc.platform == 'twitter' else 'Facebook'} 发布需填写文本或上传媒体")
-            except (HTTPException, ValueError) as exc:
-                reason = exc.detail if isinstance(exc, HTTPException) else str(exc)
-                skipped.append({
-                    "account_id": aid,
-                    "account_name": _account_display_name(acc, aid),
-                    "platform": acc.platform,
-                    "reason": str(reason),
-                })
-                continue
-
-            title_cap = _publish_title_cap(acc.platform)
-            norm_title = (
-                weighted_truncate(eff_title, 20)
-                if acc.platform == "rednote"
-                else eff_title[:title_cap]
-            )
-
-            base_when = metadata_service._parse_when(body.scheduled_at, acc.timezone_id)
-            if stagger > 0 and len(created_tasks) > 0:
-                anchor = base_when or datetime.utcnow()
-                sched_time = anchor + timedelta(minutes=stagger * len(created_tasks))
+        try:
+            if acc.platform == "youtube":
+                requested = ov.visibility if ov and "visibility" in ov.model_fields_set else None
+                eff_vis = _set_youtube_visibility(yt_opts, requested)
+            elif acc.platform == "facebook":
+                eff_vis = _set_facebook_visibility(fb_opts, ov.visibility if ov else "public")
             else:
-                sched_time = base_when
+                eff_vis = _validate_publish_visibility(acc.platform, ov.visibility if ov else "public")
+            eff_cover = _resolve_task_cover_path(acc.platform, raw_cover, bili_opts, yt_opts)
+            if eff_cover:
+                if acc.platform == "youtube":
+                    yt_opts["thumbnail_path"] = eff_cover
+                elif acc.platform == "bilibili":
+                    bili_opts["cover"] = eff_cover
+            if save_as_draft and not candidate_paths:
+                if not (eff_title or eff_desc.strip() or eff_cover):
+                    raise ValueError("暂存本地草稿请至少填写标题/正文或上传媒体/封面")
+                paths = []
+            elif acc.platform in {"xhs", "rednote"}:
+                from app.platforms.xhs.media import validate_publish_files
+                paths = validate_publish_files(body.media_type, candidate_paths)
+            else:
+                paths = _validate_non_xhs_publish_files(acc.platform, body.media_type, candidate_paths)
+                if acc.platform in {"twitter", "facebook"} and not paths and not (eff_title or eff_desc.strip()):
+                    raise ValueError(f"{'Twitter' if acc.platform == 'twitter' else 'Facebook'} 发布需填写文本或上传媒体")
+        except (HTTPException, ValueError) as exc:
+            reason = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            skipped.append({
+                "account_id": aid,
+                "account_name": _account_display_name(acc, aid),
+                "platform": acc.platform,
+                "reason": str(reason),
+            })
+            continue
 
-            task = PublishTask(
-                platform=acc.platform,
-                account_id=aid,
-                media_type=body.media_type,
-                title=norm_title,
-                desc=eff_desc,
-                topics=eff_topics,
-                location=(body.location or "").strip()[:60],
-                cover_path=eff_cover,
-                publish_action=publish_action,
-                status="draft" if save_as_draft else "pending",
-                visibility=eff_vis,
-                media_json=json.dumps(paths),
-                bili_options_json=json.dumps(bili_opts, ensure_ascii=False),
-                ig_options_json=json.dumps((ov.ig_options if ov else {}) or {}, ensure_ascii=False),
-                tw_options_json=json.dumps((ov.tw_options if ov else {}) or {}, ensure_ascii=False),
-                fb_options_json=json.dumps((ov.fb_options if ov else {}) or {}, ensure_ascii=False),
-                yt_options_json=json.dumps(yt_opts, ensure_ascii=False),
-                scheduled_at=sched_time,
-                scheduled_at_is_utc=True,
-                source_platform=body.source_platform or "",
-                source_content_id=body.source_content_id,
-            )
-            session.add(task)
-            session.flush()
-            created_tasks.append(_publish_dict(task))
+        title_cap = _publish_title_cap(acc.platform)
+        norm_title = (
+            weighted_truncate(eff_title, 20)
+            if acc.platform == "rednote"
+            else eff_title[:title_cap]
+        )
 
-        if created_tasks:
-            session.commit()
+        base_when = metadata_service._parse_when(body.scheduled_at, acc.timezone_id)
+        if stagger > 0 and len(created_tasks) > 0:
+            anchor = base_when or datetime.utcnow()
+            sched_time = anchor + timedelta(minutes=stagger * len(created_tasks))
+        else:
+            sched_time = base_when
+
+        task = PublishTask(
+            platform=acc.platform,
+            account_id=aid,
+            media_type=body.media_type,
+            title=norm_title,
+            desc=eff_desc,
+            topics=eff_topics,
+            location=(body.location or "").strip()[:60],
+            cover_path=eff_cover,
+            publish_action=publish_action,
+            status="draft" if save_as_draft else "pending",
+            visibility=eff_vis,
+            media_json=json.dumps(paths),
+            bili_options_json=json.dumps(bili_opts, ensure_ascii=False),
+            ig_options_json=json.dumps((ov.ig_options if ov else {}) or {}, ensure_ascii=False),
+            tw_options_json=json.dumps((ov.tw_options if ov else {}) or {}, ensure_ascii=False),
+            fb_options_json=json.dumps(fb_opts, ensure_ascii=False),
+            yt_options_json=json.dumps(yt_opts, ensure_ascii=False),
+            scheduled_at=sched_time,
+            scheduled_at_is_utc=True,
+            source_platform=body.source_platform or "",
+            source_content_id=body.source_content_id,
+        )
+        _pin_publish_assets(task)
+        session.add(task)
+        session.flush()
+        created_tasks.append(_publish_dict(task))
 
     if not created_tasks and skipped:
         first_reason = skipped[0].get("reason") or "所选账号不满足该媒体类型的发布要求"

@@ -24,6 +24,7 @@ from app.event_center import dispatch_pending
 from app.logging_setup import configure_logging, shutdown_logging
 from app.progress_hub import progress_hub
 from app.platforms.channels import recover_stale_system_proxy
+from app.processes import lock_file
 from app.profiles import migrate_identities, seed_proxy_pool
 from app.risk_admin import load_persisted_risk_settings
 from app.services import browser_runtimes as browser_runtimes_service
@@ -31,12 +32,33 @@ from app.services import login_sessions as login_sessions_service
 from app.services import metadata as metadata_service
 from app.services import share_downloads as share_downloads_service
 from app.services import watch_records as watch_records_service
+from app.services.content_cleanup import clean_content_media
 
 log = logging.getLogger("creatorhub.startup")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    db_path = app_runtime.cfg.db_path
+    if db_path == ":memory:":
+        async with _workbench_lifespan(app):
+            yield
+        return
+
+    database = Path(db_path).resolve()
+    try:
+        lock = lock_file(database.with_name(database.name + ".lock"))
+    except BlockingIOError as exc:
+        raise RuntimeError("此数据库正在由其他 CreatorHub 服务使用") from exc
+    except OSError as exc:
+        raise RuntimeError("无法锁定 CreatorHub 数据库，请检查是否已有服务运行及目录权限") from exc
+    with lock:
+        async with _workbench_lifespan(app):
+            yield
+
+
+@asynccontextmanager
+async def _workbench_lifespan(app: FastAPI):
     log_dir = configure_logging(app_runtime.cfg)
     startup_notes: list[str] = []
     loaded_overrides: list[str] = []
@@ -44,6 +66,10 @@ async def lifespan(app: FastAPI):
     try:
         progress_hub.bind_loop(asyncio.get_running_loop())
         init_db(app_runtime.cfg.db_path)
+        try:
+            clean_content_media()
+        except Exception:
+            log.exception("素材清理任务仍等待重试")
         from app.agent.runtime import recover_interrupted, shutdown as shutdown_agent
         recover_interrupted()
         try:
@@ -174,7 +200,7 @@ async def lifespan(app: FastAPI):
             startup_notes.append(f"清理过期风控事件={pruned_risk_events}")
         recovered = app_runtime.engine.recover_interrupted_tasks()
         if recovered:
-            log.warning("启动时检测到 %d 条上次中断的写/采集任务，已按安全边界标记待核对或待恢复", recovered)
+            log.warning("启动时检测到 %d 条上次中断的任务，已标记待核对或待恢复", recovered)
         app_runtime.engine.start()
 
         from app.engine.im_receiver import ImReceiverManager

@@ -13,6 +13,7 @@ from app.diagnostics import (
     build_clipboard_report,
     build_diagnostic_summary,
     build_diagnostic_zip,
+    build_job_diagnostics,
 )
 from app.logging_setup import (
     clear_log_files,
@@ -130,6 +131,11 @@ async def get_diagnostic_logs(
 @router.get("/api/diagnostics/summary")
 async def get_diagnostic_summary():
     return build_diagnostic_summary()
+
+
+@router.get("/api/diagnostics/tasks")
+def get_task_diagnostics():
+    return build_job_diagnostics()
 
 
 @router.put("/api/diagnostics/log-level")

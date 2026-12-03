@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 from fastapi.responses import HTMLResponse
 
 from app import runtime as app_runtime
@@ -32,5 +32,8 @@ async def index():
 
 
 @router.get("/health")
-async def health():
+async def health(response: Response):
+    instance = os.environ.get("CREATORHUB_LAUNCH_INSTANCE")
+    if instance:
+        response.headers["X-CreatorHub-Instance"] = instance
     return {"status": "ok"}

@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from ...browser.human_interaction import DEFAULT_HUMAN_ENGINE, human_wait
 from ...browser.identity import Identity
 from ...browser.manager import BrowserManager
+from ...publish_visibility import facebook_visibility
 from .._submit import notify_stage as _notify_stage
 from .extract import extract_graphql_posts, parse_facebook_aweme, parse_ndjson_payloads
 from .protocol import has_facebook_login_cookies
@@ -388,14 +389,20 @@ async def _open_composer_dialog(page, dismiss_overlays) -> Tuple[Any, str]:
     return None, "未能打开发帖编辑弹窗"
 
 
-async def _apply_privacy_range(page, dialog, privacy: str) -> None:
-    """在个人主页发帖弹窗中尝试设置可见性（public / friends / private）。"""
-    key = str(privacy or "public").strip().lower()
-    if key == "self":
-        key = "private"
-    labels = PRIVACY_LABELS.get(key)
+async def _apply_privacy_range(page, dialog, privacy: str) -> bool:
+    """Confirm the selected audience on the composer before proceeding."""
+    labels = PRIVACY_LABELS.get(privacy)
     if not labels:
-        return
+        return False
+    audience_texts = {label.casefold() for label in labels}
+
+    async def audience_confirmed(button) -> bool:
+        current = [
+            await button.get_attribute("aria-label"),
+            *(await button.inner_text()).splitlines(),
+        ]
+        return any(text and text.strip().casefold() in audience_texts for text in current)
+
     try:
         # 定位弹窗顶部受众按钮（通常在作者名下方，包含当前受众文案）
         all_labels = [lbl for vals in PRIVACY_LABELS.values() for lbl in vals]
@@ -413,10 +420,9 @@ async def _apply_privacy_range(page, dialog, privacy: str) -> None:
                 trigger = cand
                 break
         if trigger is None:
-            return
-        cur_txt = (await trigger.inner_text() or "").strip()
-        if any(lbl.lower() in cur_txt.lower() for lbl in labels):
-            return
+            return False
+        if await audience_confirmed(trigger):
+            return True
         await DEFAULT_HUMAN_ENGINE.click_locator(trigger, page=page, timeout=3000)
         await human_wait(page, 1000)
 
@@ -430,14 +436,17 @@ async def _apply_privacy_range(page, dialog, privacy: str) -> None:
                 await DEFAULT_HUMAN_ENGINE.click_locator(opt, page=page, timeout=3000)
                 await human_wait(page, 600)
                 break
+        else:
+            return False
 
         done_btn = await _find_first_visible(
             page, COMPOSER_DONE_BUTTON_SELECTORS, timeout_ms=3000, reverse=True)
         if done_btn is not None:
             await DEFAULT_HUMAN_ENGINE.click_locator(done_btn, page=page, timeout=3000)
             await human_wait(page, 800)
+        return await audience_confirmed(trigger)
     except Exception:
-        pass
+        return False
 
 
 async def _find_composer_file_input(page, dialog, timeout_ms: int = 0):
@@ -772,7 +781,10 @@ async def publish_facebook(
     page_id = str(opts.get("page_id") or "").strip()
     target_group = str(opts.get("group_url") or "").strip()
     first_comment = str(opts.get("first_comment") or "").strip()
-    privacy = str(opts.get("privacy") or visibility or "public").strip().lower()
+    try:
+        privacy = facebook_visibility(visibility, opts)
+    except ValueError as exc:
+        return False, "", str(exc)
 
     paths, val_err = validate_facebook_publish_files(media_type, files)
     if val_err:
@@ -988,7 +1000,8 @@ async def publish_facebook(
 
         # 5) 个人主页可见性设置
         if target_type == "profile" and not target_group and not page_id:
-            await _apply_privacy_range(page, composer_dialog, privacy)
+            if not await _apply_privacy_range(page, composer_dialog, privacy):
+                return False, "", "无法确认 Facebook 发帖受众，请检查平台界面的可见范围后重试"
 
         # 5.5) 平台草稿箱模式：绝不点击 Post/发布，尝试关闭弹窗触发「Save draft / 保存草稿」
         if save_as_draft:

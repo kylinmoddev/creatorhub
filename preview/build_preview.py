@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import sys
+import tempfile
 import json
 from html import escape
 from pathlib import Path
@@ -54,13 +55,73 @@ def build_guide(destination: Path) -> None:
         (folder / "index.html").write_text(html, encoding="utf-8")
 
 
+def build_demo_exports(destination: Path) -> None:
+    from openpyxl import Workbook
+
+    exports = {
+        "creatorhub_keyword_collection_demo.xlsx": (
+            ("关键词", "作品", "平台"),
+            ("城市漫游", "把普通的一天剪成一段小电影", "抖音"),
+        ),
+        "creatorhub_share_download_history_demo.xlsx": (
+            ("作品", "平台", "下载状态"),
+            ("周末城市漫游路线", "小红书", "已完成"),
+        ),
+        "creatorhub_transcripts_demo.xlsx": (
+            ("作品", "文案", "状态"),
+            ("城市漫游", "从清晨的第一束光，到傍晚的城市街角。", "已提取"),
+        ),
+    }
+    destination.mkdir(exist_ok=True)
+    for filename, rows in exports.items():
+        workbook = Workbook()
+        workbook.active.title = "演示数据"
+        for row in rows:
+            workbook.active.append(row)
+        workbook.save(destination / filename)
+        workbook.close()
+
+
 def build(destination: Path) -> None:
+    if destination.is_symlink():
+        raise ValueError(f"preview destination cannot be a symbolic link: {destination}")
     destination = destination.resolve()
     if destination == ROOT or ROOT not in destination.parents:
         raise ValueError(f"preview destination must stay inside the repository: {destination}")
     if destination.exists():
-        shutil.rmtree(destination)
-    destination.mkdir(parents=True)
+        if not destination.is_dir():
+            raise ValueError(f"preview destination is not a directory: {destination}")
+        if any(destination.iterdir()) and not (destination / ".creatorhub-preview").is_file():
+            old_index = destination / "index.html"
+            legacy = (
+                (destination / ".nojekyll").is_file() and (destination / "demo-api.js").is_file()
+                and old_index.is_file() and 'data-preview="true"' in old_index.read_text(encoding="utf-8")
+            )
+            if not legacy:
+                raise ValueError(f"refusing to replace a directory without CreatorHub preview files: {destination}")
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=".creatorhub-preview-", dir=destination.parent))
+    staged, previous = work / "new", work / "previous"
+    try:
+        _build_files(staged)
+        if destination.exists():
+            destination.rename(previous)
+        try:
+            staged.rename(destination)
+        except OSError:
+            if previous.exists():
+                previous.rename(destination)
+            raise
+        if previous.exists():
+            shutil.rmtree(previous)
+    finally:
+        if not previous.exists():
+            shutil.rmtree(work)
+
+
+def _build_files(destination: Path) -> None:
+    destination.mkdir()
 
     html = (SOURCE / "index.html").read_text(encoding="utf-8")
     html = html.replace('data-guide-base="https://3441293738.github.io/creatorhub/guide/"',
@@ -80,8 +141,10 @@ def build(destination: Path) -> None:
     (destination / "index.html").write_text(html, encoding="utf-8")
     shutil.copy2(SOURCE / "app.js", destination / "app.js")
     shutil.copy2(PREVIEW / "demo-api.js", destination / "demo-api.js")
+    build_demo_exports(destination / "exports")
     build_guide(destination / "guide")
     (destination / ".nojekyll").write_text("", encoding="utf-8")
+    (destination / ".creatorhub-preview").write_text("CreatorHub static preview\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

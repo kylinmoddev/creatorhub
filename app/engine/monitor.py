@@ -20,7 +20,9 @@ from app.engine.collection import KeywordCollector
 from app.engine.dm_automation import XhsDmAutomation
 from app.engine.downloader import Downloader
 from app.engine.monitor_helpers import _AccountCheckBusy, _WRITE_SUBMIT_PREFIX, log
-from app.models import AccountActionTask, CommentTask, CommentWatch, DanmakuWatch, DouyinAccount, KeywordCollectionJob, MonitorTarget, PublishTask
+from app.models import (AccountActionTask, CommentTask, CommentWatch, ContentRecord, DanmakuWatch,
+                        DouyinAccount, KeywordCollectionContent, KeywordCollectionJob,
+                        MonitorTarget, PublishTask)
 from app.operations import record_account_operation
 from app.platforms.xhs import XhsApiError
 from app.profiles import account_requires_dedicated_proxy, pick_ephemeral_proxy, resolve_pool_proxy_row
@@ -79,6 +81,8 @@ class MonitorEngine(
         self._publishing: set[int] = set()
         self._publish_stages: dict[int, str] = {}
         self._publish_worker_task: Optional[asyncio.Task] = None
+        self._publish_scheduler_task: Optional[asyncio.Task] = None
+        self._last_publish_tick_at: Optional[datetime] = None
         self._commenting: set[int] = set()         # 正在执行的评论任务 id
         self._actioning: set[int] = set()           # 正在执行的写操作任务 id
         self._collection_tasks: dict[int, asyncio.Task] = {}  # 一次性关键词采集
@@ -168,6 +172,7 @@ class MonitorEngine(
         if self._task is None:
             self._running = True
             self._task = asyncio.create_task(self._loop())
+            self._publish_scheduler_task = asyncio.create_task(self._poll_publish_queue())
             log.info("监控引擎已启动")
 
     def recover_interrupted_tasks(self, *, now: datetime | None = None,
@@ -210,6 +215,21 @@ class MonitorEngine(
                     job.finished_at = None
                 s.add(job)
                 recovered += 1
+            for record in s.exec(select(ContentRecord).where(
+                    ContentRecord.download_status.in_(("pending", "downloading")))).all():
+                # Retry eligible reads from persisted source data. A finished
+                # file left behind before the last commit can be reused by the downloader.
+                record.download_status = "failed"
+                record.next_retry_at = None
+                record.error = "服务中断，等待自动或手动重试下载"
+                s.add(record)
+                recovered += 1
+            for record in s.exec(select(KeywordCollectionContent).where(
+                    KeywordCollectionContent.download_status.in_(("pending", "downloading")))):
+                record.download_status = "failed"
+                record.error = "服务中断，请重试采集素材下载"
+                s.add(record)
+                recovered += 1
             if recovered:
                 s.commit()
         return recovered
@@ -229,6 +249,10 @@ class MonitorEngine(
 
     async def stop(self):
         self._running = False
+        if self._publish_scheduler_task:
+            self._publish_scheduler_task.cancel()
+            await asyncio.gather(self._publish_scheduler_task, return_exceptions=True)
+            self._publish_scheduler_task = None
         if self._task:
             task = self._task
             task.cancel()
@@ -651,7 +675,6 @@ class MonitorEngine(
                     await self._check_accounts()
                     await self._check_work_health()
                     await self._process_xhs_dm_automation()
-                    await self._process_publish()
                     await self._process_comment_rules()
                     await self._process_comment_tasks()
                     await self._process_action_tasks()

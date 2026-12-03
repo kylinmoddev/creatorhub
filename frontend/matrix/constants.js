@@ -33,12 +33,19 @@ export const GROUP_COLOR_META = {
 
 export async function matrixApi(path, opts) {
   if (typeof window.api === "function") return window.api(path, opts);
-  const res = await fetch(path, { credentials: "same-origin", ...(opts || {}) });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.detail || `请求失败 (${res.status})`);
-  }
-  return res.json();
+  const send = async options => {
+    const res = await fetch(path, { credentials: "same-origin", ...options });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      const error = new Error(body.detail || `请求失败 (${res.status})`);
+      error.status = res.status;
+      throw error;
+    }
+    return res.json();
+  };
+  return window.CreatorHubSubmissions
+    ? window.CreatorHubSubmissions.run(path, opts || {}, send)
+    : send(opts || {});
 }
 
 export function matrixToast(msg, type = "info", ms = 3600) {

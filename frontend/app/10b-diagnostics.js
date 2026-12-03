@@ -146,8 +146,7 @@ const CreatorHubDiagnostics = (() => {
         : "";
       box.innerHTML = `<div class="diag-empty-state">
         <div class="diag-empty-halo"><svg aria-hidden="true"><use href="#i-check"/></svg></div>
-        <div class="diag-empty-title">${filterLevel === "error" ? "当前暂无错误记录" : isFiltered ? "当前运行健康，暂无告警或错误" : "暂无运行日志"}</div>
-        <div class="diag-empty-sub">服务启动、写操作轨迹与后台调度均正常运作；高频页面轮询已自动静默，不会产生冗余刷屏。</div>
+        <div class="diag-empty-title">${filterLevel === "error" ? "当前暂无错误记录" : isFiltered ? "暂无告警或错误记录" : "暂无运行日志"}</div>
         ${actionBtn}
       </div>`;
       return;
@@ -169,10 +168,29 @@ const CreatorHubDiagnostics = (() => {
     }).join("");
   }
 
+  async function loadTaskState() {
+    const panel = $("diag-task-runtime");
+    if (!panel) return;
+    try {
+      const state = await api("/api/diagnostics/tasks");
+      const elapsed = value => value == null ? "暂无记录" : value < 60 ? `${value} 秒前` : `${Math.floor(value / 60)} 分钟前`;
+      const monitor = state.monitor_running ? elapsed(state.monitor_last_tick_seconds) : "未运行";
+      const publish = state.publish_scheduler_running ? elapsed(state.publish_last_tick_seconds) : "未运行";
+      $("diag-monitor-tick").textContent = monitor;
+      $("diag-publish-tick").textContent = publish;
+      $("diag-publish-due").textContent = state.publish_due ? `${state.publish_due} 项，最早到期于${elapsed(state.publish_oldest_due_seconds)}` : "没有到期任务";
+      $("diag-publish-issues").textContent = `${state.publish_failed} 项失败，${state.publish_uncertain} 项待核对`;
+      $("diag-task-status").textContent = "";
+    } catch (e) {
+      $("diag-task-status").textContent = "暂时无法读取后台任务状态";
+    }
+  }
+
   async function load() {
     if (!$("diagnostics-card")) return;
     syncFilterButtons();
     syncSearchClearButton();
+    void loadTaskState();
     const q = $("diag-search-input")?.value?.trim() || "";
     const params = new URLSearchParams({
       level: filterLevel,

@@ -1033,32 +1033,35 @@ def enqueue_local_upload_extract(
     """针对用户直接上传的本地视频/音频/图集创建 source_kind='local' 记录并异步提取。"""
     if not saved_paths:
         raise ValueError("请至少上传一个媒体文件")
-    cfg = get_transcript_settings()
-    eff_preset = (preset_id or "").strip() or cfg.default_preset_id
-    eff_title = (title or "").strip() or saved_paths[0].stem
+    try:
+        cfg = get_transcript_settings()
+        eff_preset = (preset_id or "").strip() or cfg.default_preset_id
+        eff_title = (title or "").strip() or saved_paths[0].stem
 
-    with get_session() as session:
-        rec = ContentTranscript(
-            source_kind="local",
-            source_id=0,
-            platform=(platform or "generic").strip().lower() or "generic",
-            item_key=saved_paths[0].stem[:64],
-            title=eff_title,
-            author_name="本地上传",
-            local_media_path=str(saved_paths[0].resolve()),
-            media_paths_json=json.dumps([str(p.resolve()) for p in saved_paths], ensure_ascii=False),
-            media_type=media_type,
-            analysis_preset=eff_preset,
-            status="queued",
-        )
-        session.add(rec)
-        session.commit()
-        session.refresh(rec)
-        rec.source_id = int(rec.id)
-        session.add(rec)
-        session.commit()
-        session.refresh(rec)
-        rec_id = int(rec.id)
+        with get_session() as session:
+            rec = ContentTranscript(
+                source_kind="local",
+                source_id=0,
+                platform=(platform or "generic").strip().lower() or "generic",
+                item_key=saved_paths[0].stem[:64],
+                title=eff_title,
+                author_name="本地上传",
+                local_media_path=str(saved_paths[0].resolve()),
+                media_paths_json=json.dumps([str(p.resolve()) for p in saved_paths], ensure_ascii=False),
+                media_type=media_type,
+                analysis_preset=eff_preset,
+                status="queued",
+            )
+            session.add(rec)
+            session.flush()
+            rec.source_id = int(rec.id)
+            session.add(rec)
+            rec_id = int(rec.id)
+            session.commit()
+    except Exception:
+        for path in saved_paths:
+            path.unlink(missing_ok=True)
+        raise
 
     return enqueue_extract(
         source_kind="local",

@@ -28,6 +28,11 @@ jobs:
         uses: actions/checkout@v6
       - name: Configure Pages
         uses: actions/configure-pages@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install demo workbook dependency
+        run: python -m pip install openpyxl==3.1.5
       - name: Build static demo and guide
         run: python preview/build_preview.py _site
       - name: Upload Pages artifact

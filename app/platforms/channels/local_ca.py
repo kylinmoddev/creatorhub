@@ -482,9 +482,11 @@ class LocalCaManager:
             "error": detail or "根证书安装未完成（可能取消了系统安全提示弹窗）",
         }
 
-    def uninstall_trust(self) -> dict[str, Any]:
+    def uninstall_trust(self, *, expected_thumbprint: str | None = None) -> dict[str, Any]:
         status = self.trust_status()
         thumb = status.get("thumbprint") or ""
+        if expected_thumbprint and thumb != expected_thumbprint:
+            return {"ok": False, **status, "error": "证书已变化，无法确认本次安装的指纹"}
         if not thumb or not status["trusted"]:
             return {"ok": True, **status, "message": "本地根证书当前未安装"}
         if sys.platform != "win32":

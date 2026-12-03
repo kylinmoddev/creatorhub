@@ -957,6 +957,11 @@
         blocked_tasks: 0, blocked_signals: {}, task_next_allowed_at: null, latest_block_reason: "",
       }));
     }
+    if (path === "/api/diagnostics/tasks") return {
+      monitor_running: true, monitor_last_tick_seconds: 4, publish_scheduler_running: true,
+      publish_last_tick_seconds: 3, publish_due: 1, publish_oldest_due_seconds: 15,
+      publish_failed: 0, publish_uncertain: 0,
+    };
     if (path === "/api/diagnostics/summary") {
       return { app_version: "demo", run_mode: "preview", logging: { level: demoDiagLevel, total_bytes: 48640 } };
     }
@@ -1109,6 +1114,22 @@
     return { ok: true, deleted: 1, files_removed: 0, approved: 1, fetched: 1, added: 1, new: 1 };
   }
 
+  async function demoWorkbook(filename) {
+    const path = new URL("./exports/" + filename, window.location.href);
+    const file = await realFetch(path.href);
+    if (!file.ok) {
+      return new Response(JSON.stringify({ detail: "演示工作簿暂不可用" }), {
+        status: 503, headers: {"Content-Type": "application/json"},
+      });
+    }
+    return new Response(file.body, {
+      headers: {
+        "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "Content-Disposition": `attachment; filename="${filename}"`,
+      },
+    });
+  }
+
   window.fetch = async function demoFetch(input, init) {
     const raw = typeof input === "string" ? input : input && input.url;
     const url = new URL(raw || "", window.location.href);
@@ -1122,22 +1143,10 @@
       const filename = url.pathname.includes("/collections/")
         ? "creatorhub_keyword_collection_demo.xlsx"
         : "creatorhub_share_download_history_demo.xlsx";
-      return new Response("CreatorHub demo Excel export", {
-        status: 200,
-        headers: {
-          "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-          "Content-Disposition": `attachment; filename="${filename}"`,
-        },
-      });
+      return demoWorkbook(filename);
     }
     if (method === "POST" && url.pathname === "/api/transcripts/export.xlsx") {
-      return new Response("CreatorHub demo transcripts Excel export", {
-        status: 200,
-        headers: {
-          "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-          "Content-Disposition": 'attachment; filename="creatorhub_transcripts_demo.xlsx"',
-        },
-      });
+      return demoWorkbook("creatorhub_transcripts_demo.xlsx");
     }
     if (method === "GET" && /^\/api\/transcripts\/\d+\/export$/.test(url.pathname)) {
       const fmt = (url.searchParams.get("format") || "md").toLowerCase();

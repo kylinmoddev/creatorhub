@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+from hashlib import sha256
 import random
 import re
 import time
@@ -287,23 +288,33 @@ class Downloader:
             return "下载失败(空链接)"
 
         tmp = fpath.with_suffix(fpath.suffix + ".part")
+        validator = tmp.with_suffix(tmp.suffix + ".etag")
         last = "未知错误"
         force_fresh_conn = False
-        for cand_idx, target_url in enumerate(candidates):
-            if cand_idx > 0:
-                tmp.unlink(missing_ok=True)
+        for target_url in candidates:
+            resource_id = sha256(target_url.encode()).hexdigest()
             for attempt in range(3):
                 try:
                     resume = tmp.stat().st_size if tmp.exists() else 0
-                    headers = {"Range": f"bytes={resume}-"} if resume else {}
+                    tag = ""
+                    if resume and validator.is_file():
+                        try:
+                            saved_resource, _, saved_tag = validator.read_text(encoding="utf-8").partition(" ")
+                        except (OSError, UnicodeError):
+                            saved_resource, saved_tag = "", ""
+                        if saved_resource == resource_id and re.fullmatch(r'"[^"]+"', saved_tag):
+                            tag = saved_tag
+                    if not tag:
+                        resume = 0
+                    headers = {"Accept-Encoding": "identity"}
+                    if resume:
+                        headers.update({"Range": f"bytes={resume}-", "If-Range": tag})
                     if force_fresh_conn:
                         headers["Connection"] = "close"
                     async with cli.stream("GET", target_url, headers=headers) as r:
                         if r.status_code == 416:
-                            if tmp.exists() and tmp.stat().st_size > 0:
-                                tmp.replace(fpath)
-                                return ""
                             tmp.unlink(missing_ok=True)
+                            validator.unlink(missing_ok=True)
                             last = "HTTP 416"
                             continue
                         if r.status_code not in (200, 206):
@@ -314,10 +325,27 @@ class Downloader:
                             continue
 
                         force_fresh_conn = False
-                        resuming = (r.status_code == 206 and resume > 0)
-                        mode = "ab" if resuming else "wb"
-                        written = resume if resuming else 0
-                        total = self._expected_total(r, resuming)
+                        etag = r.headers.get("etag", "")
+                        identity_encoding = r.headers.get("content-encoding", "identity").lower() == "identity"
+                        total = int(r.headers.get("content-length") or 0) if identity_encoding else 0
+                        end_offset = total
+                        written = 0
+                        if r.status_code == 206:
+                            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", r.headers.get("content-range", ""))
+                            bounds = tuple(map(int, match.groups())) if match else ()
+                            if (not identity_encoding or not bounds or bounds[0] != resume
+                                    or not bounds[0] <= bounds[1] < bounds[2]
+                                    or (resume and etag != tag)):
+                                tmp.unlink(missing_ok=True)
+                                validator.unlink(missing_ok=True)
+                                last = "续传范围或资源版本不匹配"
+                                continue
+                            written, end, total = bounds
+                            end_offset = end + 1
+                        resuming = written > 0
+                        if not resuming:
+                            # Clear stale bytes before associating a validator with the file.
+                            validator.unlink(missing_ok=True)
                         aiter = (
                             r.aiter_content(chunk_size=64 * 1024)
                             if hasattr(r, "aiter_content")
@@ -328,7 +356,9 @@ class Downloader:
                         written_since_start = 0
                         if on_progress is not None:
                             on_progress({"written": written, "total": total, "speed_bps": 0.0, "phase": "downloading", "phase_label": "正在下载媒体"})
-                        with open(tmp, mode) as f:
+                        with open(tmp, "ab" if resuming else "wb") as f:
+                            if not resuming and identity_encoding and re.fullmatch(r'"[^"]+"', etag):
+                                validator.write_text(f"{resource_id} {etag}", encoding="utf-8")
                             async for chunk in aiter:
                                 if chunk:
                                     f.write(chunk)
@@ -347,7 +377,12 @@ class Downloader:
                                                 "phase_label": "正在下载媒体",
                                             })
                                             last_emit = now_m
-                        if total and written < total:
+                        if end_offset and written > end_offset:
+                            tmp.unlink(missing_ok=True)
+                            validator.unlink(missing_ok=True)
+                            last = "响应体超出所声明的媒体范围"
+                            continue
+                        if not written or (total and written != total):
                             last = f"不完整 {written}/{total}"
                             force_fresh_conn = True
                             await asyncio.sleep((attempt + 1) * random.uniform(0.85, 1.35))
@@ -355,20 +390,13 @@ class Downloader:
                         if on_progress is not None:
                             on_progress({"written": written, "total": total or written, "speed_bps": 0.0, "phase": "done", "phase_label": "下载完成"})
                         tmp.replace(fpath)
+                        validator.unlink(missing_ok=True)
                         return ""
                 except Exception as e:
                     last = repr(e)
                     force_fresh_conn = True
                     await asyncio.sleep((attempt + 1) * random.uniform(0.85, 1.35))
         return f"下载失败({last}): {candidates[0][:80]}"
-
-    @staticmethod
-    def _expected_total(r, resuming: bool) -> int:
-        if resuming:
-            cr = r.headers.get("content-range", "")
-            tail = cr.rsplit("/", 1)[-1] if "/" in cr else ""
-            return int(tail) if tail.isdigit() else 0
-        return int(r.headers.get("content-length") or 0)
 
     @staticmethod
     def _download_youtube_ytdlp(

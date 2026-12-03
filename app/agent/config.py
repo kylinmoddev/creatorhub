@@ -10,11 +10,25 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..db import get_session
+from ..local_access import loopback
 from ..models import AppSetting
 
 SETTINGS_KEY = "agent.settings.v1"
 CHANNELS_KEY = "agent.channels.v1"
 _settings_lock = threading.RLock()
+
+
+def secure_model_endpoint(url: str) -> bool:
+    target = urlsplit(url)
+    return target.scheme == "https" or (target.scheme == "http" and loopback(target.hostname or ""))
+
+
+def shared_model_endpoint(settings: ConnectionSettings) -> str:
+    """Validate a saved channel at the point a feature prepares a request."""
+    url = settings.base_url
+    if url and not secure_model_endpoint(url):
+        raise ValueError("外部共享模型渠道须使用 HTTPS。本机模型可使用 localhost 或回环 IP 的 HTTP 地址。")
+    return url
 
 
 class ConnectionSettings(BaseModel):

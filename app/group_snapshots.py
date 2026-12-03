@@ -105,14 +105,12 @@ def ingest_group_snapshot(*, platform: str, account_id: int, group_id: str,
         group.member_count = len(normalized)
         group.last_snapshot_at = now
         session.add(group)
+        result = {"snapshot_id": int(snapshot.id), "member_count": len(normalized),
+                  "joined": joined, "left": left, "changed": sorted(changed),
+                  "payload_hash": payload_hash}
+        emit_event("group.members.changed", {
+            "platform": platform, "account_id": account_id,
+            "group_id": group_id, "group_name": group_name, **result,
+        }, aggregate_type="group", aggregate_id=group_id, session=session)
         session.commit()
-        snapshot_id = int(snapshot.id)
-
-    result = {"snapshot_id": snapshot_id, "member_count": len(normalized),
-              "joined": joined, "left": left, "changed": sorted(changed),
-              "payload_hash": payload_hash}
-    emit_event("group.members.changed", {
-        "platform": platform, "account_id": account_id,
-        "group_id": group_id, "group_name": group_name, **result,
-    }, aggregate_type="group", aggregate_id=group_id)
     return result

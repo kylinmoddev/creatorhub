@@ -585,7 +585,7 @@ async function editPublish(id) {
       publish_action: $("ep-action") ? $("ep-action").value : (task.publish_action || "publish"),
       keep_draft: $("ep-save-mode") ? $("ep-save-mode").value === "draft" : false,
       location: $("ep-location") ? $("ep-location").value.trim() : "",
-      visibility: $("ep-visibility") ? $("ep-visibility").value : "public",
+      ...($("ep-visibility") ? { visibility: $("ep-visibility").value } : {}),
       allow_save: $("ep-allowsave") ? $("ep-allowsave").value !== "0" : true,
       allow_comment: $("ep-tk-comment") ? $("ep-tk-comment").value !== "0" : true,
       allow_duet: $("ep-tk-duet") ? $("ep-tk-duet").value !== "0" : true,
@@ -653,7 +653,7 @@ async function editPublish(id) {
       ${showVisOpts ? `<fieldset class="publish-permissions">
         <legend>互动与权限</legend>
         <div class="publish-permission"><label class="field" for="ep-visibility">谁可以看</label>
-          <select id="ep-visibility"><option value="public">公开</option><option value="friends">好友可见</option><option value="private">仅自己可见</option></select></div>
+          <select id="ep-visibility"><option value="public">公开</option>${task.platform !== "xhs" ? '<option value="friends">好友可见</option>' : ''}<option value="private">仅自己可见</option></select></div>
         ${task.platform === "douyin" ? `<div class="publish-permission"><label class="field" for="ep-allowsave">保存权限</label>
           <select id="ep-allowsave"><option value="1">允许他人保存</option><option value="0">不允许</option></select></div>` : ""}
       </fieldset>` : ""}
@@ -667,6 +667,11 @@ async function editPublish(id) {
           <select id="ep-tk-duet"><option value="1">允许</option><option value="0">关闭</option></select></div>
         <div class="publish-permission"><label class="field" for="ep-tk-stitch">Stitch</label>
           <select id="ep-tk-stitch"><option value="1">允许</option><option value="0">关闭</option></select></div>
+      </fieldset>` : ""}
+      ${task.platform === "youtube" ? `<fieldset class="publish-permissions">
+        <legend>YouTube 发布设置</legend>
+        <div class="publish-permission"><label class="field" for="ep-visibility">视频可见范围</label>
+          <select id="ep-visibility"><option value="public">公开</option><option value="unlisted">不公开列出</option><option value="private">私享</option></select></div>
       </fieldset>` : ""}
       ${task.platform === "bilibili" ? `<fieldset class="publish-permissions">
         <legend>哔哩哔哩投稿设置</legend>
@@ -683,7 +688,10 @@ async function editPublish(id) {
     $("ep-when").value = localDateTimeValue(task.scheduled_at);
     if ($("ep-action")) $("ep-action").value = task.publish_action === "draft" ? "draft" : "publish";
     if ($("ep-save-mode")) $("ep-save-mode").value = isLocalDraft ? "draft" : "enqueue";
-    if ($("ep-visibility")) $("ep-visibility").value = task.visibility || "public";
+    if ($("ep-visibility")) {
+      const youtubeVisibility = task.yt_options?.publish_as_private ? "private" : task.yt_options?.visibility;
+      $("ep-visibility").value = (task.platform === "youtube" ? youtubeVisibility : "") || task.visibility || "public";
+    }
     if ($("ep-allowsave")) $("ep-allowsave").value = task.allow_save === false ? "0" : "1";
     if ($("ep-tk-comment")) $("ep-tk-comment").value = task.allow_comment === false ? "0" : "1";
     if ($("ep-tk-duet")) $("ep-tk-duet").value = task.allow_duet === false ? "0" : "1";
@@ -1267,9 +1275,17 @@ async function openRepost(id, target) {
   $("rp-msg").dataset.tone = "neutral";
   $("rp-msg").setAttribute("role", "status");
   $("rp-src").textContent = rec ? `来源:${rec.media_type === "images" ? "图集" : "视频"} · ${esc((rec.desc || "(无描述)").slice(0, 30))}` : "";
-  // 抖音发布设置(可见性 / 保存权限)仅目标为抖音时显示
-  if ($("rp-dy-opts")) $("rp-dy-opts").style.display = isDy ? "flex" : "none";
-  if (isDy) { if ($("rp-visibility")) $("rp-visibility").value = "public"; if ($("rp-allowsave")) $("rp-allowsave").value = "1"; }
+  $("rp-publish-opts").style.display = isDy || isYt ? "flex" : "none";
+  $("rp-save-permission").style.display = isDy ? "" : "none";
+  const visibilitySelect = $("rp-visibility");
+  for (const option of visibilitySelect.options) {
+    if (option.value === "friends") option.hidden = option.disabled = !isDy;
+    if (option.value === "unlisted") option.hidden = option.disabled = !isYt;
+  }
+  visibilitySelect.value = "public";
+  visibilitySelect._csSync?.();
+  $("rp-allowsave").value = "1";
+  $("rp-allowsave")._csSync?.();
   renderRepostThumbs(id);   // 异步拉媒体缩略图,不阻塞弹窗
   $("rp-submit").disabled = false;
   if ($("rp-save-draft")) $("rp-save-draft").disabled = false;
@@ -1282,13 +1298,16 @@ async function openRepost(id, target) {
 let RP_MEDIA = [];         // 可编辑图集:[{url, idx}](idx=原始序号,提交时回传)
 let RP_MEDIA_LEN = 0;      // 原始图片总数(判断是否被编辑过)
 let RP_IS_VIDEO = false;
+let RP_MEDIA_REVISION = null;
 async function renderRepostThumbs(id) {
   const box = $("rp-thumbs"); if (!box) return;
   RP_MEDIA = []; RP_MEDIA_LEN = 0; RP_IS_VIDEO = false;
+  RP_MEDIA_REVISION = null;
   box.style.display = "none"; box.innerHTML = "";
   try {
     const d = await api("/api/contents/" + id + "/media");
     if (REPOST_ID !== id) return;   // 弹窗已切换/关闭
+    RP_MEDIA_REVISION = d.media_revision || null;
     const vid = (d.medias || []).find(m => m.kind === "video");
     if (d.media_type === "video" && (d.local_url || vid)) {
       RP_IS_VIDEO = true;
@@ -1296,9 +1315,9 @@ async function renderRepostThumbs(id) {
       box.style.display = "flex";
       return;
     }
-    const imgs = (d.medias || []).filter(m => m.kind === "image").map(m => m.url);
-    const all = imgs.length ? imgs : (d.cover_url ? [d.cover_url] : []);
-    RP_MEDIA = all.map((u, i) => ({ url: u, idx: i }));
+    RP_MEDIA = (d.medias || []).filter(m => m.kind === "image")
+      .map((m, i) => ({ url: m.url, idx: m.index ?? i }));
+    if (!RP_MEDIA.length && d.cover_url) RP_MEDIA = [{ url: d.cover_url, idx: 0 }];
     RP_MEDIA_LEN = RP_MEDIA.length;
     rpDrawThumbs();
   } catch (e) { /* 预览失败不影响转发 */ }
@@ -1387,9 +1406,10 @@ async function submitRepost(opts = {}) {
     desc: $("rp-desc").value,
     topics: $("rp-topics").value.trim(),
     scheduled_at: $("rp-when").value,
-    visibility: $("rp-visibility") ? $("rp-visibility").value : "public",
+    visibility: ["douyin", "youtube"].includes(REPOST_TARGET) ? $("rp-visibility").value : "public",
     allow_save: $("rp-allowsave") ? $("rp-allowsave").value !== "0" : true,
     media_order: rpMediaOrder(),
+    media_revision: RP_MEDIA_REVISION,
     cover_path: "",
     publish_action: publishAction,
     save_as_draft: saveAsDraft,

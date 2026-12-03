@@ -24,9 +24,17 @@ def record_account_operation(*, platform: str, account_id: int,
             detail=str(detail or "")[:3000], duration_ms=max(0, int(duration_ms or 0)),
         )
         session.add(row)
-        session.commit()
-        session.refresh(row)
+        session.flush()
         row_id = int(row.id)
+        emit_event(
+            "account.operation",
+            {"operation_id": row_id, "platform": platform, "account_id": account_id,
+             "task_type": task_type, "task_id": str(task_id or ""), "action": action,
+             "status": status, "target": str(target or ""),
+             "risk_signal": str(risk_signal or ""), "detail": str(detail or "")},
+            aggregate_type="account", aggregate_id=str(account_id), session=session,
+        )
+        session.commit()
     if status in {"failed", "error", "blocked", "uncertain"}:
         _op_log.warning(
             "操作异常 [%s/%s] 账号#%s 任务=%s 通道=%s 状态=%s%s%s",
@@ -39,12 +47,4 @@ def record_account_operation(*, platform: str, account_id: int,
             f" 信号={risk_signal}" if risk_signal else "",
             f" | {str(detail)[:240]}" if detail else "",
         )
-    emit_event(
-        "account.operation",
-        {"operation_id": row_id, "platform": platform, "account_id": account_id,
-         "task_type": task_type, "task_id": str(task_id or ""), "action": action,
-         "status": status, "target": str(target or ""),
-         "risk_signal": str(risk_signal or ""), "detail": str(detail or "")},
-        aggregate_type="account", aggregate_id=str(account_id),
-    )
     return row_id

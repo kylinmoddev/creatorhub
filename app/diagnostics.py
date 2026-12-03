@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,7 @@ import re
 import sys
 import zipfile
 
-from sqlalchemy import func
+from sqlalchemy import DateTime, func, or_, type_coerce
 from sqlmodel import select
 
 from app import runtime as app_runtime
@@ -52,6 +52,9 @@ from app.settings import get_setting
 
 
 def detect_app_version() -> str:
+    revision = os.environ.get("CREATORHUB_BUILD_ID", "")
+    if re.fullmatch(r"[a-f0-9]{7,40}", revision):
+        return f"source {revision[:12]}"
     root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
     ver_file = root / "desktop-version.txt"
     if ver_file.is_file():
@@ -206,6 +209,46 @@ def _runtime_dependencies() -> dict[str, Any]:
         "open_headed_browser_account_ids": open_browser_ids,
         "channels_proxy": channels_proxy_info,
         "channels_wmpf_bridge": channels_bridge_info,
+    }
+
+
+def build_job_diagnostics(*, now: datetime | None = None) -> dict[str, Any]:
+    """Report the local queue and recent worker progress without account details."""
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    engine = app_runtime.engine
+    monitor_tick = getattr(engine, "_last_loop_tick_at", None)
+    publish_tick = getattr(engine, "_last_publish_tick_at", None)
+    scheduler = getattr(engine, "_publish_scheduler_task", None)
+    ready_at = type_coerce(func.min(func.max(
+        PublishTask.created_at,
+        func.coalesce(PublishTask.scheduled_at, PublishTask.created_at),
+        func.coalesce(PublishTask.next_allowed_at, PublishTask.created_at),
+    )), DateTime())
+    with get_session() as session:
+        status_counts = dict(session.exec(
+            select(PublishTask.status, func.count()).where(PublishTask.archived == False)
+            .group_by(PublishTask.status)).all())
+        due_count, oldest = session.exec(
+            select(func.count(PublishTask.id), ready_at).where(
+                PublishTask.archived == False,
+                PublishTask.status == "pending",
+                or_(PublishTask.scheduled_at.is_(None), (
+                    (PublishTask.scheduled_at_is_utc == True) & (PublishTask.scheduled_at <= now))),
+                or_(PublishTask.next_allowed_at.is_(None), PublishTask.next_allowed_at <= now),
+            )).one()
+
+    def since(value):
+        return max(0, int((now - value).total_seconds())) if value is not None else None
+
+    return {
+        "monitor_running": bool(getattr(engine, "_running", False)),
+        "monitor_last_tick_seconds": since(monitor_tick),
+        "publish_scheduler_running": bool(scheduler is not None and not scheduler.done()),
+        "publish_last_tick_seconds": since(publish_tick),
+        "publish_due": due_count,
+        "publish_oldest_due_seconds": since(oldest),
+        "publish_failed": status_counts.get("failed", 0),
+        "publish_uncertain": status_counts.get("uncertain", 0),
     }
 
 

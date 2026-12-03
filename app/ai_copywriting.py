@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .agent.config import shared_model_endpoint
 from .agent.config import (
     AgentSettings,
     ConnectionSettings,
@@ -527,7 +528,7 @@ def resolve_runtime_ai(
         chosen_channel_id = rule_channel_id or cfg.channel_id or None
         ch_settings: AgentSettings = get_agent_channel_settings(chosen_channel_id)
         provider = ch_settings.provider
-        base_url = ch_settings.base_url
+        base_url = shared_model_endpoint(ch_settings)
         api_key = ch_settings.api_key
         api_path_mode = ch_settings.api_path_mode
         model = rule_model or cfg.model_override or ch_settings.model

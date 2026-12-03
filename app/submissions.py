@@ -16,13 +16,27 @@ _MODELS = {"publish": PublishTask, "repost": PublishTask,
            "dm-rule": DmAutoReplyRule, "collection": KeywordCollectionJob, "monitor": MonitorTarget}
 
 
-def _identity(request, scope, body):
-    key = request.headers.get("idempotency-key", "") if request else ""
+def _submission_digest(scope: str, key: str) -> str | None:
     if not key:
         return None
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{15,127}", key):
         raise HTTPException(422, "Idempotency-Key 须为 16–128 位字母、数字或 . _ : -")
-    digest = hashlib.sha256(f"{scope}\0{key}".encode()).hexdigest()
+    return hashlib.sha256(f"{scope}\0{key}".encode()).hexdigest()
+
+
+def get_submission_receipt(session, *, scope: str, key: str) -> dict | None:
+    digest = _submission_digest(scope, key)
+    if digest is None:
+        return None
+    existing = session.get(TaskSubmission, digest)
+    return _replay(session, existing, existing.payload_hash) if existing else None
+
+
+def _identity(request, scope, body):
+    key = request.headers.get("idempotency-key", "") if request else ""
+    digest = _submission_digest(scope, key)
+    if digest is None:
+        return None
     values = body.model_dump(mode="json") if hasattr(body, "model_dump") else body
     payload_hash = hashlib.sha256(json.dumps(
         values, sort_keys=True, ensure_ascii=False, separators=(",", ":"),

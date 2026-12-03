@@ -1,0 +1,608 @@
+from datetime import datetime, timedelta
+from contextlib import closing
+import asyncio
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import AsyncMock, Mock, patch
+from zipfile import ZipFile
+
+import httpx
+from openpyxl import load_workbook
+from sqlalchemy import inspect
+from sqlmodel import Session, select
+
+from app import db, runtime
+from app.agent.config import AgentSettings
+from app.agent.providers import ModelError, ModelSession
+from app.agent.tools import read_tool
+from app.config import Config
+from app.diagnostics import build_job_diagnostics
+from app.engine.downloader import Downloader
+from app.engine.monitor import MonitorEngine
+from app.event_center import dispatch_event, emit_event
+from app.main import create_app
+from app.models import (AccountWork, ContentMediaCleanup, ContentRecord, ContentTranscript,
+                        DouyinAccount, KeywordCollectionContent, LiveLead, PublishTask,
+                        WebhookEvent, WebhookSubscription)
+from app.platforms.facebook.publish import _apply_privacy_range
+from app.processes import lock_file
+from app.transcript.config import TranscriptSettings, resolve_runtime_asr
+from creatorhub import verify_venv_python
+from desktop.launcher import snapshot
+from preview.build_preview import build, build_demo_exports
+
+
+class WorkbenchTests(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.db_path = str(self.root / "workbench.sqlite3")
+        self.engine = db.init_db(self.db_path)
+        self.addCleanup(self.engine.dispose)
+        transport = httpx.ASGITransport(app=create_app(), client=("127.0.0.1", 12345))
+        self.client = httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1")
+        self.addAsyncCleanup(self.client.aclose)
+
+    def add(self, row):
+        with db.get_session() as session:
+            session.add(row)
+            session.commit()
+            return row.id
+
+    def account(self, platform):
+        return self.add(DouyinAccount(platform=platform, cookie="synthetic"))
+
+    async def test_batch_replays_original_receipt(self):
+        accounts = [self.account("twitter"), self.account("facebook")]
+        payload = {"account_ids": accounts, "title": "演示稿件", "save_as_draft": True}
+        headers = {"Idempotency-Key": "test-batch-submission-1"}
+        first = await self.client.post("/api/matrix/publish-batch", json=payload, headers=headers)
+        second = await self.client.post("/api/matrix/publish-batch", json=payload, headers=headers)
+        conflict = await self.client.post("/api/matrix/publish-batch",
+                                          json={**payload, "title": "不同稿件"}, headers=headers)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(first.json()["tasks"], second.json()["tasks"])
+        self.assertTrue(second.json()["replayed"])
+        self.assertEqual(conflict.status_code, 409)
+        receipt = await self.client.get("/api/matrix/publish-batch/receipt", headers=headers)
+        self.assertEqual(receipt.json()["task_ids"], [row["id"] for row in first.json()["tasks"]])
+        self.assertEqual((await self.client.get("/api/matrix/publish-batch/receipt")).status_code, 404)
+        with db.get_session() as session:
+            self.assertEqual(len(session.exec(select(PublishTask)).all()), 2)
+
+    async def test_youtube_visibility_survives_repost_and_draft_edit(self):
+        account = self.account("youtube")
+        video = self.root / "synthetic.mp4"
+        video.write_bytes(b"fixture")
+        content = self.add(ContentRecord(
+            target_id=1, aweme_id="synthetic", local_path=str(video), download_status="done"))
+        api = f"/api/contents/{content}/repost-youtube"
+        media = await self.client.get(f"/api/contents/{content}/media")
+        revision = media.json()["media_revision"]
+        payload = {"account_id": account, "visibility": "unlisted", "save_as_draft": True,
+                   "media_revision": revision}
+        engine = MonitorEngine(Config(), None)
+        with patch.object(runtime, "engine", engine):
+            created = await self.client.post(api, json=payload)
+            invalid = await self.client.post(api, json={**payload, "visibility": "friends"})
+            video.write_bytes(b"changed fixture")
+            stale = await self.client.post(api, json=payload)
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(invalid.status_code, 422, invalid.text)
+        self.assertEqual(stale.status_code, 422, stale.text)
+        task = created.json()["task_id"]
+        with db.get_session() as session:
+            self.assertEqual(session.get(PublishTask, task).visibility, "unlisted")
+        edited = await self.client.put(f"/api/publish/{task}",
+                                       json={"keep_draft": True, "visibility": "private"})
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(edited.json()["visibility"], "private")
+        self.assertEqual(edited.json()["yt_options"]["visibility"], "private")
+
+    async def test_scheduled_claim_uses_new_time(self):
+        account = self.account("youtube")
+        task = self.add(PublishTask(platform="youtube", account_id=account))
+        rescheduled = datetime.utcnow() + timedelta(hours=1)
+        with db.get_session() as session:
+            row = session.get(PublishTask, task)
+            row.scheduled_at = rescheduled
+            session.commit()
+        engine = MonitorEngine(Config(), None)
+        result = await engine._publish_task_locked(task, scheduled=True, expected_account_id=account)
+        self.assertTrue(result["deferred"], result)
+        with db.get_session() as session:
+            self.assertEqual(session.get(PublishTask, task).status, "pending")
+            self.assertEqual(session.get(PublishTask, task).scheduled_at, rescheduled)
+
+    async def test_platform_audience_validation_preserves_private_intent(self):
+        youtube = self.account("youtube")
+        payload = {"account_id": youtube, "title": "旧版请求", "save_as_draft": True,
+                   "yt_options": {"publish_as_private": True}}
+        private = await self.client.post("/api/publish", json=payload)
+        conflict = await self.client.post("/api/publish", json={**payload, "visibility": "public"})
+        self.assertEqual(private.status_code, 200, private.text)
+        self.assertEqual(private.json()["visibility"], "private")
+        self.assertEqual(conflict.status_code, 422, conflict.text)
+        channels = self.account("shipinhao")
+        response = await self.client.post("/api/publish", json={
+            "account_id": channels, "title": "测试", "save_as_draft": True, "visibility": "private",
+        })
+        self.assertEqual(response.status_code, 422, response.text)
+        facebook = self.account("facebook")
+        draft = await self.client.post("/api/publish", json={
+            "account_id": facebook, "title": "测试", "save_as_draft": True,
+            "fb_options": {"privacy": "only_me"},
+        })
+        self.assertEqual(draft.status_code, 200, draft.text)
+        self.assertEqual(draft.json()["visibility"], "private")
+        with patch("app.platforms.facebook.publish._scan_first_visible", new=AsyncMock(return_value=None)):
+            self.assertFalse(await _apply_privacy_range(Mock(), Mock(), "private"))
+
+    async def test_scheduled_publish_stops_when_confirmed_media_was_replaced(self):
+        account = self.add(DouyinAccount(platform="youtube", storage_state="synthetic"))
+        video = self.root / "video.mp4"
+        video.write_bytes(b"original")
+        fixture = self.add(ContentRecord(target_id=1, aweme_id="queued", local_path=str(video), download_status="done"))
+        engine = MonitorEngine(Config(), Mock(identity_for=lambda _: None))
+        with patch.object(runtime, "engine", engine):
+            for replace in (False, True):
+                response = await self.client.post(f"/api/contents/{fixture}/repost-youtube", json={
+                    "account_id": account, "scheduled_at": "2025-12-01T12:00:00Z",
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+                if replace:
+                    video.write_bytes(b"substitute")
+                with patch.object(engine, "_native_write_environment_error", return_value=""), patch.object(
+                        engine, "_run_browser_publish", new=AsyncMock(return_value={"ok": True})) as adapter:
+                    result = await engine._publish_task_locked(
+                        response.json()["task_id"], scheduled=True, expected_account_id=account)
+                self.assertEqual(result["ok"], not replace, result)
+                self.assertEqual(adapter.await_count, 0 if replace else 1)
+                if replace:
+                    self.assertIn("已变化", result["error"])
+
+    async def test_slow_monitor_does_not_block_publish_scheduler(self):
+        task = self.add(PublishTask(platform="youtube", account_id=self.account("youtube")))
+        engine = MonitorEngine(Config(), None)
+        monitoring = asyncio.Event()
+        published = asyncio.Event()
+        seen = []
+
+        async def slow_monitor():
+            monitoring.set()
+            await asyncio.Event().wait()
+
+        async def capture_task(task_id, *, scheduled):
+            seen.append((task_id, scheduled, monitoring.is_set()))
+            published.set()
+
+        with patch.object(engine, "_loop", side_effect=slow_monitor), patch.object(
+                engine, "publish_task", side_effect=capture_task):
+            engine.start()
+            try:
+                await asyncio.wait_for(published.wait(), timeout=2)
+            finally:
+                await engine.stop()
+        self.assertEqual(seen, [(task, True, True)])
+
+    async def test_account_scope_excludes_other_and_unproven_sources(self):
+        account_a, account_b = self.account("xhs"), self.account("xhs")
+        for account, item in ((account_a, "a"), (account_b, "b")):
+            work = self.add(AccountWork(account_id=account, platform="xhs", item_id=item))
+            transcript = self.add(ContentTranscript(
+                source_kind="own", source_id=work, item_key=item, platform="xhs", title=item, status="done"))
+        self.add(ContentTranscript(
+            source_kind="monitor", source_id=work, item_key="c", platform="xhs", title="c", status="done"))
+        scoped = read_tool("list_media_transcripts", {}, platform="xhs", account_id=account_a)
+        self.assertEqual([r["title"] for r in scoped["transcripts"]], ["a"])
+        with self.assertRaises(ValueError):
+            read_tool("get_media_transcript", {"transcript_id": transcript},
+                      platform="xhs", account_id=account_a)
+        unscoped = read_tool("list_media_transcripts", {}, platform="xhs")
+        self.assertEqual({r["title"] for r in unscoped["transcripts"]}, {"a", "b", "c"})
+
+    async def test_recovers_interrupted_download_without_replaying_publish(self):
+        downloading = self.add(ContentRecord(
+            target_id=1, aweme_id="downloading", download_status="downloading"))
+        pending = self.add(ContentRecord(target_id=1, aweme_id="pending", download_status="pending"))
+        completed = self.add(ContentRecord(target_id=1, aweme_id="done", download_status="done"))
+        publish = self.add(PublishTask(status="publishing"))
+        engine = MonitorEngine(Config(), None)
+        self.assertEqual(engine.recover_interrupted_tasks(), 3)
+        with db.get_session() as session:
+            self.assertEqual(session.get(ContentRecord, downloading).download_status, "failed")
+            self.assertEqual(session.get(ContentRecord, pending).download_status, "failed")
+            self.assertEqual(session.get(ContentRecord, completed).download_status, "done")
+            self.assertEqual(session.get(PublishTask, publish).status, "uncertain")
+
+    async def test_failed_upload_cleans_up_entire_request(self):
+        dest = self.root / "uploads"
+        files = [("files", ("first.mp4", b"fixture")), ("files", ("empty.mp4", b""))]
+        with patch("app.api.publishing.UPLOAD_DIR", dest):
+            response = await self.client.post("/api/publish/upload", files=files)
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(list(dest.iterdir()), [])
+
+    async def test_upload_budget_rejects_before_saving_uploads(self):
+        dest = self.root / "uploads"
+        with patch("app.api.publishing.UPLOAD_DIR", dest), patch(
+                "app.upload_budget.UploadBudgetMiddleware.available", return_value=100):
+            response = await self.client.post("/api/publish/upload",
+                files=[("files", ("media.mp4", b"fixture" * 40))])
+        self.assertEqual(response.status_code, 413, response.text)
+        self.assertFalse(dest.exists())
+
+    async def test_streamed_upload_stops_at_budget_and_releases_reservation(self):
+        dest = self.root / "uploads"
+        boundary = b"synthetic-boundary"
+
+        async def chunks():
+            yield b"--" + boundary + b'\r\nContent-Disposition: form-data; name="files"; filename="a.mp4"\r\n\r\n'
+            yield b"a" * 512
+            yield b"\r\n--" + boundary + b"--\r\n"
+
+        with patch("app.api.publishing.UPLOAD_DIR", dest), patch(
+                "app.upload_budget.UploadBudgetMiddleware.available", return_value=400):
+            response = await self.client.post("/api/publish/upload", content=chunks(),
+                headers={"Content-Type": "multipart/form-data; boundary=" + boundary.decode()})
+            self.assertEqual(response.status_code, 413, response.text)
+            self.assertFalse(dest.exists())
+            small = await self.client.post("/api/publish/upload", files={"files": ("ok.mp4", b"ok")})
+            self.assertEqual(small.status_code, 200, small.text)
+
+    async def test_removing_monitor_record_preserves_media_referenced_by_draft(self):
+        retained = self.root / "item_1.mp4"
+        discarded = self.root / "item_2.mp4"
+        retained.write_bytes(b"keep")
+        discarded.write_bytes(b"remove")
+        content = self.add(ContentRecord(target_id=1, aweme_id="item", local_path=str(self.root)))
+        self.add(PublishTask(status="draft", media_json=f'["{retained.as_posix()}"]'))
+        response = await self.client.delete(f"/api/contents/{content}")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["files_removed"], 1)
+        self.assertTrue(retained.is_file())
+        self.assertFalse(discarded.exists())
+
+    async def test_keeps_canceled_task_media_and_similar_prefix_records(self):
+        retained, sibling, discarded = [
+            self.root / name for name in ("item_1.mp4", "item_other_1.mp4", "item_2.mp4")]
+        for path in (retained, sibling, discarded):
+            path.write_bytes(b"fixture")
+        record = self.add(ContentRecord(target_id=1, aweme_id="item", local_path=str(self.root)))
+        self.add(ContentRecord(target_id=1, aweme_id="item_other", local_path=str(sibling)))
+        task = self.add(PublishTask(platform="douyin", media_type="video", status="canceled",
+                                    media_json=json.dumps([str(retained)])))
+        deletion = await self.client.delete(f"/api/contents/{record}")
+        self.assertEqual(deletion.json()["files_removed"], 1)
+        self.assertTrue(sibling.is_file())
+        self.assertTrue(retained.is_file())
+        self.assertFalse(discarded.exists())
+        self.assertEqual((await self.client.post(f"/api/publish/{task}/enqueue")).status_code, 200)
+
+    async def test_database_failure_does_not_delete_monitor_media(self):
+        media = self.root / "job_1.mp4"
+        media.write_bytes(b"fixture")
+        record = self.add(ContentRecord(target_id=1, aweme_id="job", local_path=str(media)))
+        with patch.object(Session, "commit", side_effect=RuntimeError("mock commit failure")):
+            with self.assertRaisesRegex(RuntimeError, "mock commit failure"):
+                await self.client.delete(f"/api/contents/{record}")
+        self.assertTrue(media.is_file())
+        with db.get_session() as session:
+            self.assertIsNotNone(session.get(ContentRecord, record))
+            self.assertEqual(session.exec(select(ContentMediaCleanup)).all(), [])
+
+    async def test_collection_download_state_recovers_on_restart(self):
+        content = self.add(KeywordCollectionContent(job_id=1, aweme_id="fixture",
+                                                    download_status="downloading"))
+        engine = MonitorEngine(Config(), None)
+        self.assertEqual(engine.recover_interrupted_tasks(), 1)
+        with db.get_session() as session:
+            self.assertEqual(session.get(KeywordCollectionContent, content).download_status, "failed")
+
+    async def test_proxy_failure_rolls_back_only_the_new_certificate(self):
+        ca = Mock()
+        ca.trust_status.return_value = {"trusted": False}
+        ca.install_trust.return_value = {"ok": True, "thumbprint": "fixture"}
+        ca.uninstall_trust.return_value = {"ok": True}
+        proxy = Mock(ca=ca)
+        proxy.start = AsyncMock(side_effect=OSError("端口已占用"))
+        with patch.object(runtime, "channels_proxy", proxy):
+            response = await self.client.post("/api/channels/protocol/proxy/start",
+                                              json={"auto_install_cert": True, "enable_system_proxy": True})
+        self.assertEqual(response.status_code, 409, response.text)
+        ca.uninstall_trust.assert_called_once_with(expected_thumbprint="fixture")
+
+    async def test_media_source_counts_and_pagination(self):
+        for n in range(4):
+            self.add(ContentRecord(target_id=1, aweme_id=str(n), like_count=n))
+        self.add(AccountWork(account_id=self.account("douyin"), platform="douyin", item_id="own"))
+        response = await self.client.get("/api/matrix/media-hub", params={
+            "source_kind": "monitor", "platform": "douyin", "page_size": 2, "sort": "likes_desc"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["source_counts"]["own"], 1)
+        self.assertEqual(response.json()["total"], 4)
+        self.assertEqual([r["aweme_id"] for r in response.json()["items"]], ["3", "2"])
+        last = await self.client.get("/api/matrix/media-hub", params={
+            "source_kind": "monitor", "platform": "douyin", "page_size": 2,
+            "page": 8, "sort": "likes_desc", "min_likes": 2})
+        self.assertEqual(last.json()["source_counts"]["monitor"], 4)
+        self.assertEqual(last.json()["total"], 2)
+        self.assertEqual(last.json()["page"], 1)
+
+    async def test_default_gallery_keeps_counts_global_order_and_page_transcripts(self):
+        stamp = datetime(2026, 1, 1)
+        item = self.add(ContentRecord(
+            target_id=1, aweme_id="monitor", created_at=stamp, like_count=4))
+        self.add(KeywordCollectionContent(
+            job_id=1, aweme_id="collection", created_at=stamp, like_count=4))
+        self.add(AccountWork(account_id=self.account("douyin"), item_id="own",
+                             fetched_at=stamp + timedelta(days=1), like_count=0))
+        self.add(ContentRecord(target_id=1, aweme_id="legacy", created_at=stamp, like_count=-1))
+        self.add(ContentTranscript(
+            source_kind="monitor", source_id=item, item_key="monitor", platform="douyin", status="done"))
+        parts = []
+        for page in range(1, 4):
+            response = await self.client.get("/api/matrix/media-hub", params={"page_size": 1, "page": page})
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            self.assertEqual(body["total"], 3)
+            self.assertEqual(body["source_counts"]["monitor"], 2)
+            parts.extend(body["items"])
+        self.assertEqual([row["aweme_id"] for row in parts], ["own", "monitor", "collection"])
+        self.assertEqual(parts[1]["transcript_status"], "done")
+
+    async def test_gallery_filters_combine_with_latest_transcript_and_preserve_counts(self):
+        created = datetime(2026, 1, 1)
+        included = self.add(ContentRecord(target_id=1, aweme_id="fixture", media_type="video",
+            like_count=50, download_status="done", local_path="/synthetic/example.mp4", created_at=created))
+        newer = self.add(ContentRecord(target_id=1, aweme_id="newer", media_type="video", like_count=60,
+            download_status="done", local_path="/synthetic/newer.mp4", created_at=created + timedelta(days=1)))
+        for record, status in ((included, "done"), (newer, "done"), (newer, "failed")):
+            self.add(ContentTranscript(source_kind="monitor", source_id=record,
+                item_key=str(record), platform="douyin", status=status))
+        response = await self.client.get("/api/matrix/media-hub", params={
+            "page_size": 1, "media_type": "video", "min_likes": 40,
+            "local_only": "true", "transcript_only": "true"})
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["source_counts"]["monitor"], 2)
+        self.assertEqual(body["total"], 1)
+        self.assertEqual(body["items"][0]["id"], included)
+        self.assertEqual(body["items"][0]["transcript_status"], "done")
+
+    async def test_task_diagnostics_distinguishes_due_delayed_and_uncertain(self):
+        now = datetime(2026, 1, 1, 12)
+        self.add(PublishTask(created_at=now - timedelta(minutes=40), next_allowed_at=now - timedelta(minutes=10)))
+        self.add(PublishTask(scheduled_at=now + timedelta(minutes=1)))
+        self.add(PublishTask(next_allowed_at=now + timedelta(minutes=2)))
+        self.add(PublishTask(scheduled_at=now - timedelta(minutes=3), scheduled_at_is_utc=False))
+        self.add(PublishTask(status="uncertain"))
+        self.add(PublishTask(status="failed"))
+        report = build_job_diagnostics(now=now)
+        self.assertEqual(report["publish_due"], 1)
+        self.assertEqual(report["publish_oldest_due_seconds"], 600)
+        self.assertEqual(report["publish_uncertain"], 1)
+        self.assertEqual(report["publish_failed"], 1)
+
+    async def test_webhook_retries_only_subscribers_without_receipts(self):
+        for name in ("first", "retry"):
+            self.add(WebhookSubscription(url=f"https://hooks.example.test/{name}", event_types='["*"]'))
+        event_id = emit_event("test", {"synthetic": True})
+        seen = []
+
+        def respond(request):
+            path = request.url.path
+            seen.append((path, request.headers["x-creatorhub-idempotency-key"]))
+            status = 503 if path == "/retry" and sum(path == name for name, _ in seen) == 1 else 200
+            return httpx.Response(status)
+
+        client = httpx.AsyncClient
+        with patch("httpx.AsyncClient", side_effect=lambda **kwargs: client(
+                transport=httpx.MockTransport(respond), **kwargs)):
+            self.assertEqual((await dispatch_event(event_id))["status"], "partial")
+            self.assertEqual((await dispatch_event(event_id))["status"], "delivered")
+            self.assertEqual((await dispatch_event(event_id))["status"], "delivered")
+        self.assertEqual([name for name, _ in seen], ["/first", "/retry", "/retry"])
+        self.assertEqual(seen[1][1], seen[2][1])
+        self.assertNotEqual(seen[0][1], seen[1][1])
+
+    async def test_webhook_holds_legacy_partial_and_does_not_send_to_new_recipient(self):
+        self.add(WebhookSubscription(url="https://hooks.example.test/original", event_types='["*"]'))
+        event_id = emit_event("test", {"synthetic": True})
+        legacy_id = self.add(WebhookEvent(event_type="test", status="partial", delivered_count=1))
+        self.add(WebhookSubscription(url="https://hooks.example.test/new", event_types='["*"]'))
+        seen = []
+
+        def respond(request):
+            seen.append(request.url.path)
+            return httpx.Response(200)
+
+        client = httpx.AsyncClient
+        with patch("httpx.AsyncClient", side_effect=lambda **kwargs: client(
+                transport=httpx.MockTransport(respond), **kwargs)):
+            self.assertEqual((await dispatch_event(legacy_id))["status"], "uncertain")
+            self.assertEqual((await dispatch_event(event_id))["status"], "delivered")
+        self.assertEqual(seen, ["/original"])
+
+    async def test_live_lead_and_outbox_commit_together(self):
+        account = self.account("douyin")
+        payload = {"account_id": account, "room_id": "fixture", "user_id": "synthetic"}
+        result = await self.client.post("/api/live-leads", json=payload)
+        self.assertEqual(result.status_code, 200, result.text)
+        with patch("app.api.community.emit_event", side_effect=RuntimeError("outbox fixture failure")):
+            with self.assertRaisesRegex(RuntimeError, "outbox fixture failure"):
+                await self.client.post("/api/live-leads", json={**payload, "user_id": "must-rollback"})
+        with db.get_session() as session:
+            self.assertEqual(len(session.exec(select(LiveLead)).all()), 1)
+            self.assertEqual(len(session.exec(select(WebhookEvent)).all()), 1)
+
+    async def test_range_failure_restarts_without_promoting_partial_file(self):
+        url = "https://media.example.test/video.mp4"
+        dest = self.root / "video.mp4"
+        partial = self.root / "video.mp4.part"
+        partial.write_bytes(b"old")
+        validator = self.root / "video.mp4.part.etag"
+        validator.write_text(f'{sha256(url.encode()).hexdigest()} "v1"')
+        seen = []
+
+        def respond(request):
+            seen.append(request.headers.get("range"))
+            if len(seen) == 1:
+                return httpx.Response(416, headers={"Content-Range": "bytes */2"})
+            return httpx.Response(200, content=b"replacement", headers={"ETag": '"v2"'})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            downloader = Downloader(str(self.root), "test")
+            self.assertEqual(await downloader._download_one(client, url, dest), "")
+        self.assertEqual(seen, ["bytes=3-", None])
+        self.assertEqual(dest.read_bytes(), b"replacement")
+        self.assertFalse(partial.exists())
+        self.assertFalse(validator.exists())
+
+    async def test_resume_checks_content_range_and_version(self):
+        url = "https://media.example.test/video.mp4"
+        dest = self.root / "video.mp4"
+        (self.root / "video.mp4.part").write_bytes(b"abc")
+        (self.root / "video.mp4.part.etag").write_text(f'{sha256(url.encode()).hexdigest()} "v1"')
+
+        def respond(request):
+            self.assertEqual(request.headers["if-range"], '"v1"')
+            return httpx.Response(206, content=b"def",
+                                  headers={"Content-Range": "bytes 3-5/6", "ETag": '"v1"'})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            downloader = Downloader(str(self.root), "test")
+            self.assertEqual(await downloader._download_one(client, url, dest), "")
+        self.assertEqual(dest.read_bytes(), b"abcdef")
+
+
+class LocalArtifactsTests(TestCase):
+    def test_new_database_uses_private_file_permissions(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "private.sqlite3"
+            engine = db.init_db(str(path))
+            try:
+                if os.name != "nt":
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            finally:
+                engine.dispose()
+
+    def test_invalid_venv_is_rejected_before_service_launch(self):
+        with TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RuntimeError, r"\.venv 已失效"):
+                verify_venv_python(Path(directory) / "not-an-interpreter")
+
+    def test_asr_shared_channel_rejects_nonloopback_http(self):
+        draft = TranscriptSettings(asr_source="channel", asr_mode="openai_whisper", asr_model="fixture")
+        with patch("app.transcript.config.get_transcript_settings", return_value=draft):
+            for endpoint in ("https://model.example.test", "http://127.0.0.1:9000"):
+                with patch("app.transcript.config.get_agent_channel_settings",
+                           return_value=AgentSettings(base_url=endpoint)):
+                    self.assertEqual(resolve_runtime_asr()["base_url"], endpoint)
+            with patch("app.transcript.config.get_agent_channel_settings",
+                       return_value=AgentSettings(base_url="http://model.example.test")):
+                with self.assertRaisesRegex(ValueError, "HTTPS"):
+                    resolve_runtime_asr()
+
+    def test_preview_preserves_existing_user_directory(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "existing"
+            target.mkdir()
+            marker = target / "work.txt"
+            marker.write_text("preserve")
+            with patch("preview.build_preview.ROOT", root):
+                with self.assertRaisesRegex(ValueError, "refusing"):
+                    build(target)
+                (target / ".creatorhub-preview").touch()
+                with patch("preview.build_preview._build_files", side_effect=RuntimeError("mock build failure")):
+                    with self.assertRaisesRegex(RuntimeError, "mock build failure"):
+                        build(target)
+            self.assertEqual(marker.read_text(), "preserve")
+
+    def test_backup_is_private_and_contains_recoverable_database(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            for name in ("backups", "runtime", "data"):
+                (home / name).mkdir()
+            (home / "config.yaml").write_text("storage: {db_path: data/store.sqlite3}", encoding="utf-8")
+            with closing(sqlite3.connect(home / "data" / "store.sqlite3")) as database:
+                database.executescript("CREATE TABLE fixture(id INTEGER); INSERT INTO fixture VALUES (7);")
+            path = snapshot(home)
+            if os.name != "nt":
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with ZipFile(path) as archive:
+                archive.extract("database.db", home / "runtime")
+            with closing(sqlite3.connect(home / "runtime" / "database.db")) as database:
+                self.assertEqual(database.execute("SELECT id FROM fixture").fetchone(), (7,))
+
+    def test_model_http_only_allows_loopback(self):
+        for base_url in ("http://localhost:8080", "http://127.0.0.1:8080", "http://[::1]:8080",
+                         "https://model.example.test"):
+            model = ModelSession(AgentSettings(base_url=base_url), "system", "fixture")
+            self.assertTrue(model.request([])[0].startswith(base_url))
+        model = ModelSession(AgentSettings(base_url="http://model.example.test"), "system", "fixture")
+        with self.assertRaises(ModelError):
+            model.request([])
+
+    def test_interrupted_upgrade_rolls_back_column_and_retries(self):
+        with TemporaryDirectory() as directory:
+            path = str(Path(directory) / "legacy.sqlite3")
+            engine = db.init_db(path)
+            with db.get_session() as session:
+                due = datetime(2030, 1, 1)
+                session.add(PublishTask(title="已知 UTC 延迟", scheduled_at=due, next_allowed_at=due))
+                session.add(PublishTask(title="旧用户预约", scheduled_at=due))
+                session.commit()
+            with engine.begin() as connection:
+                connection.exec_driver_sql("ALTER TABLE publishtask DROP COLUMN scheduled_at_is_utc")
+            engine.dispose()
+            original = db._auto_migrate
+
+            def interrupt(connection):
+                original(connection)
+                raise RuntimeError("模拟进程在回填前中断")
+
+            with patch.object(db, "_auto_migrate", side_effect=interrupt), self.assertRaises(RuntimeError):
+                db.init_db(path)
+            columns = inspect(db._engine).get_columns("publishtask")
+            self.assertNotIn("scheduled_at_is_utc", {col["name"] for col in columns})
+            db._engine.dispose()
+            engine = db.init_db(path)
+            try:
+                with db.get_session() as session:
+                    rows = session.exec(select(PublishTask).order_by(PublishTask.id)).all()
+                    self.assertEqual([(row.scheduled_at_is_utc, row.status) for row in rows],
+                                     [(True, "pending"), (False, "draft")])
+            finally:
+                engine.dispose()
+
+    def test_data_lock_releases_for_subsequent_service(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "service.lock"
+            with lock_file(path):
+                with self.assertRaises(OSError):
+                    lock_file(path)
+            with lock_file(path) as lock:
+                self.assertFalse(lock.closed)
+
+    def test_demo_workbooks_can_be_opened(self):
+        with TemporaryDirectory() as directory:
+            dest = Path(directory) / "exports"
+            build_demo_exports(dest)
+            self.assertEqual(len(list(dest.glob("*.xlsx"))), 3)
+            for path in dest.glob("*.xlsx"):
+                with self.subTest(name=path.name):
+                    workbook = load_workbook(path, read_only=True)
+                    try:
+                        self.assertEqual(workbook.active.title, "演示数据")
+                        self.assertEqual(len(list(workbook.active.values)), 2)
+                    finally:
+                        workbook.close()

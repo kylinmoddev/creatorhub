@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from .config import AgentSettings, inference_url
+from .config import AgentSettings, inference_url, secure_model_endpoint
 from .privacy import redact_stream
 from .streaming import NativeStream, SSEDecoder, StreamError
 from .telemetry import extract_telemetry
@@ -66,6 +66,8 @@ class ModelSession:
 
     def request(self, tools: list[dict]) -> tuple[str, dict, dict]:
         cfg = self.settings
+        if not secure_model_endpoint(cfg.base_url):
+            raise ModelError("外部模型渠道须使用 HTTPS。本机模型可使用 localhost 或回环 IP 的 HTTP 地址。")
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
         if cfg.api_key:
             headers["x-api-key" if cfg.provider == "anthropic" else "Authorization"] = (

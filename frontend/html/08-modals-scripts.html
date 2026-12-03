@@ -23,16 +23,17 @@
         <label class="field" for="rp-acc">发布账号</label>
         <select id="rp-acc" aria-label="发布账号"></select>
       </div>
-      <div class="row dy-repost-only" id="rp-dy-opts" style="display:none;gap:14px;flex-wrap:wrap">
+      <div class="row" id="rp-publish-opts" style="display:none;gap:14px;flex-wrap:wrap">
         <div style="flex:1 1 190px;min-width:150px">
           <label class="field" for="rp-visibility" style="white-space:nowrap">谁可以看</label>
           <select id="rp-visibility" aria-label="谁可以看" style="width:100%">
             <option value="public">公开</option>
             <option value="friends">好友可见</option>
+            <option value="unlisted" hidden disabled>不公开列出（仅凭链接访问）</option>
             <option value="private">仅自己可见</option>
           </select>
         </div>
-        <div style="flex:1 1 190px;min-width:150px">
+        <div id="rp-save-permission" style="flex:1 1 190px;min-width:150px">
           <label class="field" for="rp-allowsave" style="white-space:nowrap">保存权限</label>
           <select id="rp-allowsave" aria-label="保存权限" style="width:100%">
             <option value="1">允许他人保存</option>

@@ -36,6 +36,8 @@ python -m preview.capture_screenshots
 
 截图直接使用 `app/web/` 的当前构建产物，在临时静态站点和独立的无头浏览器中完成，不启动后端、不读取真实账号，并阻断外部及未被演示接口接管的 API 请求。图片统一宽 1600 像素，长页面完整截图，抽屉保留视口尺寸；全部场景成功后才更新 `assets/screenshots/`。
 
+仅校验演示交互及 Excel 导出时，运行 `python -m preview.capture_screenshots --check`。它会在临时目录跑完整浏览器场景并读取三个演示工作簿。
+
 演示时间固定在 `preview/capture_screenshots.py` 的 `CAPTURE_TIME`，发布预览使用 `preview/fixtures/publish-cover.svg`。新增截图时同步维护 `SCENES` 和 README 的图片入口。
 
 在线演示由 `preview/build_preview.py` 复用相同界面资源；提交到 `main` 后由 `.github/workflows/pages-preview.yml` 更新 GitHub Pages。
