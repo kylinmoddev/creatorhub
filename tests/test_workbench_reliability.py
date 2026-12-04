@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 from contextlib import closing
 import asyncio
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -27,9 +28,12 @@ from app.engine.monitor import MonitorEngine
 from app.event_center import dispatch_event, emit_event
 from app.main import create_app
 from app.models import (AccountWork, ContentMediaCleanup, ContentRecord, ContentTranscript,
-                        DouyinAccount, KeywordCollectionContent, LiveLead, PublishTask,
+                        DouyinAccount, KeywordCollectionContent, LiveLead, PublishTask, TranscriptBatchJob,
                         WebhookEvent, WebhookSubscription)
 from app.platforms.facebook.publish import _apply_privacy_range
+from app.platforms._upload_wait import UploadProgressTracker
+from app.platforms.douyin import open_cli
+from app.services.content_cleanup import clean_content_media
 from app.processes import lock_file
 from app.transcript.config import TranscriptSettings, resolve_runtime_asr
 from creatorhub import verify_venv_python
@@ -277,7 +281,8 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
             path.write_bytes(b"fixture")
         record = self.add(ContentRecord(target_id=1, aweme_id="item", local_path=str(self.root)))
         self.add(ContentRecord(target_id=1, aweme_id="item_other", local_path=str(sibling)))
-        task = self.add(PublishTask(platform="douyin", media_type="video", status="canceled",
+        account = self.add(DouyinAccount(platform="douyin", creator_storage_state="fixture"))
+        task = self.add(PublishTask(platform="douyin", media_type="video", status="canceled", account_id=account,
                                     media_json=json.dumps([str(retained)])))
         deletion = await self.client.delete(f"/api/contents/{record}")
         self.assertEqual(deletion.json()["files_removed"], 1)
@@ -301,8 +306,9 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
     async def test_multi_video_upload_creates_independent_records_and_skips_cover(self):
         upload = self.root / "uploads"
         with patch("app.api.transcripts.TRANSCRIPT_UPLOAD_DIR", upload), patch(
-                "app.api.transcripts.enqueue_batch_extract", return_value={"queued": True}) as enqueue:
-            response = await self.client.post("/api/transcripts/extract-upload", files=[
+                "app.api.transcripts.start_transcript_batch", return_value={"queued": True}) as launch:
+            response = await self.client.post("/api/transcripts/extract-upload",
+                data={"custom_instruction": "保留原文时间轴"}, files=[
                 ("files", ("first.mp4", b"first-media")),
                 ("files", ("second.mp4", b"second-media")),
                 ("files", ("first.cover.jpg", b"cover")),
@@ -312,13 +318,160 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
         self.assertEqual(data["count"], 2)
         self.assertEqual(data["skipped_files"], ["first.cover.jpg"])
         ids = [result["id"] for result in data["transcripts"]]
-        self.assertEqual(enqueue.call_args.args[0], [
+        self.assertEqual(launch.call_args.args[1], [
             {"source_kind": "local", "source_id": row_id} for row_id in ids])
+        self.assertEqual(launch.call_args.kwargs["custom_instruction"], "保留原文时间轴")
         with db.get_session() as session:
             records = session.exec(select(ContentTranscript).order_by(ContentTranscript.id)).all()
             self.assertEqual([record.source_id for record in records], ids)
             self.assertEqual([record.title for record in records], ["first", "second"])
+            self.assertEqual(len(session.exec(select(TranscriptBatchJob)).all()), 1)
         self.assertEqual(len(list(upload.iterdir())), 2)
+
+    async def test_failed_batch_creation_rolls_back_records_and_allows_retry(self):
+        upload = self.root / "uploads"
+        files = [("files", ("a.mp4", b"fixture-a")), ("files", ("b.mp4", b"fixture-b"))]
+        with patch("app.api.transcripts.TRANSCRIPT_UPLOAD_DIR", upload), patch(
+                "app.api.transcripts.start_transcript_batch", return_value={"queued": True}) as launch:
+            with patch("app.api.transcripts.create_transcript_batch", side_effect=ValueError("fixture rejected")):
+                failed = await self.client.post("/api/transcripts/extract-upload", files=files)
+                self.assertEqual(failed.status_code, 400, failed.text)
+            self.assertEqual(list(upload.iterdir()), [])
+            launch.assert_not_called()
+            with db.get_session() as session:
+                self.assertEqual(session.exec(select(ContentTranscript)).all(), [])
+                self.assertEqual(session.exec(select(TranscriptBatchJob)).all(), [])
+            retried = await self.client.post("/api/transcripts/extract-upload", files=files)
+        self.assertEqual(retried.status_code, 200, retried.text)
+        with db.get_session() as session:
+            self.assertEqual(len(session.exec(select(TranscriptBatchJob)).all()), 1)
+            self.assertEqual(len(session.exec(select(ContentTranscript)).all()), 2)
+
+    async def test_uploaded_batch_worker_applies_instruction_to_each_video(self):
+        upload = self.root / "uploads"
+        instructions = "定位原文中提到的日期"
+        context = Mock(media_type="video", title="Fixture")
+        with patch("app.api.transcripts.TRANSCRIPT_UPLOAD_DIR", upload), patch(
+                "app.transcript.pipeline.resolve_source_context", return_value=context), patch(
+                "app.transcript.pipeline.resolve_runtime_asr", return_value={"mode": "openai_whisper"}), patch(
+                "app.transcript.pipeline._execute_transcript_job",
+                new=AsyncMock(return_value=Mock(status="done"))) as execute:
+            response = await self.client.post("/api/transcripts/extract-upload",
+                data={"custom_instruction": instructions}, files=[
+                    ("files", ("a.mp4", b"fixture-a")), ("files", ("b.mp4", b"fixture-b")),
+                ])
+            self.assertEqual(response.status_code, 200, response.text)
+            batch_id = response.json()["batch"]["id"]
+            worker = runtime._transcript_tasks.get(f"transcript_batch:{batch_id}")
+            if worker:
+                await asyncio.wait_for(worker, timeout=5)
+            self.assertEqual([call.kwargs["custom_instruction"] for call in execute.await_args_list],
+                             [instructions, instructions])
+        with db.get_session() as session:
+            self.assertEqual(session.get(TranscriptBatchJob, batch_id).status, "done")
+
+    async def test_douyin_access_is_shared_by_preview_and_both_queue_entries(self):
+        account = self.add(DouyinAccount(platform="douyin"))
+        video = self.root / "fixture.mp4"
+        video.write_bytes(b"fixture")
+        config = Config()
+        config.engine.douyin_publish_mode = "cli"
+        arguments = {"media_type": "video", "media_paths": [str(video)], "title": "示例"}
+        scope = {"logged_in": True, "capabilities": {"publish": True}}
+        with patch.object(runtime, "cfg", config), patch(
+                "app.platforms.douyin.publish_access.read_account_cli_meta", return_value=scope), patch(
+                "app.transport_matrix._douyin_open_cli_readiness") as readiness:
+            readiness.return_value = {"ready": False, "installed": True}
+            for url, field in (("/api/publish", {"account_id": account}),
+                               ("/api/matrix/publish-batch", {"account_ids": [account]})):
+                denied = await self.client.post(url, json={**arguments, **field})
+                self.assertEqual(denied.status_code, 422, denied.text)
+            readiness.return_value = {"ready": True, "installed": True}
+            preview = await self.client.get("/api/publish/douyin-access", params={"account_ids": account})
+            self.assertEqual(preview.json()[str(account)]["channel"], "cli")
+            for url, field in (("/api/publish", {"account_id": account}),
+                               ("/api/matrix/publish-batch", {"account_ids": [account]})):
+                accepted = await self.client.post(url, json={**arguments, **field})
+                self.assertEqual(accepted.status_code, 200, accepted.text)
+
+    async def test_cli_disconnect_after_submit_requires_confirmation_without_browser_fallback(self):
+        account = self.add(DouyinAccount(platform="douyin", creator_storage_state="fixture"))
+        video = self.root / "fixture.mp4"
+        video.write_bytes(b"fixture")
+        task = self.add(PublishTask(platform="douyin", account_id=account, media_type="video",
+                                   media_json=json.dumps([str(video)])))
+        cfg = Config()
+        cfg.engine.douyin_publish_mode = "hybrid"
+        engine = MonitorEngine(cfg, Mock(identity_for=lambda _: object()))
+
+        async def disconnect(*, on_submit, **kwargs):
+            on_submit()
+            raise ConnectionError("synthetic disconnect")
+
+        with patch("app.transport_matrix._douyin_open_cli_readiness",
+                   return_value={"ready": True, "installed": True}), patch(
+                "app.platforms.douyin.publish_access.read_account_cli_meta",
+                return_value={"logged_in": True, "capabilities": {"publish": True}}), patch(
+                "app.engine.publish_jobs.publish_douyin_open_cli", side_effect=disconnect), patch.object(
+                engine, "_run_browser_publish", new=AsyncMock()) as browser:
+            await engine._publish_task_locked(task, scheduled=False, expected_account_id=account)
+            browser.assert_not_awaited()
+        with db.get_session() as session:
+            self.assertEqual(session.get(PublishTask, task).status, "uncertain")
+
+    async def test_cli_version_check_keeps_installed_binary_until_validation_succeeds(self):
+        version = "1.2.3"
+        name = f"douyin-open-cli-{version}-windows-amd64.zip"
+        buffer = BytesIO()
+        with ZipFile(buffer, "w") as archive:
+            archive.writestr("douyin-open-cli.exe", b"verified fixture")
+        package = buffer.getvalue()
+        old = self.root / "douyin-open-cli.exe"
+        old.write_bytes(b"previous fixture")
+
+        def fake_download(request):
+            if str(request.url) == open_cli.OFFICIAL_VERSION_URL:
+                return httpx.Response(200, json={"data": {"latest_version": version}})
+            if "SHA256SUMS" in request.url.path:
+                return httpx.Response(200, text=f"{sha256(package).hexdigest()}  {name}\n")
+            return httpx.Response(200, content=package)
+
+        make_client = httpx.AsyncClient
+        with patch("httpx.AsyncClient",
+                   side_effect=lambda **kw: make_client(transport=httpx.MockTransport(fake_download), **kw)), patch(
+                "app.platforms.douyin.open_cli._detect_release_platform_arch",
+                return_value=("windows", "amd64", "zip")), patch.object(
+                open_cli.DouyinOpenCliClient, "get_version", new=AsyncMock(side_effect=[
+                    (False, "", "fixture does not run"), (True, "1.2.4", ""), (True, version, ""),
+                ])):
+            for reason in ("原 CLI 已保留", "发行版本不一致"):
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    await open_cli.install_douyin_open_cli(str(self.root))
+                self.assertEqual(old.read_bytes(), b"previous fixture")
+            result = await open_cli.install_douyin_open_cli(str(self.root))
+        self.assertEqual(result["version"], version)
+        self.assertEqual(old.read_bytes(), b"verified fixture")
+
+    async def test_cleanup_reports_pending_reason_and_retries_after_reference_is_fixed(self):
+        file = self.root / "retry_1.mp4"
+        file.write_bytes(b"fixture")
+        content = self.add(ContentRecord(target_id=1, aweme_id="retry", local_path=str(file)))
+        stale = self.add(PublishTask(status="draft", media_json="{malformed old data"))
+        response = await self.client.post("/api/matrix/media-hub/delete", json={
+            "items": [{"source_kind": "monitor", "id": content}], "with_files": True})
+        self.assertEqual(response.json()["cleanup_reasons"], {"reference_unavailable": 1})
+        self.assertEqual(response.json()["files_pending"], 1)
+        self.assertTrue(file.exists())
+        diag = await self.client.get("/api/diagnostics/tasks")
+        self.assertEqual(diag.json()["file_cleanup_reasons"], {"reference_unavailable": 1})
+        with db.get_session() as session:
+            old = session.get(PublishTask, stale)
+            old.media_json = "[]"
+            session.add(old)
+            session.commit()
+        self.assertEqual(clean_content_media()["files_removed"], 1)
+        self.assertFalse(file.exists())
+        self.assertEqual(build_job_diagnostics()["file_cleanup_pending"], 0)
 
     async def test_database_failure_does_not_delete_monitor_media(self):
         media = self.root / "job_1.mp4"
@@ -518,6 +671,17 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
 
 
 class LocalArtifactsTests(TestCase):
+    def test_upload_transcode_progress_resets_stall_but_respects_hard_cap(self):
+        with patch("app.platforms._upload_wait._now", return_value=10.0):
+            tracker = UploadProgressTracker(300, min_stall=30, max_stall=120)
+        tracker.note_activity("10%", phase="uploading", now=40)
+        tracker.note_activity("10%", phase="uploading", now=90)
+        self.assertEqual(tracker.timeout_reason(now=145), "stalled")
+        tracker.note_activity("transcoding", phase="transcoding", now=140)
+        self.assertEqual(tracker.timeout_reason(now=145), "")
+        tracker.note_pulse(now=305)
+        self.assertEqual(tracker.timeout_reason(now=310), "hard_cap")
+
     def test_new_database_uses_private_file_permissions(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "private.sqlite3"

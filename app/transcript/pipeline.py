@@ -1287,17 +1287,9 @@ def enqueue_local_upload_extract(
     )
 
 
-def enqueue_batch_extract(
-    items: list[dict[str, Any]],
-    *,
-    name: str = "",
-    preset_id: str = "",
-    force_asr: bool = False,
-    include_comments: bool | None = None,
-    channel_id: str = "",
-    model_override: str = "",
-) -> dict[str, Any]:
-    """创建批量文案提取队列任务（有界并发、实时总进度与随时取消）。"""
+def create_transcript_batch(session, items: list[dict[str, Any]], *, name: str = "",
+                            preset_id: str = "") -> tuple[dict, list[dict]]:
+    """Persist a batch in the caller's transaction without starting its worker."""
     cleaned_refs: list[dict[str, Any]] = []
     seen: set[tuple[str, int]] = set()
     for raw in items:
@@ -1318,22 +1310,53 @@ def enqueue_batch_extract(
     kinds = {r["source_kind"] for r in cleaned_refs}
     batch_sk = next(iter(kinds)) if len(kinds) == 1 else "mixed"
 
-    with get_session() as session:
-        job = TranscriptBatchJob(
-            name=(name or "").strip() or f"批量文案提取（{len(cleaned_refs)} 条 · {preset_obj.name}）",
-            platform="",
-            source_kind=batch_sk,
-            item_refs_json=json.dumps(cleaned_refs, ensure_ascii=False),
-            preset_id=eff_preset,
-            total_count=len(cleaned_refs),
-            status="queued",
-        )
-        session.add(job)
-        session.commit()
-        session.refresh(job)
-        batch_id = int(job.id)
-        job_dict = serialize_batch_job(job)
+    job = TranscriptBatchJob(
+        name=(name or "").strip() or f"批量文案提取（{len(cleaned_refs)} 条 · {preset_obj.name}）",
+        platform="",
+        source_kind=batch_sk,
+        item_refs_json=json.dumps(cleaned_refs, ensure_ascii=False),
+        preset_id=eff_preset,
+        total_count=len(cleaned_refs),
+        status="queued",
+    )
+    session.add(job)
+    session.flush()
+    return serialize_batch_job(job), cleaned_refs
 
+
+def enqueue_batch_extract(
+    items: list[dict[str, Any]],
+    *,
+    name: str = "",
+    preset_id: str = "",
+    force_asr: bool = False,
+    include_comments: bool | None = None,
+    channel_id: str = "",
+    model_override: str = "",
+    custom_instruction: str = "",
+) -> dict[str, Any]:
+    with get_session() as session:
+        job, refs = create_transcript_batch(session, items, name=name, preset_id=preset_id)
+        session.commit()
+    return start_transcript_batch(
+        job, refs, force_asr=force_asr, include_comments=include_comments,
+        channel_id=channel_id, model_override=model_override, custom_instruction=custom_instruction)
+
+
+def start_transcript_batch(
+    job_dict: dict,
+    cleaned_refs: list[dict],
+    *,
+    force_asr: bool = False,
+    include_comments: bool | None = None,
+    channel_id: str = "",
+    model_override: str = "",
+    custom_instruction: str = "",
+) -> dict[str, Any]:
+    """Start processing a committed transcript batch."""
+    batch_id = int(job_dict["id"])
+    eff_preset = str(job_dict["preset_id"])
+    custom_instruction = custom_instruction.strip()
     batch_cancel = threading.Event()
     _batch_cancel_events[batch_id] = batch_cancel
     batch_key = f"transcript_batch:{batch_id}"
@@ -1358,27 +1381,25 @@ def enqueue_batch_extract(
     progress_hub.register_cancel(batch_key, lambda: cancel_batch_job(batch_id))
 
     async def _batch_runner() -> None:
-        now_start = datetime.utcnow()
-        with get_session() as s:
-            jb = s.get(TranscriptBatchJob, batch_id)
-            if jb:
-                jb.status = "running"
-                jb.started_at = now_start
-                s.add(jb)
-                s.commit()
-
         done_cnt = 0
         fail_cnt = 0
         skip_cnt = 0
         fail_reasons: list[str] = []
         total = len(cleaned_refs)
-        asr_cfg_batch = resolve_runtime_asr()
-        asr_ready_batch = (
-            asr_cfg_batch["mode"] == "multimodal_audio"
-            or (asr_cfg_batch["mode"] == "openai_whisper" and bool(asr_cfg_batch.get("base_url")))
-        )
-
         try:
+            with get_session() as session:
+                batch = session.get(TranscriptBatchJob, batch_id)
+                if not batch:
+                    return
+                batch.status = "running"
+                batch.started_at = datetime.utcnow()
+                session.add(batch)
+                session.commit()
+            asr_cfg_batch = resolve_runtime_asr()
+            asr_ready_batch = (
+                asr_cfg_batch["mode"] == "multimodal_audio"
+                or (asr_cfg_batch["mode"] == "openai_whisper" and bool(asr_cfg_batch.get("base_url")))
+            )
             for idx, ref in enumerate(cleaned_refs):
                 if batch_cancel.is_set():
                     break
@@ -1432,6 +1453,7 @@ def enqueue_batch_extract(
                         and has_real_content
                         and not needs_asr_upgrade
                         and not force_asr
+                        and not custom_instruction
                     ):
                         skip_cnt += 1
                         jb = s.get(TranscriptBatchJob, batch_id)
@@ -1487,6 +1509,7 @@ def enqueue_batch_extract(
                         include_comments=include_comments,
                         channel_id=channel_id,
                         model_override=model_override,
+                        custom_instruction=custom_instruction,
                         reanalyze_only=re_fast,
                         cancel_event=item_cancel,
                     )
@@ -1550,6 +1573,25 @@ def enqueue_batch_extract(
                 percent=100.0 if hub_status == "completed" else None,
                 cancelable=False,
             )
+        except Exception as error:
+            reason = redact(str(error))[:480] or "批量文案提取失败"
+            with get_session() as session:
+                failed = session.get(TranscriptBatchJob, batch_id)
+                if failed:
+                    failed.status = "failed"
+                    failed.error = reason
+                    failed.finished_at = datetime.utcnow()
+                    session.add(failed)
+                for ref in cleaned_refs:
+                    if ref["source_kind"] != "local":
+                        continue
+                    record = session.get(ContentTranscript, ref["source_id"])
+                    if record and record.source_kind == "local" and record.status == "queued":
+                        record.status = "failed"
+                        record.error = reason
+                        session.add(record)
+                session.commit()
+            progress_hub.upsert(batch_key, status="failed", phase="failed", error=reason, cancelable=False)
         finally:
             _batch_cancel_events.pop(batch_id, None)
             progress_hub.unregister_cancel(batch_key)

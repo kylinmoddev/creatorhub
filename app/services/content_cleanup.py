@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
 
 from sqlmodel import select
@@ -88,34 +89,59 @@ def _cleanup_references(session):
     return references, owners
 
 
-def clean_content_media(ids: list[int] | None = None) -> int:
+def clean_content_media(ids: list[int] | None = None, *, limit: int = 100) -> dict:
+    result = {"files_removed": 0, "files_retained": 0, "files_pending": 0, "cleanup_reasons": {}}
     if ids == []:
-        return 0
-    removed = 0
+        return result
+
+    def count(outcome, reason):
+        result[outcome] += 1
+        if reason:
+            reasons = result["cleanup_reasons"]
+            reasons[reason] = reasons.get(reason, 0) + 1
+
+    def defer(session, row, reason):
+        row.last_error = reason
+        row.last_attempt_at = datetime.utcnow()
+        session.add(row)
+        count("files_pending", reason)
+
     with get_session() as session:
         pending = select(ContentMediaCleanup)
         if ids is not None:
             pending = pending.where(ContentMediaCleanup.id.in_(ids))
+        else:
+            pending = pending.order_by(ContentMediaCleanup.last_attempt_at, ContentMediaCleanup.id).limit(limit)
         rows = session.exec(pending).all()
         if not rows:
-            return 0
+            return result
         try:
             references, owners = _cleanup_references(session)
         except (OSError, ValueError, RuntimeError):
             # If ownership cannot be established, preserve the files for retry.
-            return 0
+            for row in rows:
+                defer(session, row, "reference_unavailable")
+            session.commit()
+            return result
         for row in rows:
             path = Path(row.path)
             try:
                 shared = path in references or any(
                     path.name.startswith(prefix) for prefix in owners.get(path.parent, ()))
-                if not shared and not path.is_symlink() and json.dumps(file_version(path)) == row.file_version_json:
+                if shared:
+                    count("files_retained", "referenced")
+                elif path.is_symlink() or json.dumps(file_version(path)) != row.file_version_json:
+                    count("files_retained", "changed")
+                else:
                     path.unlink()
-                    removed += 1
-            except (FileNotFoundError, ValueError):
+                    count("files_removed", "")
+            except FileNotFoundError:
                 pass
+            except ValueError:
+                count("files_retained", "changed")
             except OSError:
+                defer(session, row, "unlink_failed")
                 continue
             session.delete(row)
         session.commit()
-    return removed
+    return result

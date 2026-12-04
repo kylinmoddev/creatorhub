@@ -30,11 +30,8 @@ from app.services.login_sessions import (
 from app.platforms.bilibili import publish_bilibili
 from app.platforms.channels import publish_channels
 from app.platforms.douyin import publish_douyin
-from app.platforms.douyin.open_cli import (
-    find_douyin_open_cli,
-    publish_douyin_open_cli,
-    read_account_cli_meta,
-)
+from app.platforms.douyin.open_cli import publish_douyin_open_cli
+from app.platforms.douyin.publish_access import resolve_douyin_publish_access
 from app.platforms.facebook import MAX_FACEBOOK_IMAGES, publish_facebook
 from app.platforms.youtube import MAX_YOUTUBE_TITLE_LEN, publish_youtube
 from app.platforms.instagram import publish_instagram
@@ -152,20 +149,8 @@ class PublishJobMixin:
                 s.commit(); s.refresh(task)
             return task.id
 
-    def _douyin_open_cli_publish_ready(self, account_id: int | None) -> bool:
-        if not account_id:
-            return False
-        eng = self.cfg.engine
-        if not (bool(getattr(eng, "douyin_open_cli_enabled", False))
-                and bool(getattr(eng, "douyin_open_cli_use_for_publish", True))):
-            return False
-        if not find_douyin_open_cli(str(getattr(eng, "douyin_open_cli_path", "") or "")):
-            return False
-        data_dir = Path(self.cfg.db_path).expanduser().resolve().parent
-        meta = read_account_cli_meta(data_dir, int(account_id))
-        return bool(meta.get("logged_in"))
-
-    def _publish_is_api_only(self, platform: str, acc, *, publish_action: str = "publish") -> bool:
+    def _publish_is_api_only(self, platform: str, acc, *, publish_action: str = "publish",
+                             media_type: str = "video") -> bool:
         """判断当前发布任务是否走纯 API / 官方 CLI 无窗通道，避免阻塞有头浏览器发布串行锁。"""
         if acc is None:
             return False
@@ -174,8 +159,8 @@ class PublishJobMixin:
             return False
         pf = str(platform or "").lower()
         if pf == "douyin":
-            t = resolve_transport(self.cfg, "douyin", "publish", acc)
-            return bool(t and t.get("configured_mode") in {"api", "cli"})
+            access = resolve_douyin_publish_access(self.cfg, acc, media_type, publish_action)
+            return access.channel == "cli" and not access.browser_fallback
         if pf == "instagram":
             t = resolve_transport(self.cfg, "instagram", "publish", acc)
             return bool(t and t.get("effective_mode") == "api")
@@ -392,7 +377,7 @@ class PublishJobMixin:
                 platform = t.platform
                 acc_probe = s.get(DouyinAccount, account_id) if account_id else None
                 api_only_publish = self._publish_is_api_only(
-                    platform, acc_probe, publish_action=getattr(t, "publish_action", "publish")
+                    platform, acc_probe, publish_action=t.publish_action, media_type=t.media_type,
                 )
                 pub_sem = getattr(self, "_api_publish_sem", self._publish_sem) if api_only_publish else self._publish_sem
 
@@ -544,9 +529,13 @@ class PublishJobMixin:
             platform = t.platform
             publish_action = str(getattr(t, "publish_action", "publish") or "publish").strip().lower()
             save_to_platform_draft = (publish_action == "draft")
-            dy_publish_transport = (resolve_transport(
-                self.cfg, "douyin", "publish", acc)
+            dy_access = (
+                resolve_douyin_publish_access(self.cfg, acc, t.media_type, publish_action)
                 if platform == "douyin" else None)
+            if dy_access and not dy_access.channel:
+                self._defer_row(t, dy_access.reason, fallback_seconds=300)
+                s.add(t); s.commit()
+                return {"ok": False, "deferred": True, "error": dy_access.reason}
             ig_publish_transport = (resolve_transport(
                 self.cfg, "instagram", "publish", acc)
                 if platform == "instagram" else None)
@@ -555,21 +544,13 @@ class PublishJobMixin:
                 and not save_to_platform_draft
                 and self._rednote_publish_mode() == "api"
             )
-            dy_cli_video_ready = (
-                platform == "douyin"
-                and not save_to_platform_draft
-                and str(t.media_type or "video").lower() == "video"
-                and self._douyin_open_cli_publish_ready(acc.id)
-            )
             api_only = (not save_to_platform_draft) and bool(
-                (dy_publish_transport and dy_publish_transport["configured_mode"] in {"api", "cli"})
-                or (dy_publish_transport and dy_publish_transport["effective_mode"] == "hybrid" and dy_cli_video_ready)
+                (dy_access and dy_access.channel == "cli")
                 or (ig_publish_transport and ig_publish_transport["effective_mode"] == "api")
                 or rn_api_publish
             )
             skip_env_check = (
                 (api_only and not rn_api_publish)
-                or (not save_to_platform_draft and bool(dy_publish_transport and dy_publish_transport["configured_mode"] == "cli"))
                 or (not save_to_platform_draft and bool(ig_publish_transport and ig_publish_transport["configured_mode"] == "hybrid"))
             )
             environment_error = (
@@ -601,11 +582,7 @@ class PublishJobMixin:
             # 发布用创作平台态;一次扫码已把创作 cookie 并入 storage_state,故回退它
             state = acc.creator_storage_state or acc.storage_state or ""
             native_mode = acc.identity_mode == "native"
-            identity = (None if dy_publish_transport and
-                        dy_publish_transport["effective_mode"] == "unavailable"
-                        else (self.browser.identity_for(acc)
-                              if callable(getattr(self.browser, "identity_for", None))
-                              else None))
+            identity = self.browser.identity_for(acc) if callable(getattr(self.browser, "identity_for", None)) else None
             media_type, title, desc, topics = t.media_type, t.title, t.desc, t.topics
             visibility, allow_save = t.visibility, t.allow_save
             allow_comment = getattr(t, "allow_comment", True)
@@ -658,12 +635,6 @@ class PublishJobMixin:
             immediate=True,
         )
 
-        if (dy_publish_transport is not None
-                and dy_publish_transport["effective_mode"] == "unavailable"):
-            return await self._finish_publish(
-                task_id, False, "", dy_publish_transport["reason"],
-                platform="douyin")
-
         if platform == "kuaishou":
             # 快手发布:登录态在该账号持久 profile 里(creator/storage 任一即可),走浏览器自动化
             if not state:
@@ -692,28 +663,7 @@ class PublishJobMixin:
                 cover_path=cover_path, save_as_draft=save_to_platform_draft)
 
         if platform == "douyin":
-            dy_mode = str((dy_publish_transport or {}).get("configured_mode") or "browser").lower()
-            cli_enabled = (
-                bool(getattr(self.cfg.engine, "douyin_open_cli_enabled", False))
-                and bool(getattr(self.cfg.engine, "douyin_open_cli_use_for_publish", True))
-            )
-            if dy_mode == "cli" and (save_to_platform_draft or str(media_type or "").lower() != "video"):
-                return await self._finish_publish(
-                    task_id, False, "",
-                    "抖音官方 CLI 模式仅支持普通视频投稿，暂不支持图文或存草稿箱；"
-                    "请在设置中改为「混合（CLI 优先，失败回退浏览器）」或「浏览器」模式",
-                    platform="douyin")
-            try_open_cli = (
-                dy_mode == "cli"
-                or (
-                    dy_mode == "hybrid"
-                    and cli_enabled
-                    and not save_to_platform_draft
-                    and str(media_type or "").lower() == "video"
-                    and self._douyin_open_cli_publish_ready(pub_acc_id)
-                )
-            )
-            if try_open_cli:
+            if dy_access.channel == "cli":
                 cli_submitted = {"flag": False}
 
                 def _on_cli_submit():
@@ -749,7 +699,8 @@ class PublishJobMixin:
                     raise
                 except Exception as exc:
                     log.exception("抖音官方 CLI 发布任务 #%s 异常", task_id)
-                    cli_ok, cli_url, cli_err = False, "", f"官方 CLI 发布异常: {exc!r}"
+                    prefix = "write_uncertain:" if cli_submitted["flag"] else ""
+                    cli_ok, cli_url, cli_err = False, "", f"{prefix}官方 CLI 发布异常: {exc!r}"
 
                 if cli_ok:
                     self._set_publish_stage(task_id, "")
@@ -758,7 +709,7 @@ class PublishJobMixin:
 
                 # 仅在「混合模式 + 尚未提交 publish 请求 + 明确非不确定错误 + 具备浏览器登录态」时回退浏览器
                 can_fallback_browser = (
-                    dy_mode == "hybrid"
+                    dy_access.browser_fallback
                     and not cli_submitted["flag"]
                     and not str(cli_err or "").startswith("write_uncertain:")
                     and bool(state)
@@ -769,6 +720,9 @@ class PublishJobMixin:
                     return await self._finish_publish(
                         task_id, False, "", cli_err or "抖音官方 CLI 发布失败",
                         platform="douyin")
+                environment_error = self._native_write_environment_error(acc)
+                if environment_error:
+                    return await self._finish_publish(task_id, False, "", environment_error, platform="douyin")
                 log.info(
                     "抖音发布任务 #%s 官方 CLI 未提交前失败(%s)，混合模式自动回退创作中心浏览器",
                     task_id, str(cli_err)[:160],

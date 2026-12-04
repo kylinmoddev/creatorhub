@@ -667,6 +667,8 @@
     ].map((row,index)=>({...row,platform,captured_at:iso(900+index*600)+"Z",watch_source:demoWatchSource("danmaku",platform,31)})) : [], "danmaku", platform);
     if (path === "/api/stats/series") return series();
     if (path === "/api/publish") return publishTasks(platform);
+    if (path === "/api/publish/douyin-access") return Object.fromEntries(
+      url.searchParams.getAll("account_ids").map(id => [id, {channel: "browser"}]));
     if (path === "/api/publish/published") return [];
     if (path === "/api/comment-rules/effective-policy") {
       const ruleCap = Number(url.searchParams.get("rule_daily_cap") || 0);

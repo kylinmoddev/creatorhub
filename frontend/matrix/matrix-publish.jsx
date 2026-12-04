@@ -283,6 +283,23 @@ export function MatrixBatchPublisher({ ctx }) {
     [selectedAccounts]
   );
 
+  const douyinTargets = useMemo(() => selectedAccounts.filter(a => a.platform === "douyin"), [selectedAccounts]);
+  const [douyinAccess, setDouyinAccess] = useState({});
+  useEffect(() => {
+    setDouyinAccess({});
+    if (!douyinTargets.length) return;
+    let current = true;
+    const query = new URLSearchParams({media_type: mediaType, publish_action: publishAction});
+    douyinTargets.forEach(account => query.append("account_ids", account.id));
+    matrixApi("/api/publish/douyin-access?" + query).then(
+      result => { if (current) setDouyinAccess(result); },
+      () => { if (current) setDouyinAccess(Object.fromEntries(douyinTargets.map(
+        account => [account.id, {reason: "暂时无法核对发布通道"}]
+      ))); }
+    );
+    return () => { current = false; };
+  }, [douyinTargets, mediaType, publishAction]);
+
   const crawlerSelectedCount = selectedAccounts.filter(a => a.account_role === "crawler").length;
 
   const submitBatch = async (e, { saveAsDraft = false } = {}) => {
@@ -742,6 +759,15 @@ export function MatrixBatchPublisher({ ctx }) {
           )}
 
           <div className="mx-pub-submit-box">
+            {douyinTargets.length > 0 && <ul aria-label="抖音发布通道">
+              {douyinTargets.map(account => {
+                const access = douyinAccess[account.id];
+                const label = access?.channel === "cli"
+                  ? (access.browser_fallback ? "官方 CLI，提交前失败可回退浏览器" : "官方 CLI")
+                  : access?.channel === "browser" ? "创作中心浏览器" : (access?.reason || "正在核对");
+                return <li key={account.id}>{account.display_name} · {label}</li>;
+              })}
+            </ul>}
             {recoveryKey && <div role="status">
               <p>上次群发的入队结果待核对。</p>
               <button type="button" className="ghost" disabled={recoveryPending}

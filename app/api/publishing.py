@@ -10,7 +10,7 @@ import json
 import shutil
 import uuid as _uuid
 
-from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field as PydanticField
 from sqlalchemy import func
@@ -19,6 +19,7 @@ from sqlmodel import select
 from app import runtime as app_runtime
 from app.db import get_session
 from app.models import DouyinAccount, PublishTask
+from app.platforms.douyin.publish_access import resolve_douyin_publish_access
 from app.platforms.bilibili import VIDEO_MANAGE_URL as BILI_MANAGE_URL
 from app.platforms.facebook import validate_facebook_publish_files
 from app.platforms.kuaishou import MANAGE_URL as KS_MANAGE_URL
@@ -392,6 +393,27 @@ def _validate_non_xhs_publish_files(platform: str, media_type: str,
     return paths
 
 
+def require_douyin_publish_access(account, media_type: str, publish_action: str) -> None:
+    access = resolve_douyin_publish_access(app_runtime.cfg, account, media_type, publish_action)
+    if not access.channel:
+        raise HTTPException(422, access.reason)
+
+
+@router.get("/api/publish/douyin-access")
+def get_douyin_publish_access(
+    account_ids: list[int] = Query(...),
+    media_type: str = "video",
+    publish_action: str = "publish",
+):
+    action = _norm_publish_action(publish_action)
+    with get_session() as session:
+        return {
+            aid: resolve_douyin_publish_access(
+                app_runtime.cfg, session.get(DouyinAccount, aid), media_type, action)._asdict()
+            for aid in dict.fromkeys(account_ids)
+        }
+
+
 @router.post("/api/publish")
 async def add_publish(body: PublishIn, request: Request = None):
     with get_session() as s:
@@ -441,16 +463,8 @@ async def add_publish(body: PublishIn, request: Request = None):
                 if not (acc.creator_storage_state or acc.storage_state):
                     raise HTTPException(400, f"该{pname}账号不可发布:请先在账号页完成登录")
             elif acc.platform == "douyin":
-                from app.platforms.douyin.open_cli import read_account_cli_meta
-                cli_ok = bool(
-                    acc.id
-                    and read_account_cli_meta(
-                        Path(app_runtime.cfg.db_path).expanduser().resolve().parent,
-                        acc.id,
-                    ).get("logged_in")
-                )
-                if not (acc.creator_storage_state or acc.storage_state or acc.cookie or cli_ok):
-                    raise HTTPException(400, f"该{pname}账号不可发布:请先在账号页完成登录或抖音官方 CLI 授权")
+                if not save_as_draft:
+                    require_douyin_publish_access(acc, body.media_type, publish_action)
             elif acc.platform in ("kuaishou", "shipinhao", "tiktok", "bilibili", "instagram", "twitter", "facebook", "youtube"):
                 if not (acc.creator_storage_state or acc.storage_state or acc.cookie):
                     raise HTTPException(400, f"该{pname}账号不可发布:请先在账号页完成登录")
@@ -636,6 +650,8 @@ async def update_publish(tid: int, body: PublishUpdate):
                 or (body.bili_options is not None and "cover" in body.bili_options)):
             _pin_publish_assets(t)
 
+        if t.platform == "douyin" and not want_draft:
+            require_douyin_publish_access(s.get(DouyinAccount, t.account_id), t.media_type, t.publish_action)
         if want_draft:
             t.status = "draft"
             t.error = ""
@@ -663,6 +679,8 @@ async def enqueue_publish_draft(tid: int):
             raise HTTPException(400, f"任务状态为 {t.status}，无法重新入队")
         if t.scheduled_at and not t.scheduled_at_is_utc:
             raise HTTPException(422, "请先编辑并确认预约时区，再加入队列")
+        if t.platform == "douyin":
+            require_douyin_publish_access(s.get(DouyinAccount, t.account_id), t.media_type, t.publish_action)
         try:
             cur_paths = json.loads(t.media_json or "[]")
         except Exception:
@@ -702,6 +720,8 @@ async def run_publish(tid: int, close_open_browser: bool = False, async_mode: bo
             if t.scheduled_at and not t.scheduled_at_is_utc:
                 return {"ok": False, "error": "请先编辑并确认预约时区，再执行发布"}
             try:
+                if t.platform == "douyin":
+                    require_douyin_publish_access(s.get(DouyinAccount, t.account_id), t.media_type, t.publish_action)
                 cur_paths = json.loads(t.media_json or "[]")
                 _validate_publish_media_for_platform(
                     t.platform,
@@ -733,7 +753,7 @@ async def run_publish(tid: int, close_open_browser: bool = False, async_mode: bo
         title = t.title or (t.desc or "")[:40] or f"发布任务 #{tid}"
         acc = s.get(DouyinAccount, account_id) if account_id else None
         api_only = app_runtime.engine._publish_is_api_only(
-            platform, acc, publish_action=getattr(t, "publish_action", "publish")
+            platform, acc, publish_action=t.publish_action, media_type=t.media_type,
         )
     if not api_only and await login_sessions_service.has_active_open_browser(account_id):
         if not close_open_browser:

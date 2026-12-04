@@ -226,6 +226,18 @@ async def _workbench_lifespan(app: FastAPI):
 
         app_runtime._webhook_delivery_task = asyncio.create_task(webhook_delivery_loop())
 
+        async def retry_media_cleanup():
+            while True:
+                await asyncio.sleep(60)
+                try:
+                    clean_content_media()
+                except Exception:
+                    log.exception("定期素材清理检查失败")
+
+        cleanup_task = asyncio.create_task(retry_media_cleanup())
+        app_runtime._background_tasks.add(cleanup_task)
+        cleanup_task.add_done_callback(app_runtime._background_tasks.discard)
+
         summary_parts = [
             f"backend={app_runtime.cfg.engine.browser_backend}",
             f"runtimes={len(runtime_specs)}",

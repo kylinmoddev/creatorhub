@@ -55,6 +55,7 @@ from app.models import (
     ShareDownloadRecord,
 )
 from app.platforms.douyin.open_cli import read_account_cli_meta
+from app.platforms.douyin.publish_access import resolve_douyin_publish_access
 from app.platforms.rednote import has_web_session as rednote_has_web_session, weighted_truncate
 from app.platforms.xhs import has_creator_cookies
 from app.progress_hub import progress_hub
@@ -2510,7 +2511,7 @@ async def delete_media_hub_items(body: MediaHubDeleteIn):
 
         session.commit()
 
-    return {"ok": True, "deleted": deleted, "files_removed": clean_content_media(cleanup_ids)}
+    return {"ok": True, "deleted": deleted, **clean_content_media(cleanup_ids)}
 
 
 # ─────────────────── 跨平台多账号矩阵错峰群发 ───────────────────
@@ -2602,14 +2603,20 @@ def _create_matrix_batch_publish(session, body: MatrixBatchPublishIn) -> dict:
             })
             continue
         has_read, has_creator = _account_login_flags(acc)
-        if acc.status == "invalid" or (acc.platform == "xhs" and not has_creator) or (
+        reason = ""
+        if acc.platform == "douyin":
+            if not save_as_draft:
+                reason = resolve_douyin_publish_access(app_runtime.cfg, acc, body.media_type, publish_action).reason
+        elif acc.status == "invalid" or (acc.platform == "xhs" and not has_creator) or (
             acc.platform != "xhs" and not (has_creator or has_read or acc.cookie)
         ):
+            reason = "账号登录态失效或未完成创作者授权"
+        if reason:
             skipped.append({
                 "account_id": aid,
                 "account_name": _account_display_name(acc, aid),
                 "platform": acc.platform,
-                "reason": "账号登录态失效或未完成创作者授权",
+                "reason": reason,
             })
             continue
 

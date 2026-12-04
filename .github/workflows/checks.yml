@@ -3,7 +3,7 @@ name: Workbench regression checks
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, codex/creatorhub]
 
 permissions:
   contents: read

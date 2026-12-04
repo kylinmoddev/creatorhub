@@ -342,6 +342,8 @@ class ContentMediaCleanup(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     path: str
     file_version_json: str
+    last_error: str = ""
+    last_attempt_at: Optional[datetime] = None
 
 
 class CommentWatchIdReservation(SQLModel, table=True):

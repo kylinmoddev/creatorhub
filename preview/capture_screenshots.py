@@ -67,6 +67,7 @@ def prepare(page, scene: Scene) -> None:
         page.get_by_role("option", name="秒", exact=True).click()
         page.locator("#t-interval-amount").fill("45")
     elif scene.action == "publish":
+        page.locator("#pub-douyin-access").get_by_text("发布通道：创作中心浏览器", exact=True).wait_for()
         page.locator("#pub-files").set_input_files(str(ROOT / "preview" / "fixtures" / "publish-cover.svg"))
         page.locator('.wb-preview-media img[alt="publish-cover.svg"]').wait_for()
         page.wait_for_function("document.querySelector('.wb-preview-media img')?.naturalWidth > 0")

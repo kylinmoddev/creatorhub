@@ -52,12 +52,14 @@ from app.transcript.pipeline import (
     cancel_batch_job,
     cancel_transcript,
     create_local_upload_record,
+    create_transcript_batch,
     enqueue_batch_extract,
     enqueue_extract,
     enqueue_local_upload_extract,
     enqueue_reanalyze,
     serialize_batch_job,
     serialize_transcript,
+    start_transcript_batch,
 )
 
 router = APIRouter()
@@ -351,6 +353,10 @@ async def extract_upload_endpoint(
                     )
                     created_records.append(rec_meta)
                     batch_refs.append({"source_kind": "local", "source_id": int(rec_meta["id"])})
+                job, refs = create_transcript_batch(
+                    session, batch_refs, name=f"本地批量提文案（{len(av_entries)} 个音视频）",
+                    preset_id=preset_id,
+                )
                 session.commit()
         except Exception as exc:
             for entry in av_entries:
@@ -359,24 +365,17 @@ async def extract_upload_endpoint(
                 raise HTTPException(400, str(exc)) from exc
             raise
 
-        try:
-            batch_res = enqueue_batch_extract(
-                batch_refs,
-                name=f"本地批量提文案（{len(av_entries)} 个音视频）",
-                preset_id=preset_id,
-                include_comments=False,
-                channel_id=channel_id,
-                model_override=model,
-            )
-            return {
-                **batch_res,
-                "count": len(av_entries),
-                "transcript": created_records[0],
-                "transcripts": created_records,
-                "skipped_files": skipped_files,
-            }
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+        batch_res = start_transcript_batch(
+            job, refs, include_comments=False, channel_id=channel_id,
+            model_override=model, custom_instruction=custom_instruction,
+        )
+        return {
+            **batch_res,
+            "count": len(av_entries),
+            "transcript": created_records[0],
+            "transcripts": created_records,
+            "skipped_files": skipped_files,
+        }
 
     # 纯图片上传：作为一条图集记录提取画面文字
     try:
@@ -627,7 +626,7 @@ async def delete_transcript_endpoint(transcript_id: int, with_files: bool = True
                 cleanup_ids = schedule_media_cleanup(session, transcript_cleanup_paths(rec))
             session.delete(rec)
             session.commit()
-    return {"ok": True, "deleted": transcript_id, "files_removed": clean_content_media(cleanup_ids)}
+    return {"ok": True, "deleted": transcript_id, **clean_content_media(cleanup_ids)}
 
 
 # ─────────────────── 单条多格式导出与批量 Excel 导出 ───────────────────

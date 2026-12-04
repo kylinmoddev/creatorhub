@@ -39,6 +39,7 @@ from app.models import (
     BrowserRuntime,
     CommentTask,
     CommentWatch,
+    ContentMediaCleanup,
     DanmakuWatch,
     DouyinAccount,
     KeywordCollectionJob,
@@ -237,6 +238,9 @@ def build_job_diagnostics(*, now: datetime | None = None) -> dict[str, Any]:
         func.coalesce(PublishTask.next_allowed_at, PublishTask.created_at),
     )), DateTime())
     with get_session() as session:
+        cleanup_counts = dict(session.exec(
+            select(ContentMediaCleanup.last_error, func.count())
+            .group_by(ContentMediaCleanup.last_error)).all())
         status_counts = dict(session.exec(
             select(PublishTask.status, func.count()).where(PublishTask.archived == False)
             .group_by(PublishTask.status)).all())
@@ -261,6 +265,8 @@ def build_job_diagnostics(*, now: datetime | None = None) -> dict[str, Any]:
         "publish_oldest_due_seconds": since(oldest),
         "publish_failed": status_counts.get("failed", 0),
         "publish_uncertain": status_counts.get("uncertain", 0),
+        "file_cleanup_pending": sum(cleanup_counts.values()),
+        "file_cleanup_reasons": cleanup_counts,
     }
 
 

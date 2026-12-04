@@ -10086,6 +10086,14 @@ const CreatorHubDiagnostics = (() => {
       $("diag-publish-tick").textContent = publish;
       $("diag-publish-due").textContent = state.publish_due ? `${state.publish_due} 项，最早到期于${elapsed(state.publish_oldest_due_seconds)}` : "没有到期任务";
       $("diag-publish-issues").textContent = `${state.publish_failed} 项失败，${state.publish_uncertain} 项待核对`;
+      const reasons = state.file_cleanup_reasons || {};
+      const counts = [
+        reasons.reference_unavailable && `${reasons.reference_unavailable} 个无法核对引用`,
+        reasons.unlink_failed && `${reasons.unlink_failed} 个暂时无法删除`,
+      ].filter(Boolean);
+      $("diag-file-cleanup").textContent = state.file_cleanup_pending
+        ? [`${state.file_cleanup_pending} 个文件待清理`, ...counts].join("，")
+        : "没有待清理文件";
       $("diag-task-status").textContent = "";
     } catch (e) {
       $("diag-task-status").textContent = "暂时无法读取后台任务状态";
@@ -15882,9 +15890,36 @@ function populatePubAcc() {
   if (list.length) sel.value = String(list[0].id);
   if (!sel._biliBound) {
     sel._biliBound = true;
-    sel.addEventListener("change", () => { if (PLATFORM === "bilibili" && sel.value) loadBiliPartitions(sel.value); });
+    sel.addEventListener("change", () => {
+      if (PLATFORM === "bilibili" && sel.value) loadBiliPartitions(sel.value);
+      refreshDouyinPublishAccess();
+    });
   }
   if (PLATFORM === "bilibili" && sel.value) loadBiliPartitions(sel.value);
+  refreshDouyinPublishAccess();
+}
+let douyinAccessRequest = 0;
+async function refreshDouyinPublishAccess() {
+  const status = $("pub-douyin-access");
+  if (!status) return;
+  const request = ++douyinAccessRequest;
+  const accountId = $("pub-acc")?.value || "";
+  status.hidden = PLATFORM !== "douyin" || !accountId;
+  if (status.hidden) return;
+  status.textContent = "正在核对抖音发布通道…";
+  const query = new URLSearchParams({
+    account_ids: accountId, media_type: $("pub-type")?.value || "video",
+    publish_action: $("pub-action")?.value || "publish",
+  });
+  try {
+    const access = (await api("/api/publish/douyin-access?" + query))[accountId];
+    if (request !== douyinAccessRequest) return;
+    status.textContent = access?.channel === "cli"
+      ? `发布通道：官方 CLI${access.browser_fallback ? "，提交前失败可回退浏览器" : ""}`
+      : access?.channel === "browser" ? "发布通道：创作中心浏览器" : (access?.reason || "暂无可用发布通道");
+  } catch (_) {
+    if (request === douyinAccessRequest) status.textContent = "暂时无法核对抖音发布通道";
+  }
 }
 let pubFilesDT = new DataTransfer();
 let pubCoverFile = null;
@@ -15913,6 +15948,7 @@ function updatePubCoverHelp() {
 }
 
 function onPubActionChange() {
+  refreshDouyinPublishAccess();
   const action = $("pub-action")?.value || "publish";
   const lbl = $("pub-submit-label");
   if (lbl) lbl.textContent = action === "draft" ? "加入平台草稿队列" : "加入发布队列";
@@ -16020,6 +16056,7 @@ function onPubType() {
   pubFilesClear();
   updatePubCoverHelp();
   syncPublishPlatformFields();
+  refreshDouyinPublishAccess();
 }
 function pubFilesClear() { pubFilesDT = new DataTransfer(); _pubSync(); }
 function _pubSync() { const inp = $("pub-files"); if (inp) inp.files = pubFilesDT.files; renderPubFiles(); }

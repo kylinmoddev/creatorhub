@@ -44,7 +44,7 @@ OFFICIAL_NOTICE_URL = (
     "86028a46-aa98-44d8-96eb-7b6add11cbe9.html"
 )
 _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
-_VERSION_LINE_RE = re.compile(r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)")
+_VERSION_LINE_RE = re.compile(r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)")
 
 SCOPE_VIDEO_CREATE = "video.create"
 SCOPE_COMMENT_WRITE = "douyin_comment_write"
@@ -1844,7 +1844,7 @@ async def install_douyin_open_cli(target_dir: str = "") -> dict[str, Any]:
             raise RuntimeError("安装包 SHA-256 校验失败，已中止安装")
 
     dest_bin.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="ch-dy-cli-install-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=".ch-dy-cli-install-", dir=dest_bin.parent) as tmp:
         tmp_path = Path(tmp)
         archive_file = tmp_path / archive_name
         archive_file.write_bytes(content)
@@ -1873,14 +1873,14 @@ async def install_douyin_open_cli(target_dir: str = "") -> dict[str, Any]:
 
         if os_name != "windows":
             os.chmod(extracted_bin, 0o755)
-        staged = dest_bin.parent / f".{exe_name}.tmp.{os.getpid()}"
-        shutil.copy2(extracted_bin, staged)
-        os.replace(staged, dest_bin)
+        client = DouyinOpenCliClient(binary_path=str(extracted_bin))
+        ok, detected_ver, err = await client.get_version()
+        if not ok:
+            raise RuntimeError(f"安装包版本检查失败，原 CLI 已保留：{err}")
+        if detected_ver.removeprefix("v") != version.removeprefix("v"):
+            raise RuntimeError("安装包与发行版本不一致，原 CLI 已保留")
+        os.replace(extracted_bin, dest_bin)
 
-    client = DouyinOpenCliClient(binary_path=str(dest_bin))
-    ok, detected_ver, err = await client.get_version()
-    if not ok:
-        raise RuntimeError(f"安装后校验版本号失败：{err}")
     return {
         "ok": True,
         "version": detected_ver or version,

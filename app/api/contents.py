@@ -370,7 +370,7 @@ async def del_content(cid: int, with_file: bool = True):
         cleanup_ids = schedule_content_cleanup(session, record) if with_file else []
         session.delete(record)
         session.commit()
-    return {"ok": True, "files_removed": clean_content_media(cleanup_ids)}
+    return {"ok": True, **clean_content_media(cleanup_ids)}
 
 
 @router.post("/api/contents/batch-delete")
@@ -387,7 +387,7 @@ async def batch_del_contents(body: contents_service.IdsIn):
             session.delete(record)
             deleted += 1
         session.commit()
-    return {"ok": True, "deleted": deleted, "files_removed": clean_content_media(cleanup_ids)}
+    return {"ok": True, "deleted": deleted, **clean_content_media(cleanup_ids)}
 
 
 class RepostIn(BaseModel):
@@ -410,7 +410,8 @@ async def _repost_content(cid: int, body: RepostIn, target_platform: str, reques
     """把已下载作品转成目标平台(xhs / douyin / shipinhao / kuaishou / tiktok)的发布任务。"""
     if not app_runtime.engine:
         raise HTTPException(503, "引擎未就绪")
-    from app.api.publishing import _norm_publish_action, _validate_cover_path, _validate_publish_visibility
+    from app.api.publishing import (_norm_publish_action, _validate_cover_path,
+                                    _validate_publish_visibility, require_douyin_publish_access)
     with get_session() as s:
         def create():
             rec = s.get(ContentRecord, cid)
@@ -421,16 +422,19 @@ async def _repost_content(cid: int, body: RepostIn, target_platform: str, reques
             acc = s.get(DouyinAccount, body.account_id)
             if not acc or acc.platform != target_platform:
                 raise HTTPException(400, "请选择与目标平台匹配的已登录账号")
-            if target_platform == "rednote":
+            publish_action = _norm_publish_action(body.publish_action)
+            if target_platform == "douyin":
+                if not body.save_as_draft:
+                    require_douyin_publish_access(acc, rec.media_type, publish_action)
+            elif target_platform == "rednote":
                 if not (acc.creator_storage_state or acc.storage_state):
                     raise HTTPException(400, "请先在账号页完成登录")
-            elif target_platform in ("douyin", "shipinhao", "kuaishou", "tiktok", "bilibili", "instagram", "twitter", "facebook", "youtube"):
+            elif target_platform in ("shipinhao", "kuaishou", "tiktok", "bilibili", "instagram", "twitter", "facebook", "youtube"):
                 if not (acc.creator_storage_state or acc.storage_state or acc.cookie):
                     raise HTTPException(400, "请先在账号页完成登录")
             elif not (acc.creator_storage_state or has_creator_cookies(acc.storage_state)):
                 raise HTTPException(400, "请先完成小红书扫码登录或创作者登录")
             cover_path = _validate_cover_path(body.cover_path)
-            publish_action = _norm_publish_action(body.publish_action)
             try:
                 tid = app_runtime.engine.create_relay_publish(
                     cid, body.account_id, target_platform=target_platform,

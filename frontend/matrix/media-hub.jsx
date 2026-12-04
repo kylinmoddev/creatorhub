@@ -668,14 +668,23 @@ export function MediaHubGallery({ ctx }) {
       }
       setDeleteModal(null);
       await loadList({ silent: true });
-      const delCnt = Number(res?.deleted || payloadItems.length);
+      const delCnt = Number(res?.deleted ?? payloadItems.length);
       const filesCnt = Number(res?.files_removed || 0);
+      const retained = Number(res?.files_retained || 0);
+      const pending = Number(res?.files_pending || 0);
+      const reasons = res?.cleanup_reasons || {};
+      const details = [
+        `删除 ${delCnt} 条素材记录`,
+        filesCnt && `清理 ${filesCnt} 个文件`,
+        reasons.referenced && `${reasons.referenced} 个文件仍被引用`,
+        reasons.changed && `${reasons.changed} 个文件因变化保留`,
+        retained && !reasons.referenced && !reasons.changed && `保留 ${retained} 个文件`,
+        pending && `${pending} 个文件等待重试，可在日志与诊断查看原因`,
+      ].filter(Boolean);
       matrixToast(
-        filesCnt > 0
-          ? `已删除 ${delCnt} 条素材，并清理 ${filesCnt} 个本地文件`
-          : `已删除 ${delCnt} 条素材记录`,
-        "ok",
-        3600
+        details.join("，"),
+        pending ? "info" : "ok",
+        pending ? 7000 : 3600
       );
     } catch (e) {
       matrixToast("删除失败：" + e.message, "err", 5500);

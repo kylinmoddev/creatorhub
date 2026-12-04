@@ -180,6 +180,14 @@ const CreatorHubDiagnostics = (() => {
       $("diag-publish-tick").textContent = publish;
       $("diag-publish-due").textContent = state.publish_due ? `${state.publish_due} 项，最早到期于${elapsed(state.publish_oldest_due_seconds)}` : "没有到期任务";
       $("diag-publish-issues").textContent = `${state.publish_failed} 项失败，${state.publish_uncertain} 项待核对`;
+      const reasons = state.file_cleanup_reasons || {};
+      const counts = [
+        reasons.reference_unavailable && `${reasons.reference_unavailable} 个无法核对引用`,
+        reasons.unlink_failed && `${reasons.unlink_failed} 个暂时无法删除`,
+      ].filter(Boolean);
+      $("diag-file-cleanup").textContent = state.file_cleanup_pending
+        ? [`${state.file_cleanup_pending} 个文件待清理`, ...counts].join("，")
+        : "没有待清理文件";
       $("diag-task-status").textContent = "";
     } catch (e) {
       $("diag-task-status").textContent = "暂时无法读取后台任务状态";
