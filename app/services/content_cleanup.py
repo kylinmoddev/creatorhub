@@ -8,11 +8,12 @@ from sqlmodel import select
 
 from app.db import get_session
 from app.engine.downloader import Downloader
-from app.models import ContentMediaCleanup, ContentRecord, KeywordCollectionContent, PublishTask
+from app.models import (ContentMediaCleanup, ContentRecord, ContentTranscript,
+                        KeywordCollectionContent, PublishTask, RemixJob, ShareDownloadRecord)
 from app.publish_assets import RETAIN_ASSET_STATUSES, file_version, publish_assets
 
 
-def schedule_content_cleanup(session, record: ContentRecord) -> list[int]:
+def schedule_content_cleanup(session, record: ContentRecord | KeywordCollectionContent) -> list[int]:
     if not record.local_path or not record.aweme_id:
         return []
     local = Path(record.local_path).expanduser()
@@ -20,9 +21,29 @@ def schedule_content_cleanup(session, record: ContentRecord) -> list[int]:
     prefix = Downloader._safe_id(record.aweme_id) + "_"
     if not directory.is_dir():
         return []
+    try:
+        paths = [path for path in directory.iterdir()
+                 if path == local or path.name.startswith(prefix)]
+    except OSError:
+        return []
+    return schedule_media_cleanup(session, paths)
+
+
+def paths_from_json(raw: str) -> list[Path]:
+    try:
+        entries = json.loads(raw or "[]")
+    except ValueError:
+        return []
+    if not isinstance(entries, list):
+        return []
+    values = [entry.get("path") if isinstance(entry, dict) else entry for entry in entries]
+    return [Path(value).expanduser() for value in values if isinstance(value, str) and value]
+
+
+def schedule_media_cleanup(session, paths: list[Path]) -> list[int]:
     work = []
-    for path in directory.iterdir():
-        if path.is_symlink() or (path != local and not path.name.startswith(prefix)):
+    for path in dict.fromkeys(paths):
+        if path.is_symlink():
             continue
         try:
             version = file_version(path)
@@ -53,6 +74,17 @@ def _cleanup_references(session):
         references.update(Path(raw).expanduser().resolve() for raw in media)
         if cover:
             references.add(Path(cover).expanduser().resolve())
+    for paths in session.exec(select(ShareDownloadRecord.files_json)):
+        references.update(path.resolve() for path in paths_from_json(paths))
+    for paths, cover in session.exec(select(RemixJob.output_paths_json, RemixJob.cover_path)):
+        references.update(path.resolve() for path in paths_from_json(paths))
+        if cover:
+            references.add(Path(cover).expanduser().resolve())
+    for media, raw_path, md, srt in session.exec(select(
+            ContentTranscript.media_paths_json, ContentTranscript.local_media_path,
+            ContentTranscript.sidecar_md_path, ContentTranscript.sidecar_srt_path)):
+        references.update(path.resolve() for path in paths_from_json(media))
+        references.update(Path(path).expanduser().resolve() for path in (raw_path, md, srt) if path)
     return references, owners
 
 

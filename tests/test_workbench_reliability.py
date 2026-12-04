@@ -286,6 +286,40 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
         self.assertFalse(discarded.exists())
         self.assertEqual((await self.client.post(f"/api/publish/{task}/enqueue")).status_code, 200)
 
+    async def test_gallery_delete_uses_the_same_publish_asset_protection(self):
+        file = self.root / "gallery_1.mp4"
+        file.write_bytes(b"fixture")
+        record = self.add(ContentRecord(target_id=1, aweme_id="gallery", local_path=str(file)))
+        self.add(PublishTask(status="canceled", media_json=json.dumps([str(file)])))
+        response = await self.client.post("/api/matrix/media-hub/delete", json={
+            "items": [{"source_kind": "monitor", "id": record}], "with_files": True})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["deleted"], 1)
+        self.assertEqual(response.json()["files_removed"], 0)
+        self.assertTrue(file.is_file())
+
+    async def test_multi_video_upload_creates_independent_records_and_skips_cover(self):
+        upload = self.root / "uploads"
+        with patch("app.api.transcripts.TRANSCRIPT_UPLOAD_DIR", upload), patch(
+                "app.api.transcripts.enqueue_batch_extract", return_value={"queued": True}) as enqueue:
+            response = await self.client.post("/api/transcripts/extract-upload", files=[
+                ("files", ("first.mp4", b"first-media")),
+                ("files", ("second.mp4", b"second-media")),
+                ("files", ("first.cover.jpg", b"cover")),
+            ])
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(data["skipped_files"], ["first.cover.jpg"])
+        ids = [result["id"] for result in data["transcripts"]]
+        self.assertEqual(enqueue.call_args.args[0], [
+            {"source_kind": "local", "source_id": row_id} for row_id in ids])
+        with db.get_session() as session:
+            records = session.exec(select(ContentTranscript).order_by(ContentTranscript.id)).all()
+            self.assertEqual([record.source_id for record in records], ids)
+            self.assertEqual([record.title for record in records], ["first", "second"])
+        self.assertEqual(len(list(upload.iterdir())), 2)
+
     async def test_database_failure_does_not_delete_monitor_media(self):
         media = self.root / "job_1.mp4"
         media.write_bytes(b"fixture")

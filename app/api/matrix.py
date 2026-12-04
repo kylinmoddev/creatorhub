@@ -54,6 +54,7 @@ from app.models import (
     RemixProject,
     ShareDownloadRecord,
 )
+from app.platforms.douyin.open_cli import read_account_cli_meta
 from app.platforms.rednote import has_web_session as rednote_has_web_session, weighted_truncate
 from app.platforms.xhs import has_creator_cookies
 from app.progress_hub import progress_hub
@@ -760,6 +761,13 @@ async def list_matrix_accounts(platform: str = ""):
             tags = _parse_account_tags(acc.tags)
             p_key = profile_keys.get(aid, "")
             t_roll = rollups.get(aid, {"total": 0, "pending": 0, "running": 0, "blocked": 0, "failed": 0})
+            cli_meta = (
+                read_account_cli_meta(
+                    Path(app_runtime.cfg.db_path).expanduser().resolve().parent, aid
+                )
+                if acc.platform == "douyin"
+                else {}
+            )
             items.append({
                 "id": aid,
                 "platform": acc.platform,
@@ -778,6 +786,8 @@ async def list_matrix_accounts(platform: str = ""):
                 "health_state": h_state,
                 "has_creator": has_creator,
                 "has_read_login": has_read,
+                "open_cli_authorized": bool(cli_meta.get("logged_in")),
+                "open_cli_open_id": str(cli_meta.get("open_id") or ""),
                 "login_type": "cookie" if acc.cookie else "scan",
                 "follower_count": int(acc.follower_count or 0) or fan_counts.get(aid, 0),
                 "following_count": int(acc.following_count or 0) or following_counts.get(aid, 0),
@@ -1619,16 +1629,20 @@ def list_media_hub(
             ContentTranscript.source_id,
             ContentTranscript.status,
             ContentTranscript.analysis_preset,
+            ContentTranscript.error,
+            ContentTranscript.extract_source,
         )
         if src != "all":
             transcripts = transcripts.where(ContentTranscript.source_kind == src)
         def read_transcript_statuses(session, statement):
-            for tr_id, tr_sk, tr_sid, tr_st, tr_pr in session.exec(
+            for tr_id, tr_sk, tr_sid, tr_st, tr_pr, tr_err, tr_src in session.exec(
                     statement.order_by(ContentTranscript.id.asc()).execution_options(yield_per=256)):
                 tr_map[(str(tr_sk), int(tr_sid or 0))] = {
                     "transcript_id": int(tr_id or 0),
                     "transcript_status": str(tr_st or ""),
                     "transcript_preset": str(tr_pr or ""),
+                    "transcript_error": str(tr_err or "")[:240],
+                    "transcript_source": str(tr_src or ""),
                 }
         if not windowed:
             read_transcript_statuses(session, transcripts)
@@ -1967,6 +1981,8 @@ def list_media_hub(
         row["transcript_id"] = tr_info["transcript_id"] if tr_info else None
         row["transcript_status"] = tr_info["transcript_status"] if tr_info else ""
         row["transcript_preset"] = tr_info["transcript_preset"] if tr_info else ""
+        row["transcript_error"] = tr_info["transcript_error"] if tr_info else ""
+        row["transcript_source"] = tr_info["transcript_source"] if tr_info else ""
 
     if not windowed:
         for row in unified:
@@ -2330,6 +2346,171 @@ async def reveal_media_hub_file(body: MediaRevealIn, request: Request):
     except OSError as exc:
         raise HTTPException(500, f"打开文件夹失败：{exc}") from exc
     return {"ok": True}
+
+
+class MediaHubDeleteItem(BaseModel):
+    source_kind: str
+    id: int
+
+
+class MediaHubDeleteIn(BaseModel):
+    items: list[MediaHubDeleteItem] = PydanticField(default_factory=list)
+    with_files: bool = True
+
+
+@router.post("/api/matrix/media-hub/delete")
+async def delete_media_hub_items(body: MediaHubDeleteIn):
+    """统一删除汇总预览库中的单条或批量素材（支持同步清理对应本地媒体、封面与文案文件）。"""
+    from app.api.transcripts import transcript_cleanup_paths
+    from app.services.content_cleanup import (
+        clean_content_media, paths_from_json, schedule_content_cleanup, schedule_media_cleanup,
+    )
+    from app.transcript.pipeline import ACTIVE_TRANSCRIPT_STATUSES, cancel_transcript
+
+    cleaned: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for it in (body.items or []):
+        sk = str(it.source_kind or "").strip().lower()
+        sid = int(it.id or 0)
+        if sk in {"monitor", "collection", "share", "own", "local", "remix"} and sid > 0 and (sk, sid) not in seen:
+            seen.add((sk, sid))
+            cleaned.append((sk, sid))
+
+    if not cleaned:
+        raise HTTPException(400, "请先选择要删除的素材")
+    if len(cleaned) > 200:
+        raise HTTPException(400, "单次最多删除 200 条素材")
+
+    # 先取消关联的活跃文案提取任务，避免删除后后台仍在写回数据库
+    active_tr_ids: list[int] = []
+    with get_session() as session:
+        for sk, sid in cleaned:
+            if sk == "local":
+                tr = session.get(ContentTranscript, sid)
+                if tr and tr.status in ACTIVE_TRANSCRIPT_STATUSES and tr.id:
+                    active_tr_ids.append(int(tr.id))
+            else:
+                trs = session.exec(
+                    select(ContentTranscript).where(
+                        ContentTranscript.source_kind == sk,
+                        ContentTranscript.source_id == sid,
+                    )
+                ).all()
+                for tr in trs:
+                    if tr.status in ACTIVE_TRANSCRIPT_STATUSES and tr.id:
+                        active_tr_ids.append(int(tr.id))
+    for tid in set(active_tr_ids):
+        try:
+            cancel_transcript(tid)
+        except Exception:
+            pass
+
+    deleted = 0
+    cleanup_ids: list[int] = []
+    affected_col_job_ids: set[int] = set()
+    with_files = bool(body.with_files)
+
+    with get_session() as session:
+        for sk, sid in cleaned:
+            if sk == "local":
+                tr = session.get(ContentTranscript, sid)
+                if not tr or tr.source_kind != "local":
+                    continue
+                if with_files:
+                    cleanup_ids.extend(schedule_media_cleanup(session, transcript_cleanup_paths(tr)))
+                session.delete(tr)
+                deleted += 1
+                continue
+
+            # 清理关联文案提取记录与 sidecar 文件
+            rel_trs = session.exec(
+                select(ContentTranscript).where(
+                    ContentTranscript.source_kind == sk,
+                    ContentTranscript.source_id == sid,
+                )
+            ).all()
+            for tr in rel_trs:
+                if with_files:
+                    cleanup_ids.extend(schedule_media_cleanup(
+                        session, transcript_cleanup_paths(tr, delete_uploaded_media=False)))
+                session.delete(tr)
+
+            if sk == "monitor":
+                rec = session.get(ContentRecord, sid)
+                if not rec:
+                    continue
+                if with_files:
+                    cleanup_ids.extend(schedule_content_cleanup(session, rec))
+                session.delete(rec)
+                deleted += 1
+            elif sk == "collection":
+                rec = session.get(KeywordCollectionContent, sid)
+                if not rec:
+                    continue
+                if rec.job_id:
+                    affected_col_job_ids.add(int(rec.job_id))
+                cmts = session.exec(
+                    select(KeywordCollectionComment).where(KeywordCollectionComment.content_id == sid)
+                ).all()
+                for c in cmts:
+                    session.delete(c)
+                if with_files:
+                    cleanup_ids.extend(schedule_content_cleanup(session, rec))
+                session.delete(rec)
+                deleted += 1
+            elif sk == "share":
+                rec = session.get(ShareDownloadRecord, sid)
+                if not rec:
+                    continue
+                if with_files:
+                    cleanup_ids.extend(schedule_media_cleanup(session, paths_from_json(rec.files_json)))
+                session.delete(rec)
+                deleted += 1
+            elif sk == "remix":
+                rec = session.get(RemixJob, sid)
+                if not rec:
+                    continue
+                if with_files:
+                    paths = paths_from_json(rec.output_paths_json)
+                    if rec.cover_path:
+                        paths.append(Path(rec.cover_path).expanduser())
+                    cleanup_ids.extend(schedule_media_cleanup(session, paths))
+                session.delete(rec)
+                deleted += 1
+            elif sk == "own":
+                rec = session.get(AccountWork, sid)
+                if not rec:
+                    continue
+                session.delete(rec)
+                deleted += 1
+
+        # 同步更新受影响的关键词采集任务计数
+        if affected_col_job_ids:
+            session.flush()
+        for jid in affected_col_job_ids:
+            job = session.get(KeywordCollectionJob, jid)
+            if job:
+                job.content_count = int(
+                    session.exec(
+                        select(func.count(KeywordCollectionContent.id)).where(
+                            KeywordCollectionContent.job_id == jid
+                        )
+                    ).one()
+                    or 0
+                )
+                job.comment_count = int(
+                    session.exec(
+                        select(func.count(KeywordCollectionComment.id)).where(
+                            KeywordCollectionComment.job_id == jid
+                        )
+                    ).one()
+                    or 0
+                )
+                session.add(job)
+
+        session.commit()
+
+    return {"ok": True, "deleted": deleted, "files_removed": clean_content_media(cleanup_ids)}
 
 
 # ─────────────────── 跨平台多账号矩阵错峰群发 ───────────────────

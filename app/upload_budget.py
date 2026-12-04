@@ -9,7 +9,7 @@ from starlette.datastructures import Headers
 from starlette.formparsers import MultiPartException
 from starlette.responses import JSONResponse
 
-MAX_TRANSCRIPT_UPLOAD_BYTES = 1024 * 1024 * 1024
+MAX_TRANSCRIPT_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024
 _UPLOAD_ROUTES = {
     "/api/publish/upload": None,
     "/api/transcripts/extract-upload": MAX_TRANSCRIPT_UPLOAD_BYTES,
