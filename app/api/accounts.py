@@ -323,13 +323,25 @@ async def account_browser_environment(account_id: int):
 def _account_fingerprint_payload(account: DouyinAccount) -> dict:
     effective_traits = {}
     effective_ua = account.ua or ""
+    compat_auto_disabled: list[str] = []
+    compat_note = ""
+    compat_warnings: list[str] = []
     if app_runtime.browser is not None:
         try:
             ident = app_runtime.browser.identity_for(account)
             effective_traits = resolve_effective_fingerprint_traits(ident)
             effective_ua = app_runtime.browser.direct_request_user_agent(ident)
+            snap = app_runtime.browser.environment_snapshot(ident, headless=False)
+            compat_auto_disabled = list(
+                snap.get("compat_auto_disable_spoofing") or [])
+            compat_note = str(snap.get("compat_note") or "")
+            compat_warnings = list(snap.get("compat_warnings") or [])
         except Exception:
             effective_traits = {}
+    user_disabled = [
+        value for value in account.fp_disable_spoofing.split(",") if value
+    ]
+    effective_disabled = list(dict.fromkeys([*user_disabled, *compat_auto_disabled]))
     return {
         "account_id": account.id,
         "fingerprint_id": (account.fp_seed or "")[:12],
@@ -363,8 +375,11 @@ def _account_fingerprint_payload(account: DouyinAccount) -> dict:
         "effective_ua": effective_ua,
         "gpu_vendor": account.fp_gpu_vendor,
         "gpu_renderer": account.fp_gpu_renderer,
-        "disable_spoofing": [
-            value for value in account.fp_disable_spoofing.split(",") if value],
+        "disable_spoofing": user_disabled,
+        "effective_disable_spoofing": effective_disabled,
+        "compat_auto_disable_spoofing": compat_auto_disabled,
+        "compat_note": compat_note,
+        "compat_warnings": compat_warnings,
         "language_mode": account.fp_language_mode,
         "timezone_mode": account.fp_timezone_mode,
         "viewport_mode": account.fp_viewport_mode,
@@ -713,7 +728,7 @@ async def refresh_account_profile(account_id: int):
         return {"ok": True, "nickname": acc.nickname, "platform": acc.platform,
                 "douyin_id": acc.douyin_id, "sec_uid": acc.sec_uid,
                 "status": acc.status,
-                "login_scope": ("creator" if platform in ("xhs", "rednote") and creator_state and not has_read_login
+                "login_scope": ("creator" if platform in ("xhs", "rednote", "kuaishou") and creator_state and not has_read_login
                                   else "read"),
                 "has_read_login": has_read_login,
                 "has_creator": has_creator_login,
@@ -799,10 +814,18 @@ async def relogin_start(account_id: int, scope: str = "auto"):
         requested_scope = str(scope or "auto").strip().lower()
         if requested_scope not in {"auto", "read", "creator"}:
             raise HTTPException(400, "登录范围取值无效")
-        if platform in ("xhs", "rednote") and requested_scope != "auto":
-            is_creator = requested_scope == "creator"
+        if platform in ("xhs", "rednote", "kuaishou", "douyin"):
+            if requested_scope != "auto":
+                is_creator = requested_scope == "creator"
+            elif platform in ("rednote", "kuaishou"):
+                # 快手与海外小红书主站扫码即可同时支持读取与发布，仅在账号完全没有主站态
+                # （纯创作者登录账号）时，auto 才回落到创作者中心登录。
+                is_creator = bool(acc.creator_storage_state) and not bool(acc.storage_state)
+            else:
+                is_creator = bool(acc.creator_storage_state)
         else:
-            is_creator = bool(acc.creator_storage_state) and not bool(acc.storage_state) if platform == "rednote" else bool(acc.creator_storage_state)
+            # 其余平台均为单一会话登录，统一走主登录流程以同步更新 storage_state 与 creator_storage_state。
+            is_creator = False
 
     reused = await login_sessions_service._reuse_or_reject_interactive_login(
         platform, is_creator, account_id)

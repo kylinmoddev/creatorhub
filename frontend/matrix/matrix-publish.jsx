@@ -289,7 +289,7 @@ export function MatrixBatchPublisher({ ctx }) {
     setDouyinAccess({});
     if (!douyinTargets.length) return;
     let current = true;
-    const query = new URLSearchParams({media_type: mediaType, publish_action: publishAction});
+    const query = new URLSearchParams();
     douyinTargets.forEach(account => query.append("account_ids", account.id));
     matrixApi("/api/publish/douyin-access?" + query).then(
       result => { if (current) setDouyinAccess(result); },
@@ -298,7 +298,7 @@ export function MatrixBatchPublisher({ ctx }) {
       ))); }
     );
     return () => { current = false; };
-  }, [douyinTargets, mediaType, publishAction]);
+  }, [douyinTargets]);
 
   const crawlerSelectedCount = selectedAccounts.filter(a => a.account_role === "crawler").length;
 
@@ -762,9 +762,8 @@ export function MatrixBatchPublisher({ ctx }) {
             {douyinTargets.length > 0 && <ul aria-label="抖音发布通道">
               {douyinTargets.map(account => {
                 const access = douyinAccess[account.id];
-                const label = access?.channel === "cli"
-                  ? (access.browser_fallback ? "官方 CLI，提交前失败可回退浏览器" : "官方 CLI")
-                  : access?.channel === "browser" ? "创作中心浏览器" : (access?.reason || "正在核对");
+                const label = access?.channel === "browser"
+                  ? "创作中心浏览器" : (access?.reason || "正在核对");
                 return <li key={account.id}>{account.display_name} · {label}</li>;
               })}
             </ul>}

@@ -2606,7 +2606,7 @@ def _create_matrix_batch_publish(session, body: MatrixBatchPublishIn) -> dict:
         reason = ""
         if acc.platform == "douyin":
             if not save_as_draft:
-                reason = resolve_douyin_publish_access(app_runtime.cfg, acc, body.media_type, publish_action).reason
+                reason = resolve_douyin_publish_access(acc).reason
         elif acc.status == "invalid" or (acc.platform == "xhs" and not has_creator) or (
             acc.platform != "xhs" and not (has_creator or has_read or acc.cookie)
         ):

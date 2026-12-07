@@ -1659,8 +1659,9 @@ async def enroll_custom_voice_endpoint(
     file: UploadFile = File(...),
     name: str = Form("自定义复刻音色"),
     prompt_text: str = Form(""),
+    settings_json: str = Form(""),
 ):
-    """上传 3~15 秒人声干声样本注册自定义音色，并自动写回二创配置列表。"""
+    """上传 3~15 秒人声干声样本注册自定义音色，并自动同步写回二创配置列表。"""
     from ..remix.tts import TtsSynthesisError, enroll_custom_voice_sample
 
     raw = await file.read(25 * 1024 * 1024)
@@ -1672,15 +1673,35 @@ async def enroll_custom_voice_endpoint(
     if len(cfg.custom_voices) >= 30:
         raise HTTPException(400, "最多保存 30 个自定义复刻音色，请先删除旧音色")
 
+    draft_update: RemixSettingsUpdate | None = None
+    if (settings_json or "").strip():
+        try:
+            raw_settings = json.loads(settings_json)
+            if not isinstance(raw_settings, dict):
+                raise ValueError("配置草稿必须为 JSON 对象")
+            draft_update = RemixSettingsUpdate.model_validate(raw_settings)
+        except ValidationError as exc:
+            raise _validation_http_error(exc) from None
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(400, f"配音配置草稿无效：{exc}") from None
+        if not draft_update.tts_enabled:
+            raise HTTPException(
+                400,
+                "请先选择一个 AI 配音方案（如「复用『文案提取』密钥」或「硅基流动 CosyVoice2」），再上传复刻音色",
+            )
+
     try:
-        tts_rt = resolve_runtime_tts(cfg=cfg)
+        tts_rt = resolve_runtime_tts(cfg=cfg, draft=draft_update)
         enrolled = await enroll_custom_voice_sample(
             raw_audio=raw,
             filename=file.filename or "sample.wav",
             custom_name=name,
             prompt_text=prompt_text,
             tts_rt=tts_rt,
+            output_dir=draft_update.output_dir if draft_update is not None else cfg.output_dir,
         )
+    except ValidationError as exc:
+        raise _validation_http_error(exc) from None
     except (TtsSynthesisError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from None
     except Exception as exc:
@@ -1695,10 +1716,32 @@ async def enroll_custom_voice_endpoint(
         prompt_text=enrolled["prompt_text"],
         created_at=datetime.utcnow().strftime("%Y-%m-%d %H:%M"),
     )
-    upd = cfg.model_dump(mode="json")
+    if draft_update is not None:
+        upd = draft_update.model_dump(mode="json")
+        # 保留服务端最新的列表资产，避免并发修改被旧表单覆盖
+        upd["custom_recipes"] = [r.model_dump(mode="json") for r in cfg.custom_recipes]
+        upd["brand_kits"] = [k.model_dump(mode="json") for k in cfg.brand_kits]
+        upd["bgm_library"] = [b.model_dump(mode="json") for b in cfg.bgm_library]
+        upd["broll_dirs"] = list(cfg.broll_dirs)
+    else:
+        upd = cfg.model_dump(mode="json")
     upd["custom_voices"] = [*(v.model_dump(mode="json") for v in cfg.custom_voices), item.model_dump(mode="json")]
     upd["tts_default_voice"] = item.voice_uri
-    saved = save_remix_settings(RemixSettingsUpdate.model_validate(upd))
+    if item.provider == "siliconflow":
+        cur_model = str(upd.get("tts_model") or "").strip().lower()
+        if not any(k in cur_model for k in ("cosyvoice", "fish", "indextts")):
+            upd["tts_model"] = "FunAudioLLM/CosyVoice2-0.5B"
+    try:
+        saved = save_remix_settings(RemixSettingsUpdate.model_validate(upd))
+    except ValidationError as exc:
+        if item.ref_audio_path:
+            Path(item.ref_audio_path).unlink(missing_ok=True)
+        raise _validation_http_error(exc) from None
+    except ValueError as exc:
+        if item.ref_audio_path:
+            Path(item.ref_audio_path).unlink(missing_ok=True)
+        raise HTTPException(400, str(exc)) from None
+
     return {
         "ok": True,
         "voice": item.model_dump(mode="json"),
@@ -1709,8 +1752,13 @@ async def enroll_custom_voice_endpoint(
 
 @router.delete("/api/remix/voices/{voice_id}")
 async def delete_custom_voice_endpoint(voice_id: str):
+    from ..remix.tts import delete_cloud_custom_voice
+
     cfg = get_remix_settings()
     target = next((v for v in cfg.custom_voices if v.id == voice_id), None)
+    cloud_deleted = False
+    if target and target.provider == "siliconflow" and target.voice_uri:
+        cloud_deleted = await delete_cloud_custom_voice(target.voice_uri)
     if target and target.ref_audio_path:
         try:
             p = Path(target.ref_audio_path)
@@ -1721,8 +1769,21 @@ async def delete_custom_voice_endpoint(voice_id: str):
     remaining = [v for v in cfg.custom_voices if v.id != voice_id]
     upd = cfg.model_dump(mode="json")
     upd["custom_voices"] = [v.model_dump(mode="json") for v in remaining]
+    if target and cfg.tts_default_voice == target.voice_uri:
+        cur_model = (cfg.tts_model or "FunAudioLLM/CosyVoice2-0.5B").strip()
+        if target.provider == "local_sidecar":
+            upd["tts_default_voice"] = "default"
+        elif "cosyvoice" in cur_model.lower():
+            upd["tts_default_voice"] = f"{cur_model}:alex"
+        else:
+            upd["tts_default_voice"] = "FunAudioLLM/CosyVoice2-0.5B:alex"
     saved = save_remix_settings(RemixSettingsUpdate.model_validate(upd))
-    return {"ok": True, "deleted": voice_id, "settings": public_remix_settings(saved)}
+    return {
+        "ok": True,
+        "deleted": voice_id,
+        "cloud_deleted": cloud_deleted,
+        "settings": public_remix_settings(saved),
+    }
 
 
 @router.get("/api/remix/projects/{project_id:int}/subtitles.srt")

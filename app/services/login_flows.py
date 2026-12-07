@@ -18,6 +18,7 @@ from app.account_merge import (
 )
 from app.browser import interactive_bilibili_login, interactive_channels_login, interactive_creator_login, interactive_facebook_login, interactive_instagram_login, interactive_ks_creator_login, interactive_ks_login, interactive_login, interactive_rednote_creator_login, interactive_rednote_login, interactive_tiktok_login, interactive_twitter_login, interactive_xhs_creator_login, interactive_xhs_login, interactive_youtube_login
 from app.browser.backends import ACCOUNT_BROWSER_BACKENDS, LOCAL_BACKEND
+from app.browser.manager import format_browser_launch_error
 from app.browser.ip_fingerprint import derive_ip_fingerprint
 from app.db import get_session
 from app.models import DouyinAccount
@@ -402,21 +403,21 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
                         geo_lat=new_fields.get("geo_lat", 0.0),
                         geo_lon=new_fields.get("geo_lon", 0.0))
                     s.add(acc); s.commit(); s.refresh(acc); acc_id = acc.id
-                if creator:
+                if platform == "shipinhao":
+                    # 视频号一套登录态即读取又发布,两处都写
+                    acc.storage_state = state_json
                     acc.creator_storage_state = state_json
-                    if not is_xhs and not acc.storage_state:
+                elif platform in {"bilibili", "instagram", "twitter", "facebook", "youtube"}:
+                    # B站 / Instagram / Twitter / Facebook / YouTube 顶域登录态同时支持读取、发布与私信
+                    acc.storage_state = state_json
+                    acc.creator_storage_state = state_json
+                elif creator:
+                    acc.creator_storage_state = state_json
+                    if platform not in {"xhs", "kuaishou"} and not acc.storage_state:
                         acc.storage_state = state_json
                 elif platform == "kuaishou":
                     # 当前快手 passToken 会在 cp.kuaishou.com 自动换取创作会话；
                     # 一次主站扫码同时可读取和发布，不再要求用户重复扫“创作者登录”。
-                    acc.storage_state = state_json
-                    acc.creator_storage_state = state_json
-                elif platform == "shipinhao":
-                    # 视频号一套登录态即读取又发布,两处都写
-                    acc.storage_state = state_json
-                    acc.creator_storage_state = state_json
-                elif platform in {"bilibili", "instagram", "twitter", "facebook"}:
-                    # B站 / Instagram / Twitter / Facebook 顶域登录态同时支持读取、发布与私信
                     acc.storage_state = state_json
                     acc.creator_storage_state = state_json
                 elif platform == "rednote":
@@ -618,6 +619,10 @@ def _friendly_login_error(exc: Exception, *, platform: str = "", has_proxy: bool
             )
         if overseas and not has_proxy:
             return "连接海外平台被重置：本机直连无法稳定访问该站点，建议绑定境外独立代理后重试。"
+
+    browser_hint = format_browser_launch_error(exc)
+    if browser_hint:
+        return browser_hint
 
     return f"{type(exc).__name__}: {raw}"
 

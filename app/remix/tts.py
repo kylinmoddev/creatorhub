@@ -54,6 +54,20 @@ def _normalize_text_for_tts(text: str) -> str:
     return cleaned
 
 
+def _build_siliconflow_v1_root(base_url: str) -> str:
+    raw = (base_url or "https://api.siliconflow.cn/v1").strip().rstrip("/")
+    raw = re.sub(
+        r"/(?:audio/(?:speech|transcriptions|voice(?:/(?:list|deletions))?)|uploads/audio/voices?)$",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).rstrip("/")
+    path_part = urlsplit(raw).path.rstrip("/")
+    if re.search(r"/v\d+$", path_part, re.IGNORECASE):
+        return raw
+    return f"{raw}/v1"
+
+
 def _build_openai_speech_url(base_url: str, api_path_mode: str = "auto") -> str:
     raw = (base_url or "").strip().rstrip("/")
     if not raw:
@@ -242,7 +256,12 @@ def _raise_http_network_error(exc: Exception, *, target_url: str, proxy_mode: st
     raise TtsSynthesisError(redact(f"连接 TTS 语音服务失败：{exc.__class__.__name__}", secrets)) from exc
 
 
-def _raise_upstream_status_error(resp: httpx.Response, *, secrets: tuple[str, ...]) -> None:
+def _raise_upstream_status_error(
+    resp: httpx.Response,
+    *,
+    secrets: tuple[str, ...],
+    operation: str = "tts",
+) -> None:
     code = resp.status_code
     snippet = ""
     try:
@@ -257,6 +276,25 @@ def _raise_upstream_status_error(resp: httpx.Response, *, secrets: tuple[str, ..
         snippet = (resp.text or "").strip()[:140]
     snippet = redact(snippet, secrets)
     detail_suffix = f"（{snippet}）" if snippet and "<html" not in snippet.lower() else ""
+
+    if operation == "voice_enroll":
+        if code == 400:
+            raise TtsSynthesisError(
+                f"音色样本参数校验未通过（HTTP 400）：请检查样本音频（建议 3~15 秒清晰人声）及朗读文字{detail_suffix}"
+            )
+        if code == 401:
+            raise TtsSynthesisError(f"音色复刻鉴权失败（HTTP 401），请核对 API Key 是否正确{detail_suffix}")
+        if code == 403:
+            raise TtsSynthesisError(
+                f"音色复刻请求被拒绝（HTTP 403）：请确认硅基流动账号已完成实名认证，并检查模型权限或账户余额{detail_suffix}"
+            )
+        if code == 404:
+            raise TtsSynthesisError(
+                f"音色复刻上传接口不存在（HTTP 404）：请确认所选服务商支持 /v1/uploads/audio/voice 自定义音色上传（如硅基流动 api.siliconflow.cn/v1）{detail_suffix}"
+            )
+        if code == 429:
+            raise TtsSynthesisError(f"音色复刻触发并发限流或额度不足（HTTP 429）{detail_suffix}")
+        raise TtsSynthesisError(f"云端音色复刻服务返回异常 HTTP {code}{detail_suffix}")
 
     if code == 401:
         raise TtsSynthesisError(f"TTS 鉴权失败（HTTP 401），请核对 API Key / Token 是否正确{detail_suffix}")
@@ -725,22 +763,17 @@ async def enroll_custom_voice_sample(
     custom_name: str,
     prompt_text: str = "",
     tts_rt: dict[str, Any] | None = None,
+    output_dir: str | None = None,
 ) -> dict[str, Any]:
     """注册自定义人声样本音色（支持云端自定义音色上传接口与本地离线声纹样本绑定）。"""
     clean_label = re.sub(r"[^\w\u4e00-\u9fff -]", "", (custom_name or "").strip())[:48] or "自定义复刻音色"
-    slug = re.sub(r"[^a-zA-Z0-9_-]", "", clean_label)[:20] or f"voice{int(time.time()) % 100000}"
-    if not re.match(r"^[a-zA-Z]", slug):
-        slug = f"cv_{slug}"
-
     voice_id = f"vc_{uuid.uuid4().hex[:8]}"
-    cfg = get_remix_settings()
-    voices_dir = Path(cfg.output_dir).expanduser().resolve() / ".voices"
-    ext = Path(filename or "sample.wav").suffix.lower() or ".wav"
-    if ext not in {".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac", ".mp4"}:
-        ext = ".wav"
-    local_wav = voices_dir / f"{voice_id}.wav"
+    base_slug = re.sub(r"[^a-zA-Z0-9_-]", "", clean_label)[:18] or f"voice{int(time.time()) % 100000}"
+    if not re.match(r"^[a-zA-Z]", base_slug):
+        base_slug = f"cv_{base_slug}"
+    slug = f"{base_slug[:19]}_{voice_id[-4:]}"
 
-    dur = await run_in_media_pool(_prepare_reference_voice_wav, raw_audio, local_wav, suffix_hint=ext)
+    cfg = get_remix_settings()
     rt = tts_rt if tts_rt is not None else resolve_runtime_tts(cfg=cfg)
     provider = str(rt.get("provider") or "siliconflow").strip().lower()
     base_url = str(rt.get("base_url") or "").strip().rstrip("/")
@@ -748,12 +781,31 @@ async def enroll_custom_voice_sample(
     model = str(rt.get("model") or "FunAudioLLM/CosyVoice2-0.5B").strip()
     sample_transcript = (prompt_text or "").strip()[:360] or "这是一段用于声纹特征提取与语音合成校准的人声干声样本。"
 
-    # 若当前使用的是支持 /uploads/audio/voices 的云端服务（如硅基流动 CosyVoice2），直接上传注册云端 URI
-    if provider == "siliconflow" or "siliconflow" in base_url.lower():
-        if not api_key:
-            raise TtsSynthesisError("上传云端复刻音色前，请先配置有效的语音 API Key（或开启「复用文案提取密钥」）")
-        root_v1 = base_url if base_url.lower().endswith("/v1") else f"{base_url}/v1"
-        upload_url = f"{root_v1}/uploads/audio/voices"
+    is_siliconflow = (provider == "siliconflow") or ("siliconflow" in base_url.lower())
+    is_local = (provider == "local_sidecar") or is_loopback_target(base_url)
+
+    # 先校验渠道能力与密钥，避免无效请求先行转码并残留本地孤儿音频文件
+    if not is_siliconflow and not is_local:
+        prov_name = str(rt.get("provider_label") or provider or "当前渠道")
+        raise TtsSynthesisError(
+            f"「{prov_name}」暂不支持零样本人声复刻上传，请先切换为「硅基流动 CosyVoice2」「复用『文案提取』硅基流动密钥」或「本机离线语音服务」"
+        )
+    if is_siliconflow and not api_key:
+        raise TtsSynthesisError("上传云端复刻音色前，请先配置有效的语音 API Key（或开启「复用文案提取密钥」）")
+
+    eff_output_dir = (output_dir or cfg.output_dir or "media/remix").strip() or "media/remix"
+    voices_dir = Path(eff_output_dir).expanduser().resolve() / ".voices"
+    ext = Path(filename or "sample.wav").suffix.lower() or ".wav"
+    if ext not in {".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac", ".mp4"}:
+        ext = ".wav"
+    local_wav = voices_dir / f"{voice_id}.wav"
+
+    dur = await run_in_media_pool(_prepare_reference_voice_wav, raw_audio, local_wav, suffix_hint=ext)
+
+    # 若当前使用的是支持 /uploads/audio/voice 的云端服务（如硅基流动 CosyVoice2），直接上传注册云端 URI
+    if is_siliconflow:
+        root_v1 = _build_siliconflow_v1_root(base_url)
+        upload_url = f"{root_v1}/uploads/audio/voice"
         proxy_mode = str(rt.get("proxy_mode") or "direct").strip().lower()
         proxy_url = str(rt.get("proxy_url") or "").strip()
         secrets = (api_key,)
@@ -763,7 +815,12 @@ async def enroll_custom_voice_sample(
             **resolve_httpx_proxy_kwargs(proxy_mode=proxy_mode, proxy_url=proxy_url, target_url=upload_url),
         }
         wav_bytes = await run_in_io_pool(local_wav.read_bytes)
-        eff_model = model if "cosyvoice" in model.lower() or "fish" in model.lower() else "FunAudioLLM/CosyVoice2-0.5B"
+        mdl_low = model.lower()
+        eff_model = (
+            model
+            if any(k in mdl_low for k in ("cosyvoice", "fish", "indextts"))
+            else "FunAudioLLM/CosyVoice2-0.5B"
+        )
         try:
             async with httpx.AsyncClient(**client_kwargs) as client:
                 resp = await client.post(
@@ -777,7 +834,7 @@ async def enroll_custom_voice_sample(
                     files={"file": (f"{slug}.wav", wav_bytes, "audio/wav")},
                 )
             if resp.status_code not in {200, 201}:
-                _raise_upstream_status_error(resp, secrets=secrets)
+                _raise_upstream_status_error(resp, secrets=secrets, operation="voice_enroll")
             body = resp.json()
             cloud_uri = str((body or {}).get("uri") or "").strip()
             if not cloud_uri:
@@ -792,8 +849,10 @@ async def enroll_custom_voice_sample(
                 "duration_sec": round(dur, 1),
             }
         except TtsSynthesisError:
+            local_wav.unlink(missing_ok=True)
             raise
         except Exception as exc:
+            local_wav.unlink(missing_ok=True)
             _raise_http_network_error(exc, target_url=upload_url, proxy_mode=proxy_mode, secrets=secrets)
 
     # 本地离线语音服务模式：保存本地标准化样本音频路径与样本文本，合成时自动透传
@@ -806,3 +865,45 @@ async def enroll_custom_voice_sample(
         "prompt_text": sample_transcript,
         "duration_sec": round(dur, 1),
     }
+
+
+async def delete_cloud_custom_voice(
+    voice_uri: str,
+    *,
+    tts_rt: dict[str, Any] | None = None,
+) -> bool:
+    """尽力同步删除硅基流动云端自定义音色（POST /v1/audio/voice/deletions），失败不阻塞本地清理。"""
+    uri = (voice_uri or "").strip()
+    if not uri or not uri.startswith("speech:"):
+        return False
+    try:
+        rt = tts_rt if tts_rt is not None else resolve_runtime_tts()
+    except Exception:
+        return False
+    base_url = str(rt.get("base_url") or "").strip()
+    api_key = str(rt.get("api_key") or "").strip()
+    provider = str(rt.get("provider") or "").strip().lower()
+    if not api_key or (provider != "siliconflow" and "siliconflow" not in base_url.lower()):
+        return False
+    root_v1 = _build_siliconflow_v1_root(base_url)
+    delete_url = f"{root_v1}/audio/voice/deletions"
+    proxy_mode = str(rt.get("proxy_mode") or "direct").strip().lower()
+    proxy_url = str(rt.get("proxy_url") or "").strip()
+    client_kwargs: dict[str, Any] = {
+        "timeout": httpx.Timeout(timeout=15.0, connect=8.0),
+        "follow_redirects": False,
+        **resolve_httpx_proxy_kwargs(proxy_mode=proxy_mode, proxy_url=proxy_url, target_url=delete_url),
+    }
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.post(
+                delete_url,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={"uri": uri},
+            )
+        return resp.status_code in {200, 201, 204}
+    except Exception:
+        return False

@@ -109,16 +109,12 @@ async function refreshDouyinPublishAccess() {
   status.hidden = PLATFORM !== "douyin" || !accountId;
   if (status.hidden) return;
   status.textContent = "正在核对抖音发布通道…";
-  const query = new URLSearchParams({
-    account_ids: accountId, media_type: $("pub-type")?.value || "video",
-    publish_action: $("pub-action")?.value || "publish",
-  });
+  const query = new URLSearchParams({account_ids: accountId});
   try {
     const access = (await api("/api/publish/douyin-access?" + query))[accountId];
     if (request !== douyinAccessRequest) return;
-    status.textContent = access?.channel === "cli"
-      ? `发布通道：官方 CLI${access.browser_fallback ? "，提交前失败可回退浏览器" : ""}`
-      : access?.channel === "browser" ? "发布通道：创作中心浏览器" : (access?.reason || "暂无可用发布通道");
+    status.textContent = access?.channel === "browser"
+      ? "发布通道：创作中心浏览器" : (access?.reason || "暂无可用发布通道");
   } catch (_) {
     if (request === douyinAccessRequest) status.textContent = "暂时无法核对抖音发布通道";
   }
@@ -150,7 +146,6 @@ function updatePubCoverHelp() {
 }
 
 function onPubActionChange() {
-  refreshDouyinPublishAccess();
   const action = $("pub-action")?.value || "publish";
   const lbl = $("pub-submit-label");
   if (lbl) lbl.textContent = action === "draft" ? "加入平台草稿队列" : "加入发布队列";
@@ -258,7 +253,6 @@ function onPubType() {
   pubFilesClear();
   updatePubCoverHelp();
   syncPublishPlatformFields();
-  refreshDouyinPublishAccess();
 }
 function pubFilesClear() { pubFilesDT = new DataTransfer(); _pubSync(); }
 function _pubSync() { const inp = $("pub-files"); if (inp) inp.files = pubFilesDT.files; renderPubFiles(); }

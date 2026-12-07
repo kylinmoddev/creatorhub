@@ -425,7 +425,7 @@ async def _repost_content(cid: int, body: RepostIn, target_platform: str, reques
             publish_action = _norm_publish_action(body.publish_action)
             if target_platform == "douyin":
                 if not body.save_as_draft:
-                    require_douyin_publish_access(acc, rec.media_type, publish_action)
+                    require_douyin_publish_access(acc)
             elif target_platform == "rednote":
                 if not (acc.creator_storage_state or acc.storage_state):
                     raise HTTPException(400, "请先在账号页完成登录")

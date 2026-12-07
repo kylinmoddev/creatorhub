@@ -2,18 +2,17 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from pathlib import Path
 import asyncio
 import json
 import time
 
 from sqlmodel import select
 
-from app.browser import fetch_account_works, fetch_bili_self_profile, fetch_channels_self_profile, fetch_douyin_account_works_api, fetch_facebook_self_profile, fetch_ig_self_profile, fetch_ks_self_profile, fetch_rednote_self_profile, fetch_self_profile, fetch_twitter_self_profile, fetch_xhs_self_profile, fetch_youtube_self_profile
+from app.browser import fetch_account_works, fetch_bili_self_profile, fetch_channels_self_profile, fetch_douyin_account_works_api, fetch_facebook_self_profile, fetch_ig_self_profile, fetch_ks_creator_profile, fetch_ks_self_profile, fetch_rednote_self_profile, fetch_self_profile, fetch_twitter_self_profile, fetch_xhs_self_profile, fetch_youtube_self_profile
 from app.browser.tiktok_fetcher import fetch_tiktok_self_profile
 from app.db import get_session
 from app.engine.monitor_helpers import _AccountCheckBusy, _TZ_COUNTRY, _loads, log
-from app.models import AccountActionTask, AccountRiskState, AccountStatSnapshot, AccountWork, CommentTask, DouyinAccount, FollowEdge, KeywordCollectionJob, NotificationChannel, PublishTask
+from app.models import AccountActionTask, AccountRiskState, AccountStatSnapshot, AccountWork, CommentTask, DouyinAccount, FollowEdge, KeywordCollectionJob, NotificationChannel, PublishTask, RiskEvent
 from app.netfp import probe_ip_region
 from app.notifier import notify_all
 from app.progress_hub import progress_hub
@@ -22,9 +21,7 @@ from app.platforms.channels import parse_self_user as parse_channels_self_user
 from app.platforms.douyin import (
     DouyinClient,
     cookie_from_state as dy_cookie_from_state,
-    is_account_cli_authorized,
     parse_self_user,
-    pick_authorized_cli_client,
 )
 from app.platforms.facebook import FacebookClient, build_facebook_storage_state
 from app.platforms.youtube import YouTubeClient
@@ -42,12 +39,13 @@ from app.platforms.xhs import (
     creator_check_with_state,
     parse_self_user as parse_xhs_self_user,
 )
-from app.risk import OperationKind, RiskCategory, classify_platform_error
+from app.risk import OperationKind, RiskCategory, classify_platform_error, network_key
 from app.services import thumb_cache
 from app.services.login_sessions import has_active_open_browser
 from app.services.session_keepalive import (
     _cookies_meaningfully_changed,
     _parse_state_dict,
+    has_required_auth_cookies,
     inspect_session_expiry,
     merge_browser_state,
     persist_refreshed_session,
@@ -291,7 +289,7 @@ class HealthProbeMixin:
         # A user-held window owns this lock for its whole lifetime. Never let
         # one busy account stall the scheduler and every other account's check.
         if await has_active_open_browser(aid) or self.browser.lock_for(f"acc:{aid}").locked():
-            return {"ok": False, "deferred": True, "reason": "account_busy"}
+            return {"ok": False, "deferred": True, "reason": "account_busy", "signal": "account_busy"}
         decision = self.risk.preflight(
             aid,
             OperationKind.READ_LIGHT,
@@ -300,8 +298,11 @@ class HealthProbeMixin:
         )
         if not decision.allowed:
             return {"ok": False, "deferred": True, "reason": decision.reason,
+                    "signal": decision.signal,
                     "next_allowed_at": decision.next_allowed_at}
         with get_session() as session:
+            before_acc = session.get(DouyinAccount, aid)
+            was_active_before = bool(before_acc and before_acc.status == "active")
             before = session.get(AccountRiskState, aid)
             was_recovering = bool(before and before.risk_level > 0)
             if was_recovering:
@@ -323,6 +324,7 @@ class HealthProbeMixin:
                 if not decision.allowed:
                     return {"ok": False, "deferred": True,
                             "reason": decision.reason,
+                            "signal": decision.signal,
                             "next_allowed_at": decision.next_allowed_at}
                 await self._verify_proxy_region(aid, proxy, identity.timezone_id)
 
@@ -358,44 +360,7 @@ class HealthProbeMixin:
                     dy_base_state = state or creator_state
                     cookie = dy_cookie_from_state(dy_base_state)
                     used_browser = False
-                    # 若本账号已授权抖音官方 CLI 且启用了 CLI 体检通道，优先零风控免开浏览器拉取资料与粉丝快照
-                    if (
-                        mode != "browser"
-                        and bool(getattr(self.cfg.engine, "douyin_open_cli_use_for_health", True))
-                    ):
-                        data_dir = Path(self.cfg.db_path).expanduser().resolve().parent
-                        cli_client = pick_authorized_cli_client(
-                            self.cfg,
-                            data_dir,
-                            preferred_account_id=aid,
-                            allow_any_authorized=False,
-                        )
-                        if cli_client is not None:
-                            try:
-                                cli_prof, cli_err = await cli_client.fetch_self_profile()
-                                if cli_prof and not cli_err:
-                                    u = {
-                                        "_from_douyin_cli": True,
-                                        "nickname": cli_prof.get("nickname") or "",
-                                        "sec_uid": cli_prof.get("sec_uid") or "",
-                                        "unique_id": cli_prof.get("douyin_id") or "",
-                                        "uid": cli_prof.get("uid") or "",
-                                        "avatar_larger": (
-                                            {"url_list": [cli_prof["avatar"]]}
-                                            if cli_prof.get("avatar") else {}
-                                        ),
-                                        "follower_count": int(cli_prof.get("follower_count") or 0),
-                                        "following_count": int(cli_prof.get("following_count") or 0),
-                                        "aweme_count": int(cli_prof.get("aweme_count") or 0),
-                                        "total_favorited": int(cli_prof.get("total_favorited") or 0),
-                                    }
-                                    err = ""
-                                    keepalive_notes.append("抖音官方 CLI 体检与粉丝数据已同步")
-                                elif cli_err:
-                                    log.debug("账号 %s 抖音官方 CLI 体检失败(%s)，回退原通道", aid, cli_err[:120])
-                            except Exception as exc:
-                                log.debug("账号 %s 抖音官方 CLI 体检异常(%s)，回退原通道", aid, type(exc).__name__)
-                    if not u and mode in {"api", "hybrid"} and cookie:
+                    if mode in {"api", "hybrid"} and cookie:
                         client = DouyinClient(
                             cookie, self._direct_request_ua(identity),
                             timeout=self.cfg.engine.request_timeout_seconds,
@@ -424,10 +389,13 @@ class HealthProbeMixin:
                                 u, err = {}, client.last_error or "empty_response"
                         except Exception as exc:
                             u, err = {}, exc
-                    elif not u and mode in {"api", "hybrid"}:
+                    elif mode == "api":
+                        u, err = {}, "logged_out:缺少抖音登录 Cookie"
+                    elif mode == "hybrid":
                         u, err = {}, "no_cookie"
-                    auth_failed = classify_platform_error(err)[0] == RiskCategory.AUTH
-                    if not u and (mode == "browser" or (mode == "hybrid" and not auth_failed)):
+                    err_cat = classify_platform_error(err)[0] if err else RiskCategory.BUSINESS
+                    hard_block = err_cat in {RiskCategory.AUTH, RiskCategory.RISK}
+                    if mode == "browser" or (not u and mode == "hybrid" and not hard_block):
                         u, err = await fetch_self_profile(self.browser, identity)
                         used_browser = True
                     if u and used_browser:
@@ -525,16 +493,52 @@ class HealthProbeMixin:
                         u, err = {}, "logged_out"
 
                 elif platform == "kuaishou":
-                    u, err = await fetch_ks_self_profile(self.browser, identity)
-                    if u:
-                        if await self._sync_browser_session_state(
-                            aid, "kuaishou", identity, state,
-                            expected_creator_state=creator_state,
-                            scope="read",
-                            note="快手浏览器登录态已保活同步",
-                        ):
-                            cookie_refreshed = True
-                            keepalive_notes.append("快手登录态已同步")
+                    ks_has_read_state = bool(state) and has_required_auth_cookies(
+                        "kuaishou", state, scope="read"
+                    )
+                    ks_has_creator_state = bool(creator_state) and has_required_auth_cookies(
+                        "kuaishou", creator_state, scope="creator"
+                    )
+                    if not ks_has_read_state and ks_has_creator_state:
+                        u, err = await fetch_ks_creator_profile(self.browser, identity)
+                        if u:
+                            if await self._sync_browser_session_state(
+                                aid, "kuaishou", identity, state,
+                                expected_creator_state=creator_state,
+                                scope="creator",
+                                note="快手创作者浏览器登录态已保活同步",
+                            ):
+                                cookie_refreshed = True
+                                keepalive_notes.append("快手创作者登录态已同步（仅发布可用）")
+                            else:
+                                keepalive_notes.append("快手创作者登录态有效（仅发布可用；主站读取需主站扫码）")
+                    else:
+                        u, err = await fetch_ks_self_profile(self.browser, identity)
+                        if u:
+                            if await self._sync_browser_session_state(
+                                aid, "kuaishou", identity, state,
+                                expected_creator_state=creator_state,
+                                scope="read",
+                                note="快手浏览器登录态已保活同步",
+                            ):
+                                cookie_refreshed = True
+                                keepalive_notes.append("快手登录态已同步")
+                        elif err == "logged_out" and creator_state:
+                            cu, cerr = await fetch_ks_creator_profile(self.browser, identity)
+                            if cu:
+                                u, err = cu, ""
+                                if await self._sync_browser_session_state(
+                                    aid, "kuaishou", identity, state,
+                                    expected_creator_state=creator_state,
+                                    scope="creator",
+                                    note="快手创作者浏览器登录态已保活同步",
+                                ):
+                                    cookie_refreshed = True
+                                    keepalive_notes.append("快手创作者登录态已同步（主站已过期）")
+                                else:
+                                    keepalive_notes.append("快手创作者登录态有效（主站已过期；仅发布可用）")
+                            elif cerr:
+                                err = cerr
 
                 elif platform == "shipinhao":
                     u, err = await fetch_channels_self_profile(self.browser, identity)
@@ -588,7 +592,7 @@ class HealthProbeMixin:
                                 keepalive_notes.append("TikTok Cookie 已同步")
                         else:
                             err = tk_res.error or ""
-                    hard_stop = native_category in {"auth_failure", "verification_required"}
+                    hard_stop = native_category in {"auth_failure", "verification_required", "region_blocked"}
                     tk_browser_state: dict = {}
                     if not u and not hard_stop:
                         u, browser_err = await fetch_tiktok_self_profile(
@@ -686,8 +690,9 @@ class HealthProbeMixin:
                                         keepalive_notes.append("B站响应 Cookie 已同步")
                     elif bmode == "api" and not state:
                         u, err = {}, "logged_out:缺少 B 站登录态"
-                    auth_failed = classify_platform_error(err)[0] == RiskCategory.AUTH
-                    if bmode == "browser" or (not u and bmode == "hybrid" and not auth_failed):
+                    err_cat = classify_platform_error(err)[0] if err else RiskCategory.BUSINESS
+                    hard_block = err_cat in {RiskCategory.AUTH, RiskCategory.RISK}
+                    if bmode == "browser" or (not u and bmode == "hybrid" and not hard_block):
                         u, err = await fetch_bili_self_profile(self.browser, identity)
                         used_browser = True
                     if u and used_browser:
@@ -773,8 +778,9 @@ class HealthProbeMixin:
                             u, err = {}, "logged_out"
                     elif rmode == "api":
                         u, err = {}, "logged_out"
-                    auth_failed = classify_platform_error(err)[0] == RiskCategory.AUTH
-                    if rmode == "browser" or (not u and rmode == "hybrid" and not auth_failed):
+                    err_cat = classify_platform_error(err)[0] if err else RiskCategory.BUSINESS
+                    hard_block = err_cat in {RiskCategory.AUTH, RiskCategory.RISK}
+                    if rmode == "browser" or (not u and rmode == "hybrid" and not hard_block):
                         u, err = await fetch_rednote_self_profile(self.browser, identity)
                         used_browser = True
                     if u and used_browser:
@@ -904,8 +910,9 @@ class HealthProbeMixin:
                                 keepalive_notes.append("Facebook Cookie 已同步")
                     elif fmode == "api" and not state:
                         u, err = {}, "logged_out:缺少 Facebook 登录态"
-                    auth_failed = classify_platform_error(err)[0] == RiskCategory.AUTH
-                    if fmode == "browser" or (not u and fmode == "hybrid" and not auth_failed):
+                    err_cat = classify_platform_error(err)[0] if err else RiskCategory.BUSINESS
+                    hard_block = err_cat in {RiskCategory.AUTH, RiskCategory.RISK}
+                    if fmode == "browser" or (not u and fmode == "hybrid" and not hard_block):
                         u, err = await fetch_facebook_self_profile(self.browser, identity)
                         used_browser = True
                     if u and used_browser:
@@ -962,8 +969,10 @@ class HealthProbeMixin:
                             cookie_refreshed = True
 
                 if u:
+                    self._record_keepalive_streak(aid, ok=True)
                     self.risk.record_success(aid, OperationKind.READ_LIGHT)
                 elif err:
+                    self._record_keepalive_streak(aid, ok=False, detail=str(err))
                     log.warning("账号 %s(%s) 体检/保活失败: %s", aid, platform, err)
                     self.risk.record_failure(aid, OperationKind.READ_LIGHT, err)
                 is_bg_headed = getattr(self.browser, "is_background_headed_context", None)
@@ -974,8 +983,9 @@ class HealthProbeMixin:
                     except Exception:
                         pass
         except _AccountCheckBusy:
-            return {"ok": False, "deferred": True, "reason": "account_busy"}
+            return {"ok": False, "deferred": True, "reason": "account_busy", "signal": "account_busy"}
         except Exception as exc:
+            self._record_keepalive_streak(aid, ok=False, detail=str(exc))
             self.risk.record_failure(aid, OperationKind.READ_LIGHT, exc)
             return {"ok": False, "error": str(exc)}
 
@@ -987,7 +997,7 @@ class HealthProbeMixin:
             account = session.get(DouyinAccount, aid)
             if not account:
                 return {"ok": False, "error": "account_missing"}
-            was_active = account.status == "active"
+            was_active = was_active_before or (account.status == "active")
             now_utc = datetime.utcnow()
             if u:
                 if platform == "xhs":
@@ -1014,11 +1024,6 @@ class HealthProbeMixin:
                     parsed = dict(u)
                 else:
                     parsed = parse_self_user(u)
-                    if u.get("_from_douyin_cli"):
-                        parsed["following_count"] = int(u.get("following_count") or 0)
-                        parsed["total_favorited"] = int(u.get("total_favorited") or 0)
-                        parsed["uid"] = str(u.get("uid") or "")
-                        parsed["from_douyin_cli"] = True
                 account.status = "active"
                 account.last_active_at = now_utc
                 account.last_keepalive_at = now_utc
@@ -1040,7 +1045,14 @@ class HealthProbeMixin:
                     account.uid = str(parsed["uid"])
                 account.douyin_id = parsed.get("douyin_id") or account.douyin_id
                 account.avatar = parsed.get("avatar") or account.avatar
-                if platform in {"kuaishou", "bilibili", "instagram", "twitter"}:
+                if platform == "kuaishou" and u.get("_creator_only") and not u.get("_has_stats"):
+                    account.follower_count = int(parsed.get("follower_count") or 0) or account.follower_count
+                    account.following_count = int(parsed.get("following_count") or 0) or account.following_count
+                    account.aweme_count = int(parsed.get("aweme_count") or 0) or account.aweme_count
+                    account.total_favorited = int(parsed.get("total_favorited") or 0) or account.total_favorited
+                    if parsed.get("gender"):
+                        account.gender = str(parsed.get("gender") or "")
+                elif platform in {"kuaishou", "bilibili", "instagram", "twitter"}:
                     account.follower_count = int(parsed.get("follower_count") or 0)
                     account.following_count = int(parsed.get("following_count") or 0)
                     account.aweme_count = int(parsed.get("aweme_count") or 0)
@@ -1127,14 +1139,8 @@ class HealthProbeMixin:
                     )
                     account.total_favorited = int(parsed.get("total_favorited") or 0) or account.total_favorited
                 else:
-                    if parsed.get("from_douyin_cli"):
-                        account.follower_count = int(parsed.get("follower_count") or 0)
-                        account.following_count = int(parsed.get("following_count") or 0)
-                        account.aweme_count = int(parsed.get("aweme_count") or 0)
-                        account.total_favorited = int(parsed.get("total_favorited") or 0)
-                    else:
-                        account.follower_count = parsed.get("follower_count") or account.follower_count
-                        account.aweme_count = parsed.get("aweme_count") or account.aweme_count
+                    account.follower_count = parsed.get("follower_count") or account.follower_count
+                    account.aweme_count = parsed.get("aweme_count") or account.aweme_count
                 got_profile = True
             elif classify_platform_error(err)[0] == RiskCategory.AUTH:
                 account.status = "invalid"
@@ -1142,6 +1148,10 @@ class HealthProbeMixin:
                 account.keepalive_note = final_note
                 became_invalid = was_active
                 log.warning("账号 %s(%s)登录态失效", aid, account.nickname)
+            elif err:
+                err_text = str(err).strip()
+                final_note = f"保活失败：{err_text}"[:200]
+                account.keepalive_note = final_note
             acc_avatar = account.avatar or ""
             acc_nickname = account.nickname or ""
             session.add(account)
@@ -1173,6 +1183,99 @@ class HealthProbeMixin:
             "error": str(err) if isinstance(err, BaseException) else err,
         }
 
+    def _record_keepalive_streak(
+        self, account_id: int, *, ok: bool, detail: str = ""
+    ) -> None:
+        """维护进程内保活连续失败计数（与 RiskEvent 互补，风控总开关关闭时亦生效）。"""
+        streaks = getattr(self, "_keepalive_fail_streaks", None)
+        if streaks is None:
+            streaks = {}
+            self._keepalive_fail_streaks = streaks
+        if ok:
+            streaks.pop(int(account_id), None)
+            return
+        prev_count = streaks.get(int(account_id), (0, None, ""))[0]
+        streaks[int(account_id)] = (prev_count + 1, datetime.utcnow(), str(detail or "").strip()[:240])
+
+    def _keepalive_failure_backoff_until(
+        self,
+        session,
+        account: DouyinAccount,
+        now_utc: datetime,
+        base_interval: int,
+    ) -> datetime | None:
+        """对连续保活失败的账号计算退避截止时间（跨重启生效，换代理/重登/成功自动清零）。"""
+        aid = account.id
+        if not aid:
+            return None
+        watermarks = [
+            ts for ts in (
+                getattr(account, "last_keepalive_at", None),
+                getattr(account, "last_active_at", None),
+            )
+            if ts is not None
+        ]
+        reset_at = max(watermarks) if watermarks else None
+        cur_net_key = network_key(account.proxy, getattr(account, "exit_ip", ""))
+
+        db_streak = 0
+        db_last_at: datetime | None = None
+        db_last_detail = ""
+        events = session.exec(
+            select(RiskEvent)
+            .where(RiskEvent.account_id == aid)
+            .where(RiskEvent.operation_kind == OperationKind.READ_LIGHT.value)
+            .order_by(RiskEvent.occurred_at.desc())
+            .limit(10)
+        ).all()
+        for ev in events:
+            if reset_at is not None and ev.occurred_at <= reset_at:
+                break
+            if ev.outcome in (RiskCategory.SUCCESS.value, "manual"):
+                break
+            if ev.network_key and cur_net_key and ev.network_key != cur_net_key:
+                break
+            db_streak += 1
+            if db_last_at is None:
+                db_last_at = ev.occurred_at
+                db_last_detail = str(ev.detail or "")
+
+        mem_streak = 0
+        mem_last_at: datetime | None = None
+        mem_last_detail = ""
+        streaks = getattr(self, "_keepalive_fail_streaks", None) or {}
+        mem_entry = streaks.get(int(aid))
+        if mem_entry:
+            c_cnt, c_at, c_detail = mem_entry
+            if c_at is not None and (reset_at is None or c_at > reset_at):
+                mem_streak, mem_last_at, mem_last_detail = c_cnt, c_at, c_detail
+
+        if mem_streak > db_streak and mem_last_at is not None:
+            streak, last_at, last_detail = mem_streak, mem_last_at, mem_last_detail
+        else:
+            streak, last_at, last_detail = db_streak, db_last_at, db_last_detail
+
+        if streak <= 0 or last_at is None:
+            return None
+
+        detail_low = last_detail.lower()
+        is_region_or_redirect = detail_low.startswith(("region_blocked:", "redirected:"))
+        if is_region_or_redirect:
+            steps = (7200, 21600, 86400)
+            backoff_sec = steps[min(streak - 1, len(steps) - 1)]
+        elif streak == 1:
+            # 单次偶发失败仅在服务刚重启的短窗口内防重撞，不延迟正常的下个保活周期
+            backoff_sec = min(1800, max(300, int(base_interval * 0.75))) if base_interval > 0 else 1800
+        elif streak == 2:
+            backoff_sec = 7200
+        elif streak == 3:
+            backoff_sec = 21600
+        else:
+            backoff_sec = 86400
+
+        until = last_at + timedelta(seconds=backoff_sec)
+        return until if until > now_utc else None
+
     def enqueue_keepalive_accounts(
         self,
         *,
@@ -1183,21 +1286,23 @@ class HealthProbeMixin:
         pf = str(platform or "").strip().lower()
         target_ids = {int(i) for i in (account_ids or []) if i}
         added = 0
-        data_dir = Path(self.cfg.db_path).expanduser().resolve().parent
-        cli_health_on = bool(
-            getattr(self.cfg.engine, "douyin_open_cli_enabled", False)
-            and getattr(self.cfg.engine, "douyin_open_cli_use_for_health", True)
-        )
         with get_session() as session:
+            manual_review_ids: set[int] = set()
+            if self.risk.policy.enabled and self.risk._cooldown_active():
+                manual_review_ids = {
+                    int(aid) for aid in session.exec(
+                        select(AccountRiskState.account_id).where(
+                            AccountRiskState.manual_review_required == True  # noqa: E712
+                        )
+                    ).all()
+                    if aid
+                }
             for account in session.exec(select(DouyinAccount)).all():
                 if not account.id or account.status == "invalid":
                     continue
-                has_cli_auth = (
-                    cli_health_on
-                    and str(account.platform or "").lower() == "douyin"
-                    and is_account_cli_authorized(data_dir, account.id)
-                )
-                if not (account.storage_state or account.creator_storage_state or has_cli_auth):
+                if account.id in manual_review_ids:
+                    continue
+                if not (account.storage_state or account.creator_storage_state):
                     continue
                 if pf and pf != "all" and str(account.platform or "").lower() != pf:
                     continue
@@ -1210,21 +1315,11 @@ class HealthProbeMixin:
 
     async def keepalive_account_now(self, account_id: int) -> dict:
         """立即对单个账号执行一次完整保活与 Cookie/Token 续期检查（遵守硬风控门禁）。"""
-        data_dir = Path(self.cfg.db_path).expanduser().resolve().parent
-        cli_health_on = bool(
-            getattr(self.cfg.engine, "douyin_open_cli_enabled", False)
-            and getattr(self.cfg.engine, "douyin_open_cli_use_for_health", True)
-        )
         with get_session() as session:
             account = session.get(DouyinAccount, account_id)
             if not account:
                 return {"ok": False, "error": "账号不存在"}
-            has_cli_auth = (
-                cli_health_on
-                and str(account.platform or "").lower() == "douyin"
-                and is_account_cli_authorized(data_dir, account.id)
-            )
-            if not (account.storage_state or account.creator_storage_state or has_cli_auth):
+            if not (account.storage_state or account.creator_storage_state):
                 return {"ok": False, "error": "该账号缺少持久化登录态，请先扫码登录"}
             probe = self._account_probe_tuple(account)
         result = await self._probe_account_health(
@@ -1298,16 +1393,19 @@ class HealthProbeMixin:
         if not sweep_due and not sph_due and not self._pending_account_checks:
             return
         with get_session() as session:
+            now_utc = datetime.utcnow()
             manual_review_ids: set[int] = set()
+            risk_cooling_ids: set[int] = set()
             if self.risk.policy.enabled and self.risk._cooldown_active():
-                manual_review_ids = {
-                    int(aid) for aid in session.exec(
-                        select(AccountRiskState.account_id).where(
-                            AccountRiskState.manual_review_required == True  # noqa: E712
-                        )
-                    ).all()
-                    if aid
-                }
+                for rs in session.exec(select(AccountRiskState)).all():
+                    if not rs.account_id:
+                        continue
+                    if rs.manual_review_required:
+                        manual_review_ids.add(int(rs.account_id))
+                    elif (rs.cooldown_until and rs.cooldown_until > now_utc) or (
+                        rs.retry_not_before and rs.retry_not_before > now_utc
+                    ):
+                        risk_cooling_ids.add(int(rs.account_id))
             rows = [
                 account for account in session.exec(select(DouyinAccount)).all()
                 if (account.storage_state or account.creator_storage_state)
@@ -1326,13 +1424,21 @@ class HealthProbeMixin:
             }
             shipinhao_ids = {account.id for account in rows if account.id and account.platform == "shipinhao"}
             # X (Twitter) 支持独立降频保活间隔（默认 4 小时），避免每 30 分钟机械心跳触发风控；
-            # 开启夜间静默时跳过自动后台探活，同时跳过近期刚发帖/活跃过的账号。
-            now_utc = datetime.utcnow()
+            # 开启夜间静默时跳过自动后台探活，同时跳过近期刚发帖/活跃过的账号；
+            # 任何平台连续保活失败、代理异常或处于风险/网络冷却期时均按退避策略延后自动探活。
             tw_interval = int(getattr(self.cfg.engine, "twitter_keepalive_interval_seconds", 14400) or 0)
             quiet_on = bool(getattr(self.cfg.engine, "quiet_hours_enabled", False))
-            throttled_deferred_ids: set[int] = set()
+            throttled_deferred_ids: set[int] = set(risk_cooling_ids)
             for account in rows:
-                if not account.id or account.platform != "twitter":
+                if not account.id:
+                    continue
+                if account.proxy and account.proxy_status in {"bad", "auth_error", "blocked", "disabled"}:
+                    throttled_deferred_ids.add(account.id)
+                    continue
+                if self._keepalive_failure_backoff_until(session, account, now_utc, interval) is not None:
+                    throttled_deferred_ids.add(account.id)
+                    continue
+                if account.platform != "twitter":
                     continue
                 if quiet_on and not self.risk._in_active_window(account, now_utc):
                     throttled_deferred_ids.add(account.id)
@@ -1357,7 +1463,7 @@ class HealthProbeMixin:
         if sph_due:
             self._last_shipinhao_check = now
             self._next_shipinhao_check_interval = float(sph_interval) * random.uniform(0.85, 1.25)
-            self._pending_account_checks.update(shipinhao_ids)
+            self._pending_account_checks.update(shipinhao_ids - throttled_deferred_ids)
 
         # 临期账号与易失效平台（视频号）排在前面优先保活，其余同档随机错峰
         priority_probes = [p for p in probes if p[0] in priority_ids]
@@ -1374,7 +1480,11 @@ class HealthProbeMixin:
                 await asyncio.sleep(random.uniform(1.4, 3.8))
             result = await self._probe_account_health(probe)
             checked_in_tick += 1
-            if not result.get("deferred"):
+            transient_defer = (
+                result.get("deferred")
+                and result.get("signal") in {"account_busy", "operation_pacing", "kind_gap"}
+            )
+            if not transient_defer:
                 self._pending_account_checks.discard(probe[0])
             # 单轮最多探活 3 个账号，避免整批账号在同一分钟密集请求平台接口
             if checked_in_tick >= 3:
@@ -1466,7 +1576,7 @@ class HealthProbeMixin:
                                     tk_author_stats.update(astats)
                             items = [w for w in (_norm_tiktok_work(it) for it in (tk_res.items or [])) if w]
                             err = "" if (items or tk_category == "empty_valid") else (tk_res.error or "")
-                        if not items and tk_category not in {"empty_valid", "auth_failure", "verification_required"}:
+                        if not items and tk_category not in {"empty_valid", "auth_failure", "verification_required", "region_blocked"}:
                             items, err = await fetch_account_works(
                                 self.browser, identity, platform, uid,
                                 block_media=bool(self.cfg.engine.block_media_resources),

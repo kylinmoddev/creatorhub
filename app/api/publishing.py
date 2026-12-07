@@ -393,8 +393,8 @@ def _validate_non_xhs_publish_files(platform: str, media_type: str,
     return paths
 
 
-def require_douyin_publish_access(account, media_type: str, publish_action: str) -> None:
-    access = resolve_douyin_publish_access(app_runtime.cfg, account, media_type, publish_action)
+def require_douyin_publish_access(account) -> None:
+    access = resolve_douyin_publish_access(account)
     if not access.channel:
         raise HTTPException(422, access.reason)
 
@@ -402,14 +402,10 @@ def require_douyin_publish_access(account, media_type: str, publish_action: str)
 @router.get("/api/publish/douyin-access")
 def get_douyin_publish_access(
     account_ids: list[int] = Query(...),
-    media_type: str = "video",
-    publish_action: str = "publish",
 ):
-    action = _norm_publish_action(publish_action)
     with get_session() as session:
         return {
-            aid: resolve_douyin_publish_access(
-                app_runtime.cfg, session.get(DouyinAccount, aid), media_type, action)._asdict()
+            aid: resolve_douyin_publish_access(session.get(DouyinAccount, aid))._asdict()
             for aid in dict.fromkeys(account_ids)
         }
 
@@ -464,7 +460,7 @@ async def add_publish(body: PublishIn, request: Request = None):
                     raise HTTPException(400, f"该{pname}账号不可发布:请先在账号页完成登录")
             elif acc.platform == "douyin":
                 if not save_as_draft:
-                    require_douyin_publish_access(acc, body.media_type, publish_action)
+                    require_douyin_publish_access(acc)
             elif acc.platform in ("kuaishou", "shipinhao", "tiktok", "bilibili", "instagram", "twitter", "facebook", "youtube"):
                 if not (acc.creator_storage_state or acc.storage_state or acc.cookie):
                     raise HTTPException(400, f"该{pname}账号不可发布:请先在账号页完成登录")
@@ -651,7 +647,7 @@ async def update_publish(tid: int, body: PublishUpdate):
             _pin_publish_assets(t)
 
         if t.platform == "douyin" and not want_draft:
-            require_douyin_publish_access(s.get(DouyinAccount, t.account_id), t.media_type, t.publish_action)
+            require_douyin_publish_access(s.get(DouyinAccount, t.account_id))
         if want_draft:
             t.status = "draft"
             t.error = ""
@@ -680,7 +676,7 @@ async def enqueue_publish_draft(tid: int):
         if t.scheduled_at and not t.scheduled_at_is_utc:
             raise HTTPException(422, "请先编辑并确认预约时区，再加入队列")
         if t.platform == "douyin":
-            require_douyin_publish_access(s.get(DouyinAccount, t.account_id), t.media_type, t.publish_action)
+            require_douyin_publish_access(s.get(DouyinAccount, t.account_id))
         try:
             cur_paths = json.loads(t.media_json or "[]")
         except Exception:
@@ -721,7 +717,7 @@ async def run_publish(tid: int, close_open_browser: bool = False, async_mode: bo
                 return {"ok": False, "error": "请先编辑并确认预约时区，再执行发布"}
             try:
                 if t.platform == "douyin":
-                    require_douyin_publish_access(s.get(DouyinAccount, t.account_id), t.media_type, t.publish_action)
+                    require_douyin_publish_access(s.get(DouyinAccount, t.account_id))
                 cur_paths = json.loads(t.media_json or "[]")
                 _validate_publish_media_for_platform(
                     t.platform,
@@ -753,7 +749,7 @@ async def run_publish(tid: int, close_open_browser: bool = False, async_mode: bo
         title = t.title or (t.desc or "")[:40] or f"发布任务 #{tid}"
         acc = s.get(DouyinAccount, account_id) if account_id else None
         api_only = app_runtime.engine._publish_is_api_only(
-            platform, acc, publish_action=t.publish_action, media_type=t.media_type,
+            platform, acc, publish_action=t.publish_action,
         )
     if not api_only and await login_sessions_service.has_active_open_browser(account_id):
         if not close_open_browser:

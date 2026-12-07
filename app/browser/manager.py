@@ -126,6 +126,145 @@ class BrowserProfileConflictError(RuntimeError):
     """账号 Profile 已被另一个 CreatorHub 进程占用。"""
 
 
+def is_browser_launch_closed_error(exc: Exception) -> bool:
+    """Return True when Playwright/Patchright reports an immediate browser launch crash/exit."""
+    name = type(exc).__name__
+    lower = str(exc or "").lower()
+    if name == "TargetClosedError":
+        return True
+    return any(
+        marker in lower
+        for marker in (
+            "target page, context or browser has been closed",
+            "browser has been closed",
+            "launch_persistent_context",
+        )
+    )
+
+
+def _extract_browser_log_tail(raw: str) -> str:
+    """Strip verbose <launching> CLI flags and keep only the concise stderr/exit tail."""
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    marker = "browser logs:"
+    idx = text.lower().find(marker)
+    if idx < 0:
+        return ""
+    body = text[idx + len(marker):]
+    candidates: list[str] = []
+    priority: list[str] = []
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if (
+            low.startswith("<launching>")
+            or low.startswith("<launched>")
+            or low.startswith("call log:")
+            or low.startswith("- launching")
+        ):
+            continue
+        cleaned = re.sub(r"^\[pid=\d+\](?:\[(?:err|out)\])?\s*", "", line).strip()
+        cleaned = re.sub(r"(https?|socks5)://[^/@\s]+@", r"\1://***@", cleaned, flags=re.IGNORECASE)
+        if not cleaned:
+            continue
+        candidates.append(cleaned)
+        if any(
+            kw in cleaned.lower()
+            for kw in (
+                "error",
+                "fatal",
+                "failed",
+                "denied",
+                "sandbox",
+                "exitcode",
+                "exit code",
+                "existing browser session",
+                "processsingleton",
+                "cannot",
+                "unable",
+            )
+        ):
+            priority.append(cleaned)
+    chosen = priority[-2:] if priority else candidates[-2:]
+    if not chosen:
+        return ""
+    merged = " | ".join(chosen)
+    return merged[:180] + ("…" if len(merged) > 180 else "")
+
+
+def format_browser_launch_error(exc: Exception) -> str:
+    """Translate raw Patchright/Chromium launch exceptions into concise, actionable Chinese hints.
+
+    Returns an empty string when *exc* is not a recognized browser launch/profile error so callers
+    can keep their own domain-specific formatting.
+    """
+    if isinstance(exc, BrowserProfileConflictError):
+        return (
+            "账号浏览器目录正被占用，请先关闭该账号已打开的浏览器窗口"
+            "（或在任务管理器结束残留的 chrome.exe）后重试。"
+        )
+    raw = str(exc or "").strip()
+    lower = raw.lower()
+    if "chrome profile is already in use" in lower or "profile 已被其他进程占用" in raw:
+        return (
+            "账号浏览器目录正被占用，请先关闭该账号已打开的浏览器窗口"
+            "（或在任务管理器结束残留的 chrome.exe）后重试。"
+        )
+    if "executable doesn't exist" in lower or "executable does not exist" in lower:
+        return "未找到可用的浏览器内核文件，请前往「浏览器内核」下载独立内核，或安装系统 Chrome 后重试。"
+    if any(
+        marker in lower
+        for marker in (
+            "page crashed",
+            "target crashed",
+            "target.targetcrashed",
+            "sigsegv",
+            "segv_accerr",
+            "aw, snap",
+        )
+    ):
+        return (
+            "浏览器标签页渲染进程意外崩溃（常见于 Fingerprint Chromium 150.0.7871.186 开启 Canvas 噪点伪装后的像素读回缺陷）："
+            "请确认已在「浏览器内核」刷新内核版本以启用自动防崩保护，或在账号「设备指纹配置 → 高级设置」中将 Canvas 设为关闭，"
+            "也可切换至 148 内核或系统 Chrome。"
+        )
+    if not is_browser_launch_closed_error(exc):
+        return ""
+
+    tail = _extract_browser_log_tail(raw)
+    tail_low = tail.lower()
+    # 仅基于去除 <launching> 命令行后的实际错误输出分类，避免被启动参数里的关键字误伤
+    header = raw.split("Browser logs:", 1)[0].lower()
+    diag_text = f"{header}\n{tail_low}"
+
+    if any(k in diag_text for k in ("existing browser session", "processsingleton", "正在现有的浏览器会话中打开")):
+        summary = (
+            "系统 Chrome 将启动请求转发给了已有会话并立即退出：请先在任务管理器彻底结束所有 chrome.exe 进程"
+            "（或检查本机是否被组策略固定了 UserDataDir），也可以直接切到顶部「浏览器内核」改用独立开源内核。"
+        )
+    elif any(k in diag_text for k in ("sandbox", "appcontainer", "0xc0000022", "access is denied", "permission denied")):
+        summary = (
+            "浏览器沙箱或目录权限初始化失败（常见于 Administrator 账号、用户目录 Chrome 或杀软拦截）："
+            "请将 CreatorHub 加入杀软白名单、避免以管理员兼容模式运行 Chrome，或在顶部「浏览器内核」改用独立开源内核。"
+        )
+    elif any(k in diag_text for k in ("gpu_process", "directcomposition", "vulkan", "d3d11")):
+        summary = (
+            "浏览器图形渲染初始化失败（常见于云服务器、远程桌面或显卡驱动异常）："
+            "建议切到顶部「浏览器内核」下载并使用独立开源内核。"
+        )
+    else:
+        summary = (
+            "浏览器刚启动就意外关闭（常见原因：杀毒软件拦截、系统 Chrome 残留进程或半更新状态、"
+            "或 Administrator/云服务器权限受限）。建议：① 结束任务管理器中残留的 chrome.exe 并将本软件加入杀软白名单；"
+            "② 切到顶部「浏览器内核」下载并使用独立开源内核。"
+        )
+
+    if tail:
+        return f"{summary}（底层日志：{tail}；完整日志可在「设置 → 日志与诊断」查看）"
+    return f"{summary}（完整日志可在「设置 → 日志与诊断」查看）"
+
+
 class _ProfileProcessLock:
     """Small cross-platform advisory lock kept for a browser context's lifetime."""
 
@@ -383,6 +522,9 @@ class BrowserManager:
         # 优先使用机器上安装的稳定版 Chrome；没有时回退到 Patchright
         # 附带的 Chrome for Testing。登录窗口因此更接近用户日常浏览器环境。
         self._browser_channel: Optional[str] = None
+        # Windows 某些 Administrator / 权限受限主机在开启沙箱时会瞬间闪退；
+        # 一旦触发降级重试并成功，本进程后续启动自动跳过沙箱避免反复崩溃。
+        self._win_sandbox_disabled: bool = False
 
     def register_fingerprint_runtime(
             self, runtime_id: str, executable_path: str, *,
@@ -391,14 +533,17 @@ class BrowserManager:
         runtime_id = str(runtime_id or "").strip()
         if not runtime_id:
             raise ValueError("runtime_id 不能为空")
-        self._fingerprint_backends[runtime_id] = FingerprintChromiumBackend(
+        backend = FingerprintChromiumBackend(
             executable_path,
             allow_headless=allow_headless,
             platform=platform,
             runtime_id=runtime_id,
             version=version,
-            label=(label or f"Fingerprint Chromium {version or runtime_id}"),
+            label=label,
         )
+        if not str(label or "").strip():
+            backend.label = f"Fingerprint Chromium {backend.version or runtime_id}"
+        self._fingerprint_backends[runtime_id] = backend
         self._fingerprint_runtime_enabled[runtime_id] = bool(enabled)
         if enabled and not self.default_fingerprint_runtime_id:
             self.default_fingerprint_runtime_id = runtime_id
@@ -502,6 +647,7 @@ class BrowserManager:
         return self._context_signature(
             identity, effective, runtime_id,
             self.proxy_signature(identity.proxy),
+            runtime_version=self._runtime_version_for(effective, runtime_id),
         )
 
     def _environment_check_marker_path(self, identity: Identity) -> Path:
@@ -718,8 +864,13 @@ class BrowserManager:
             "fallback_reason": fallback_reason,
         }
         if is_fingerprint:
+            compat = fingerprint_backend.compat_profile
             snapshot["runtime_id"] = runtime_id
             snapshot["runtime_version"] = runtime_version
+            snapshot["compat_auto_disable_spoofing"] = list(
+                compat["auto_disable_spoofing"])
+            snapshot["compat_note"] = str(compat["note"] or "")
+            snapshot["compat_warnings"] = list(compat["warnings"])
         return snapshot
 
     def _sec_ch_ua_headers(self, ua: str) -> Optional[Dict[str, str]]:
@@ -898,6 +1049,7 @@ class BrowserManager:
         rows = []
         for runtime_id, backend in self._fingerprint_backends.items():
             enabled = self._fingerprint_runtime_enabled.get(runtime_id, False)
+            compat = backend.compat_profile
             rows.append({
                 "runtime_id": runtime_id,
                 "name": backend.label,
@@ -909,6 +1061,10 @@ class BrowserManager:
                 "available": bool(enabled and backend.available),
                 "detail": ("内核运行时已停用" if not enabled
                            else backend.unavailable_reason),
+                "compat_auto_disable_spoofing": list(
+                    compat["auto_disable_spoofing"]),
+                "compat_note": str(compat["note"] or ""),
+                "compat_warnings": list(compat["warnings"]),
             })
         return rows
 
@@ -989,10 +1145,19 @@ class BrowserManager:
         plan = try_proxy_plan(proxy)
         return plan.signature if plan else "direct"
 
+    def _runtime_version_for(self, effective_backend: str, runtime_id: str) -> str:
+        if effective_backend != FINGERPRINT_CHROMIUM_BACKEND:
+            return ""
+        backend = self._fingerprint_backends.get(runtime_id)
+        if backend is None:
+            return ""
+        return str(backend.version or "")
+
     @classmethod
     def _context_signature(
             cls, identity: Identity, effective_backend: str,
-            runtime_id: str, proxy_signature: str) -> str:
+            runtime_id: str, proxy_signature: str, *,
+            runtime_version: str = "") -> str:
         """Hash every setting that defines an account browser environment.
 
         The in-memory context cache is keyed by the database account id for
@@ -1010,6 +1175,7 @@ class BrowserManager:
                 profile_dir.expanduser().resolve())),
             "backend": effective_backend,
             "runtime_id": runtime_id,
+            "runtime_version": runtime_version,
             "proxy": proxy_signature,
             "identity_mode": identity.identity_mode,
             "ua": identity.ua,
@@ -1237,9 +1403,10 @@ class BrowserManager:
         kwargs: Dict[str, Any] = dict(
             user_data_dir=str(pdir), headless=headless,
         )
-        # Patchright 默认会添加 --no-sandbox。Windows 的 Chrome 可以正常
-        # 使用沙箱，新旧账号都显式开启，避免安全警告和不必要的启动差异。
-        if os.name == "nt":
+        # Patchright 默认会添加 --no-sandbox。Windows 的 Chrome 通常可以正常
+        # 使用沙箱，优先显式开启；若主机因权限/Administrator 环境导致沙箱闪退，
+        # 下方捕获异常后自动关闭沙箱回退重试并缓存该主机状态。
+        if os.name == "nt" and not self._win_sandbox_disabled:
             kwargs["chromium_sandbox"] = True
         ignore_default_args: List[str] = []
         if fingerprint_plan is not None:
@@ -1341,23 +1508,75 @@ class BrowserManager:
                     )
         if ignore_default_args:
             kwargs["ignore_default_args"] = ignore_default_args
+        ctx = None
+        launch_exc: Exception | None = None
         try:
             ctx = await self._pw.chromium.launch_persistent_context(**kwargs)
         except Exception as exc:
-            if relay is not None:
-                with suppress(Exception):
-                    await relay.close()
+            launch_exc = exc
             # 浏览器可能在预检查之后、真正启动之前抢先取得原生锁。此时 Chrome
             # 会把启动转发给现有会话，Patchright 抛出 TargetClosedError。将其
             # 转换为明确的 Profile 冲突，避免向上层暴露误导性的自动化错误。
             if profile_is_locked(pdir):
                 await asyncio.sleep(0.25)
                 if profile_is_locked(pdir):
+                    if relay is not None:
+                        with suppress(Exception):
+                            await relay.close()
                     self._release_profile_lock(identity.key)
                     raise BrowserProfileConflictError(
                         f"Chrome profile is already in use: {pdir}") from exc
-            self._release_profile_lock(identity.key)
-            raise
+
+            if is_browser_launch_closed_error(exc):
+                # 1) Windows 沙箱模式启动秒退兜底：关闭 chromium_sandbox（允许 --no-sandbox）重试一次
+                if os.name == "nt" and kwargs.get("chromium_sandbox") is True:
+                    _log.warning(
+                        "Windows 沙箱模式启动浏览器失败，尝试关闭沙箱回退重试 (channel=%s): %s",
+                        kwargs.get("channel") or "chromium",
+                        format_browser_launch_error(exc) or str(exc)[:220],
+                    )
+                    retry_kwargs = dict(kwargs)
+                    retry_kwargs["chromium_sandbox"] = False
+                    try:
+                        ctx = await self._pw.chromium.launch_persistent_context(**retry_kwargs)
+                    except Exception as retry_exc:
+                        launch_exc = retry_exc
+                    else:
+                        self._win_sandbox_disabled = True
+                        _log.info("Windows 关闭沙箱回退启动成功，本进程后续将自动跳过沙箱模式")
+
+                # 2) 系统 Chrome 仍启动失败时，若本机已备有内置 Patchright Chromium，则自动回退启动
+                if (
+                    ctx is None
+                    and fingerprint_plan is None
+                    and kwargs.get("channel") == "chrome"
+                    and is_browser_launch_closed_error(launch_exc or exc)
+                ):
+                    bundled_exe = getattr(self._pw.chromium, "executable_path", "")
+                    if bundled_exe and Path(bundled_exe).is_file():
+                        _log.warning(
+                            "系统 Chrome 启动失败，尝试回退到内置 Patchright Chromium: %s",
+                            format_browser_launch_error(launch_exc or exc) or str(launch_exc or exc)[:220],
+                        )
+                        fallback_kwargs = dict(kwargs)
+                        fallback_kwargs.pop("channel", None)
+                        if os.name == "nt":
+                            fallback_kwargs["chromium_sandbox"] = False
+                        try:
+                            ctx = await self._pw.chromium.launch_persistent_context(**fallback_kwargs)
+                        except Exception as fb_exc:
+                            launch_exc = fb_exc
+                        else:
+                            self._fallback_reason_by_key[identity.key] = (
+                                "系统 Chrome 启动异常，已自动回退到内置 Chromium 内核"
+                            )
+
+            if ctx is None:
+                if relay is not None:
+                    with suppress(Exception):
+                        await relay.close()
+                self._release_profile_lock(identity.key)
+                raise (launch_exc or exc)
         self._recent_storage_states.pop(identity.key, None)
         background_headed = (not headless) and (start_minimized or requested_headless)
         if background_headed:
@@ -1663,7 +1882,10 @@ class BrowserManager:
             plan = self._strict_proxy_plan(identity)
             proxy_signature = plan.signature if plan else "direct"
             signature = self._context_signature(
-                identity, effective_backend, runtime_id, proxy_signature)
+                identity, effective_backend, runtime_id, proxy_signature,
+                runtime_version=self._runtime_version_for(
+                    effective_backend, runtime_id),
+            )
             ctx = self._contexts.get(key)
             session = self._cdp_sessions.get(key)
             if ctx is not None and (
@@ -1737,7 +1959,10 @@ class BrowserManager:
                 # context_for() call misclassify the fresh context as stale and
                 # visibly close/reopen the browser once.
                 self._proxy_signature_by_key[key] = self._context_signature(
-                    identity, effective_backend, runtime_id, proxy_signature)
+                    identity, effective_backend, runtime_id, proxy_signature,
+                    runtime_version=self._runtime_version_for(
+                        effective_backend, runtime_id),
+                )
             self._last_used[key] = time.time()
             if key in self._cdp_sessions:
                 self._cdp_sessions[key].last_used = self._last_used[key]
@@ -1776,13 +2001,25 @@ class BrowserManager:
 
     async def probe_fingerprint_runtime(
             self, runtime_id: str, profile_root: str | Path) -> Dict[str, Any]:
-        """Launch one registered runtime with an isolated disposable profile."""
+        """Launch one registered runtime with an isolated disposable profile.
+
+        Besides basic navigator properties, exercises 2D Canvas (``getImageData`` /
+        ``toDataURL``) and WebGL (``readPixels``) pixel readbacks so upstream
+        renderer crash/freeze regressions (such as 150.0.7871.186 canvas noise
+        SIGSEGV) are caught directly during runtime verification.
+        """
         if self._pw is None:
             raise RuntimeError("浏览器管理器尚未启动")
         runtime_id = str(runtime_id or "").strip()
         status = self.backend_status(FINGERPRINT_CHROMIUM_BACKEND, runtime_id)
         if not status["available"]:
             raise BrowserBackendUnavailableError(str(status["detail"]))
+        backend = self._fingerprint_backends.get(runtime_id)
+        compat = (
+            backend.compat_profile
+            if backend is not None
+            else {"auto_disable_spoofing": (), "note": "", "warnings": ()}
+        )
         profile = Path(profile_root) / f"probe_{runtime_id}_{time.time_ns()}"
         identity = Identity(
             account_id=None,
@@ -1798,19 +2035,82 @@ class BrowserManager:
             context = await self._launch_persistent(identity, headless=False)
             pages = list(context.pages)
             page = pages[0] if pages else await context.new_page()
-            details = await page.evaluate("""() => ({
-                userAgent: navigator.userAgent,
-                platform: navigator.platform,
-                language: navigator.language,
-                webdriver: navigator.webdriver
-            })""")
+            try:
+                details = await asyncio.wait_for(
+                    page.evaluate("""() => {
+                        let canvasOk = false;
+                        let canvasLen = 0;
+                        try {
+                            const c = document.createElement('canvas');
+                            c.width = 120; c.height = 40;
+                            const ctx = c.getContext('2d');
+                            if (ctx) {
+                                ctx.fillStyle = '#f60';
+                                ctx.fillRect(4, 4, 64, 24);
+                                ctx.fillStyle = '#069';
+                                ctx.font = '14px Arial';
+                                ctx.fillText('CreatorHub-FP', 6, 22);
+                                const img = ctx.getImageData(0, 0, 120, 40);
+                                const url = c.toDataURL();
+                                canvasLen = url ? url.length : 0;
+                                canvasOk = Boolean(img && img.data && img.data.length === 120 * 40 * 4 && canvasLen > 64);
+                            }
+                        } catch (_) {
+                            canvasOk = false;
+                        }
+                        let webglOk = null;
+                        try {
+                            const gc = document.createElement('canvas');
+                            gc.width = 8; gc.height = 8;
+                            const gl = gc.getContext('webgl2') || gc.getContext('webgl');
+                            if (gl) {
+                                gl.clearColor(0.22, 0.51, 0.77, 1.0);
+                                gl.clear(gl.COLOR_BUFFER_BIT);
+                                const buf = new Uint8Array(8 * 8 * 4);
+                                gl.readPixels(0, 0, 8, 8, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+                                webglOk = buf.length === 256;
+                            }
+                        } catch (_) {
+                            webglOk = false;
+                        }
+                        return {
+                            userAgent: navigator.userAgent,
+                            platform: navigator.platform,
+                            language: navigator.language,
+                            webdriver: navigator.webdriver,
+                            deviceMemory: navigator.deviceMemory ?? null,
+                            canvasOk,
+                            canvasLen,
+                            webglOk,
+                        };
+                    }"""),
+                    timeout=10.0,
+                )
+            except asyncio.TimeoutError as exc:
+                raise RuntimeError(
+                    "内核启动后在 Canvas/WebGL 像素读回测试中无响应（渲染主线程卡死）；"
+                    "若为 150.0.7871.186 等受影响版本，请启用 --disable-spoofing=canvas 或回退至 148 内核。"
+                ) from exc
+            except Exception as exc:
+                hint = format_browser_launch_error(exc)
+                if hint:
+                    raise RuntimeError(hint) from exc
+                raise
             return {
                 "ok": True,
                 "runtime_id": runtime_id,
+                "version": str(backend.version or "") if backend is not None else "",
                 "user_agent": str((details or {}).get("userAgent") or ""),
                 "platform": str((details or {}).get("platform") or ""),
                 "language": str((details or {}).get("language") or ""),
                 "webdriver": (details or {}).get("webdriver"),
+                "device_memory": (details or {}).get("deviceMemory"),
+                "canvas_readback_ok": bool((details or {}).get("canvasOk")),
+                "webgl_readback_ok": (details or {}).get("webglOk"),
+                "compat_auto_disable_spoofing": list(
+                    compat["auto_disable_spoofing"]),
+                "compat_note": str(compat["note"] or ""),
+                "compat_warnings": list(compat["warnings"]),
             }
         finally:
             if context is not None:
@@ -2396,7 +2696,10 @@ class BrowserManager:
             if runtime_id:
                 self._runtime_by_key[identity.key] = runtime_id
             self._proxy_signature_by_key[identity.key] = self._context_signature(
-                identity, effective_backend, runtime_id, proxy_signature)
+                identity, effective_backend, runtime_id, proxy_signature,
+                runtime_version=self._runtime_version_for(
+                    effective_backend, runtime_id),
+            )
         with suppress(Exception):
             ctx.on("close", lambda *_: self._forget_closed_context(ctx))
         if minimized:

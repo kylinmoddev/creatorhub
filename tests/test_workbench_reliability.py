@@ -375,47 +375,44 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
         video = self.root / "fixture.mp4"
         video.write_bytes(b"fixture")
         config = Config()
-        config.engine.douyin_publish_mode = "cli"
+        config.db_path = self.db_path
         arguments = {"media_type": "video", "media_paths": [str(video)], "title": "示例"}
-        scope = {"logged_in": True, "capabilities": {"publish": True}}
-        with patch.object(runtime, "cfg", config), patch(
-                "app.platforms.douyin.publish_access.read_account_cli_meta", return_value=scope), patch(
-                "app.transport_matrix._douyin_open_cli_readiness") as readiness:
-            readiness.return_value = {"ready": False, "installed": True}
+        open_cli.write_account_cli_meta(self.root, account, {"logged_in": True})
+        with patch.object(runtime, "cfg", config):
             for url, field in (("/api/publish", {"account_id": account}),
                                ("/api/matrix/publish-batch", {"account_ids": [account]})):
                 denied = await self.client.post(url, json={**arguments, **field})
                 self.assertEqual(denied.status_code, 422, denied.text)
-            readiness.return_value = {"ready": True, "installed": True}
+            with db.get_session() as session:
+                current = session.get(DouyinAccount, account)
+                current.creator_storage_state = "synthetic-browser-state"
+                session.add(current)
+                session.commit()
             preview = await self.client.get("/api/publish/douyin-access", params={"account_ids": account})
-            self.assertEqual(preview.json()[str(account)]["channel"], "cli")
+            self.assertEqual(preview.json()[str(account)]["channel"], "browser")
             for url, field in (("/api/publish", {"account_id": account}),
                                ("/api/matrix/publish-batch", {"account_ids": [account]})):
                 accepted = await self.client.post(url, json={**arguments, **field})
                 self.assertEqual(accepted.status_code, 200, accepted.text)
 
-    async def test_cli_disconnect_after_submit_requires_confirmation_without_browser_fallback(self):
+    async def test_douyin_browser_disconnect_after_submit_requires_confirmation(self):
         account = self.add(DouyinAccount(platform="douyin", creator_storage_state="fixture"))
         video = self.root / "fixture.mp4"
         video.write_bytes(b"fixture")
         task = self.add(PublishTask(platform="douyin", account_id=account, media_type="video",
                                    media_json=json.dumps([str(video)])))
         cfg = Config()
-        cfg.engine.douyin_publish_mode = "hybrid"
         engine = MonitorEngine(cfg, Mock(identity_for=lambda _: object()))
 
-        async def disconnect(*, on_submit, **kwargs):
+        async def disconnect(*args, on_submit, **kwargs):
             on_submit()
             raise ConnectionError("synthetic disconnect")
 
-        with patch("app.transport_matrix._douyin_open_cli_readiness",
-                   return_value={"ready": True, "installed": True}), patch(
-                "app.platforms.douyin.publish_access.read_account_cli_meta",
-                return_value={"logged_in": True, "capabilities": {"publish": True}}), patch(
-                "app.engine.publish_jobs.publish_douyin_open_cli", side_effect=disconnect), patch.object(
-                engine, "_run_browser_publish", new=AsyncMock()) as browser:
+        with patch.object(engine, "_native_write_environment_error", return_value=""), patch(
+                "app.engine.publish_jobs.publish_douyin", new=AsyncMock(side_effect=disconnect)) as browser:
             await engine._publish_task_locked(task, scheduled=False, expected_account_id=account)
-            browser.assert_not_awaited()
+            await engine._publish_task_locked(task, scheduled=False, expected_account_id=account)
+            browser.assert_awaited_once()
         with db.get_session() as session:
             self.assertEqual(session.get(PublishTask, task).status, "uncertain")
 

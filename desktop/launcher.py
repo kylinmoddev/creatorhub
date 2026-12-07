@@ -254,7 +254,6 @@ def update_health_check() -> int:
                 DouyinOpenCliClient,
                 is_cli_meta_stale,
                 pick_authorized_cli_client,
-                publish_douyin_open_cli,
             )
             from app.platforms.tiktok import TikTokNativeClient
             from app.platforms.bilibili import BilibiliClient, publish_bilibili, receive_bili_broadcast
@@ -270,11 +269,14 @@ def update_health_check() -> int:
                 youtube_actions,
                 youtube_fetcher,
             )
+            from app.browser.backends import fingerprint_runtime_compat
+            from app.browser.manager import format_browser_launch_error, is_browser_launch_closed_error
+            from app.engine import health_probes as engine_health_probes
             from app.platforms.channels import open_or_focus_wechat
             from app.platforms.channels.local_ca import LocalCaManager
             from app.browser.human_interaction import HumanInteractionEngine
-            from app.services import login_sessions, session_keepalive, thumb_cache
-            from app import ai_copywriting, douyin_cli_settings, pacing, reporting, risk_admin
+            from app.services import collections as collections_service, login_sessions, session_keepalive, thumb_cache
+            from app import ai_copywriting, douyin_cli_settings, pacing, reporting, risk, risk_admin
             from app.progress_hub import progress_hub
             from app.logging_setup import configure_logging, read_log_tail
             from app.diagnostics import build_diagnostic_summary, build_diagnostic_zip
@@ -322,18 +324,20 @@ def update_health_check() -> int:
             from imageio_ffmpeg import get_ffmpeg_exe
             import webview
             channels_js = Path(app_pkg.__file__).parent / "platforms" / "channels" / "js"
-            assert app and UploadProgressTracker and attach_upload_activity_monitor and DouyinClient and DouyinOpenCliClient and publish_douyin_open_cli and pick_authorized_cli_client and is_cli_meta_stale and TikTokNativeClient and LocalCaManager and open_or_focus_wechat and BilibiliClient and receive_bili_broadcast and publish_bilibili and RednoteApiClient and publish_rednote_browser
+            assert app and UploadProgressTracker and attach_upload_activity_monitor and DouyinClient and DouyinOpenCliClient and pick_authorized_cli_client and is_cli_meta_stale and TikTokNativeClient and LocalCaManager and open_or_focus_wechat and BilibiliClient and receive_bili_broadcast and publish_bilibili and RednoteApiClient and publish_rednote_browser
             assert douyin_cli_settings.export_douyin_cli_settings and api_douyin_cli.router
             assert InstagramClient and publish_instagram
             assert TwitterClient and publish_twitter
             assert FacebookClient and publish_facebook
             assert YouTubeClient and publish_youtube and youtube_fetcher and youtube_actions
             assert channels_fetcher.fetch_channels_works and channels_fetcher.fetch_channels_self_profile and tiktok_fetcher.fetch_tiktok_profile_works
-            assert HumanInteractionEngine and browser_storage_state.capture_context_storage_state and thumb_cache and session_keepalive and ai_copywriting and pacing.PagePacer and reporting._clean_xml_text and risk_admin and progress_hub and progress_hub.update_if_exists and progress_hub.remove_by_account
+            assert HumanInteractionEngine and browser_storage_state.capture_context_storage_state and thumb_cache and session_keepalive and ai_copywriting and pacing.PagePacer and reporting._clean_xml_text and risk.classify_platform_error and risk_admin and progress_hub and progress_hub.update_if_exists and progress_hub.remove_by_account
+            assert fingerprint_runtime_compat("150.0.7871.186").get("auto_disable_spoofing") == ("canvas",)
+            assert format_browser_launch_error and is_browser_launch_closed_error and engine_health_probes.HealthProbeMixin._keepalive_failure_backoff_until and collections_service._collection_verify_url
             assert login_sessions.has_active_open_browser and login_sessions.close_open_browser_for_account
-            assert configure_logging and read_log_tail and build_diagnostic_summary and build_diagnostic_zip and api_diagnostics and api_matrix and api_progress and api_transcripts and api_remix.router
-            assert transcript_config.public_transcript_settings and transcript_media_prep.probe_media_streams and transcript_asr.test_asr_connection and transcript_analyzer.analyze_transcript and transcript_export.build_transcripts_workbook and transcript_pipeline.recover_interrupted_transcripts
-            assert remix_config.all_recipes and remix_schema.RemixPatch and remix_probe.select_video_encoder and remix_overlay.render_frame_chrome_png and remix_subtitle.export_spec_to_srt and remix_tts.enroll_custom_voice_sample and remix_director.generate_spec_with_director and remix_replicate.generate_replication_plan and remix_toolkit.analyze_highlight_chapters and remix_pipeline.enqueue_render_job
+            assert configure_logging and read_log_tail and build_diagnostic_summary and build_diagnostic_zip and api_diagnostics and api_matrix and api_matrix.delete_media_hub_items and api_progress and api_transcripts and api_transcripts.cleanup_transcript_local_files and api_remix.router
+            assert transcript_config.public_transcript_settings and transcript_config.classify_model_id and transcript_media_prep.probe_media_streams and transcript_asr.test_asr_connection and transcript_analyzer.analyze_transcript and transcript_export.build_transcripts_workbook and transcript_pipeline.recover_interrupted_transcripts
+            assert remix_config.all_recipes and remix_schema.RemixPatch and remix_probe.select_video_encoder and remix_probe.detect_ffmpeg_filters and remix_probe.ffmpeg_supports_filter and remix_overlay.render_frame_chrome_png and remix_overlay.render_subtitle_overlay_concat and remix_subtitle.export_spec_to_srt and remix_subtitle.build_subtitle_cue_items and remix_tts.enroll_custom_voice_sample and remix_tts.delete_cloud_custom_voice and remix_director.generate_spec_with_director and remix_replicate.generate_replication_plan and remix_toolkit.analyze_highlight_chapters and remix_pipeline.enqueue_render_job
             assert remix_compilers.FFmpegVideoCompiler and remix_compilers.JianyingDraftCompiler and remix_compilers.CarouselCompiler and remix_compilers.MatrixVariantCompiler
             assert agent_tools.list_media_transcripts and agent_tools.get_media_transcript and "list_media_transcripts" in agent_mcp_server.ALLOWED_TOOLS
             assert websockets.asyncio.client and Controller and ShellServer and SHELL_ASSET_TYPES.get("app.css") and webview

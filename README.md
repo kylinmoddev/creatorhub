@@ -2,7 +2,7 @@
 
 本地运行的多平台内容管理工作台，支持 **抖音 / 小红书 / 海外小红书 / 快手 / 视频号 / TikTok / 哔哩哔哩 / Instagram / Twitter / Facebook / YouTube**。
 
-[在线预览](https://3441293738.github.io/creatorhub/) · [平台能力](#平台能力) · [使用指南](https://3441293738.github.io/creatorhub/guide/) · [下载安装](https://github.com/3441293738/creatorhub/releases/latest) · [问题反馈](https://github.com/3441293738/creatorhub/issues) · [赞赏与交流](#赞赏与交流) · [授权说明](#授权说明)
+[在线预览](https://3441293738.github.io/creatorhub/) · [平台能力](#平台能力) · [使用指南](https://3441293738.github.io/creatorhub/guide/) · [AI 故障诊断](https://creatorhub-help.chatgpt666.com/) · [下载安装](https://github.com/3441293738/creatorhub/releases/latest) · [问题反馈](https://github.com/3441293738/creatorhub/issues) · [赞赏与交流](#赞赏与交流) · [授权说明](#授权说明)
 
 <p align="center">
   <a href="https://3441293738.github.io/creatorhub/">
@@ -75,6 +75,7 @@ chmod +x start.sh
 
 - 按平台上手：[抖音](https://3441293738.github.io/creatorhub/guide/douyin/) · [小红书](https://3441293738.github.io/creatorhub/guide/xhs/) · [海外小红书](https://3441293738.github.io/creatorhub/guide/rednote/) · [快手](https://3441293738.github.io/creatorhub/guide/kuaishou/) · [视频号](https://3441293738.github.io/creatorhub/guide/shipinhao/) · [TikTok](https://3441293738.github.io/creatorhub/guide/tiktok/) · [哔哩哔哩](https://3441293738.github.io/creatorhub/guide/bilibili/) · [Instagram](https://3441293738.github.io/creatorhub/guide/instagram/) · [Twitter](https://3441293738.github.io/creatorhub/guide/twitter/) · [Facebook](https://3441293738.github.io/creatorhub/guide/facebook/) · [YouTube](https://3441293738.github.io/creatorhub/guide/youtube/)
 - 日常使用：[全平台矩阵与汇总预览](https://3441293738.github.io/creatorhub/guide/#matrix) · [文案提取与 AI 拆解](https://3441293738.github.io/creatorhub/guide/#transcripts) · [视频二创与爆款复刻](https://3441293738.github.io/creatorhub/guide/#remix) · [功能手册](https://3441293738.github.io/creatorhub/guide/#monitor) · [配置与账号环境](https://3441293738.github.io/creatorhub/guide/#settings) · [更新与备份](https://3441293738.github.io/creatorhub/guide/#backup)
+- 故障排查：[在线 AI 故障诊断（CreatorHub AI Doctor）](https://creatorhub-help.chatgpt666.com/) — 遇到报错时，在工作台「系统设置 → 日志与诊断」导出脱敏诊断包（`.zip`）后上传，自动完成体检与源码级原因定位（详见[常见问题](https://3441293738.github.io/creatorhub/guide/#faq)与[问题反馈](https://3441293738.github.io/creatorhub/guide/#help)）
 - 开发参考：[配置示例](config.example.yaml) · [更新日志](CHANGELOG.md) · [文档维护](guide/README.md)
 
 ## 技术栈
@@ -115,7 +116,7 @@ chmod +x start.sh
     <th align="center" width="25%">赞赏支持</th>
     <th align="center" width="25%">微信交流群</th>
     <th align="center" width="25%">QQ 交流群</th>
-    <th align="center" width="25%">添加作者微信</th>
+    <th align="center" width="25%">作者个人微信（需备注来意）</th>
   </tr>
   <tr>
     <td align="center" valign="middle">
@@ -135,17 +136,26 @@ chmod +x start.sh
     </td>
     <td align="center" valign="middle">
       <a href="assets/community/wechat-personal.jpg">
-        <img src="assets/community/wechat-personal.jpg" alt="作者个人微信二维码，扫码添加好友" width="200">
+        <img src="assets/community/wechat-personal.jpg" alt="作者个人微信二维码（添加时请明确备注来源信息与添加理由）" width="200">
       </a>
     </td>
+  </tr>
+  <tr>
+    <td align="center"><sub>自愿赞赏，金额随心</sub></td>
+    <td align="center"><sub>日常交流 / 反馈优先加群</sub></td>
+    <td align="center"><sub>QQ 扫码或搜群号 <b>1048219261</b></sub></td>
+    <td align="center"><sub><b>请明确备注来源与添加理由</b></sub></td>
   </tr>
 </table>
 
 <p align="center">
-  使用微信扫码赞赏、加入微信群或添加作者；QQ 群可用 QQ 扫码，或搜索群号 <b>1048219261</b> 加入。点击图片可查看原图。
+  使用微信扫码赞赏或加入微信交流群；QQ 群可用 QQ 扫码，或搜索群号 <b>1048219261</b> 加入。点击图片可查看原图。
   <br>
-  赞赏金额随心，感谢每一份支持！入群遇到问题，也可以添加作者微信联系。
+  赞赏金额随心，感谢每一份支持！日常使用问题与报错排查请优先使用 <a href="https://creatorhub-help.chatgpt666.com/">在线 AI 故障诊断</a>、交流群或 <a href="https://github.com/3441293738/creatorhub/issues">GitHub Issues</a>。
 </p>
+
+> **添加作者个人微信备注要求（好友申请限制）：**
+> 由于近期添加好友申请较为频繁，个人微信现已采取限制措施，日常交流与使用咨询请优先加入上方微信群 / QQ 群。确需添加作者个人微信（如入群受阻、商业使用书面确认、项目合作等），**请在好友验证备注中明确写清来源信息及添加理由**（例如：`来自 GitHub/CreatorHub - 商业使用确认`、`来自 CreatorHub - 微信群无法加入`、`来自 CreatorHub - 合作咨询`）。**无备注、未注明来源或未说明添加理由的申请将不予通过，敬请谅解。**
 
 ## 友链
 
@@ -160,6 +170,6 @@ chmod +x start.sh
 本项目采用**源码公开（Source-Available）**自定义授权（详见 [LICENSE](LICENSE)），而非标准 OSI 开源协议：
 
 - **个人非商业用途**：免费授权，可直接下载、运行、学习及个人日常使用，无需提前申请。
-- **商业用途（不收取授权费，须书面确认）**：企业、团队、工作室、MCN 等商业主体用于内部业务场景时，**不收取任何授权费**，但须在使用前通过上方[作者微信](#赞赏与交流)或 [GitHub Issue](https://github.com/3441293738/creatorhub/issues) 联系作者完成书面确认（说明使用主体与使用场景即可）。
+- **商业用途（不收取授权费，须书面确认）**：企业、团队、工作室、MCN 等商业主体用于内部业务场景时，**不收取任何授权费**，但须在使用前通过上方[作者微信](#赞赏与交流)（添加好友请备注来源与商业使用确认）或 [GitHub Issue](https://github.com/3441293738/creatorhub/issues) 联系作者完成书面确认（说明使用主体与使用场景即可）。
 - **限制条款**：未经作者另行明确书面许可，禁止将本项目（含源码、安装包或修改衍生版本）直接或变相出售、付费分发、去版权换皮套壳，或封装为商业 SaaS / 付费代管服务对外提供。
 - **免责声明**：本软件按“现状（AS IS）”提供，个人免费使用及商业书面确认均不包含商业 SLA、售后保障或连带法律责任。

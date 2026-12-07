@@ -236,14 +236,18 @@ async function withBusy(btn, label, fn) {
 // 从内联 onclick 处理器里拿到被点的按钮(event 在同步阶段有效)
 function evtBtn() { try { return event.target.closest("button"); } catch (e) { return null; } }
 function toast(msg, type = "info", ms = 3600) {
+  const rawText = String(msg ?? "");
+  const displayMsg = rawText.length > 360
+    ? rawText.slice(0, 340).trimEnd() + "…（详细报错请查看页面提示或日志）"
+    : rawText;
   // Composer errors belong beside its return action, not over the retry button.
-  if (globalThis.CreatorHubWorkbench?.feedback?.({ message: msg, type })) return;
+  if (globalThis.CreatorHubWorkbench?.feedback?.({ message: displayMsg, type })) return;
   const box = $("toasts");
   const el = document.createElement("div");
   el.className = `toast ${type}`;
   el.setAttribute("role", type === "err" ? "alert" : "status");
   const sym = type === "ok" ? "i-check" : type === "err" ? "i-x" : "i-info";
-  el.innerHTML = `${ic(sym)}<span>${esc(msg)}</span>` +
+  el.innerHTML = `${ic(sym)}<span>${esc(displayMsg)}</span>` +
     `<button class="toast-close" type="button" aria-label="关闭提示">${ic("i-x")}</button>`;
   box.appendChild(el);
   let timer = null;
@@ -3525,6 +3529,9 @@ function freshPreLoginFingerprint(browserBackend, platform = PLATFORM) {
     viewport_mode: "auto", location_mode: "auto",
     geolocation_permission: "allow", webrtc_mode: "conceal", extra_args: "",
     runtime_version: runtime.version || "",
+    compat_auto_disable_spoofing: Array.isArray(runtime.compat_auto_disable_spoofing)
+      ? runtime.compat_auto_disable_spoofing : [],
+    compat_note: runtime.compat_note || "",
   };
 }
 async function configurePreLoginFingerprint(browserBackend, platform = PLATFORM) {
@@ -3536,7 +3543,11 @@ async function configurePreLoginFingerprint(browserBackend, platform = PLATFORM)
   const draft = freshPreLoginFingerprint(browserBackend, platform);
   const account = {
     nickname: "新账号",
-    environment: { runtime_version: draft.runtime_version },
+    environment: {
+      runtime_version: draft.runtime_version,
+      compat_auto_disable_spoofing: draft.compat_auto_disable_spoofing,
+      compat_note: draft.compat_note,
+    },
   };
   const action = await uiFingerprintEditor(account, draft, { preLogin: true });
   if (!action) return null;
@@ -3583,6 +3594,7 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
         <p class="prelogin-env-hint">${isXhs
           ? "单号推荐使用系统 Chrome/CDP 原生环境；同机运营多个小红书号可选 Fingerprint Chromium 隔离底层硬件指纹。"
           : "扫码、Cookie 落地与后续任务共用同一独立 Profile，确保登录态与环境一致。"}</p>
+        <p class="prelogin-env-hint" id="pl-compat-note" hidden style="color:var(--warn,#d97706)"></p>
         <div class="prelogin-fp-row" id="pl-fp-row" hidden>
           <div>
             <b>硬件与环境指纹</b>
@@ -3605,9 +3617,23 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
     const backendSel = $("pl-backend");
     enhanceSelect(backendSel);
     const fpRow = $("pl-fp-row");
+    const compatNoteEl = $("pl-compat-note");
+    const selectedRuntimeFor = val => {
+      const parts = browserChoiceParts(val);
+      const runtimes = (catalog || {}).runtimes || [];
+      if (effectiveFor(val) !== "fingerprint_chromium") return null;
+      return runtimes.find(item => item.runtime_id === parts.runtimeId)
+        || runtimes.find(item => item.is_default) || null;
+    };
     const syncOkLabel = () => {
       const isFp = effectiveFor(backendSel.value) === "fingerprint_chromium";
       if (fpRow) fpRow.hidden = !isFp;
+      if (compatNoteEl) {
+        const rt = selectedRuntimeFor(backendSel.value);
+        const note = rt && rt.compat_note ? String(rt.compat_note) : "";
+        compatNoteEl.textContent = note;
+        compatNoteEl.hidden = !note;
+      }
       const okBtn = $("ui-ok");
       if (okBtn && !_uiBusy) {
         const nextTxt = (isFp && fpMode === "custom") ? "下一步：配置指纹" : "开始扫码登录";
@@ -7380,6 +7406,7 @@ async function refreshBrowserRuntimes() {
           </div>
           <div class="mut" style="font-size:11px;margin-top:3px">版本 ${esc(runtime.version || "未知")} · ${esc(runtime.runtime_id)}</div>
           <div class="mut" style="font-size:11px;margin-top:3px;word-break:break-all"><code>${esc(runtime.executable_path)}</code></div>
+          ${runtime.compat_note ? `<div style="font-size:11px;margin-top:3px;color:var(--warn,#d97706)">${esc(runtime.compat_note)}</div>` : ""}
           ${runtime.last_error ? `<div style="font-size:11px;margin-top:3px;color:var(--danger)">${esc(runtime.last_error)}</div>` : ""}
         </td>
         <td class="acttd">
@@ -7442,8 +7469,12 @@ async function testBrowserRuntime(runtimeId) {
   await withBusy(button, "测试中", async () => {
     try {
       const result = await api(`/api/browser-runtimes/${encodeURIComponent(runtimeId)}/test`, { method: "POST" });
-      toast(`内核启动正常：${result.user_agent || runtimeId}`, "ok", 7000);
-    } catch (e) { toast("内核测试失败：" + e.message, "err", 7000); }
+      const readback = result.canvas_readback_ok
+        ? (result.webgl_readback_ok === false ? "Canvas 正常 / WebGL 受限" : "Canvas/WebGL 读回正常")
+        : "Canvas 读回异常";
+      const extras = [readback, result.compat_note || ""].filter(Boolean).join(" · ");
+      toast(`内核启动正常（${extras}）：${result.user_agent || runtimeId}`, "ok", 8000);
+    } catch (e) { toast("内核测试失败：" + e.message, "err", 8000); }
     await refreshBrowserRuntimes();
   });
 }
@@ -7486,7 +7517,10 @@ async function deleteBrowserRuntime(runtimeId) {
 function uiFingerprintEditor(account, fp, options = {}) {
   const preLogin = Boolean(options.preLogin);
   const disabled = new Set(fp.disable_spoofing || []);
-  const runtimeVersion = String((account.environment || {}).runtime_version || "");
+  const env = account.environment || {};
+  const compatDisabled = new Set(fp.compat_auto_disable_spoofing || env.compat_auto_disable_spoofing || []);
+  const compatNote = String(fp.compat_note || env.compat_note || "");
+  const runtimeVersion = String(env.runtime_version || fp.runtime_version || "");
   const runtimeMajor = Number(runtimeVersion.split(".")[0]) || 0;
   const gpuCustomSupported = runtimeMajor >= 139 && runtimeMajor < 144;
   const modeButtons = (name, options, current) => `<div class="fp-segment" data-fp-mode="${esc(name)}" role="group">` +
@@ -7497,7 +7531,10 @@ function uiFingerprintEditor(account, fp, options = {}) {
     const options = [{ value: "random", label: "随机" }];
     if (custom) options.push({ value: "custom", label: "自定义", disabled: !gpuCustomSupported });
     options.push({ value: "off", label: "关闭" });
-    return `<div class="fp-config-row"><div><b>${esc(label)}</b><span>每个账号使用稳定且不同的取值</span></div>${modeButtons(name, options, current)}</div>`;
+    const desc = (name === "canvas" && compatDisabled.has("canvas"))
+      ? "当前 150 内核已自动启用防崩保护（启动时自动附加 --disable-spoofing=canvas）"
+      : "每个账号使用稳定且不同的取值";
+    return `<div class="fp-config-row"><div><b>${esc(label)}</b><span>${esc(desc)}</span></div>${modeButtons(name, options, current)}</div>`;
   };
   const platformMode = fp.platform ? "custom" : "auto";
   const brandMode = fp.brand ? "custom" : "auto";
@@ -7518,6 +7555,7 @@ function uiFingerprintEditor(account, fp, options = {}) {
           <div><span>设备类型</span><b>桌面设备</b></div>
           <div><span>指纹编号</span><b>${esc(fp.fingerprint_id || "-")}</b></div>
         </div>
+        ${compatNote ? `<div class="hint" style="margin:0 0 12px">${esc(compatNote)}</div>` : ""}
         <div class="fp-settings">
           <div class="fp-config-row"><div><b>操作系统</b><span>影响 navigator.platform 与 Client Hints</span></div>${modeButtons("platform", [{value:"auto",label:"自动"},{value:"custom",label:"自定义"}], platformMode)}</div>
           <div class="form-grid fp-mode-fields" data-fp-custom="platform">
@@ -7527,7 +7565,7 @@ function uiFingerprintEditor(account, fp, options = {}) {
           <div class="fp-config-row"><div><b>浏览器品牌与版本</b><span>影响 User-Agent 与 UA Data</span></div>${modeButtons("brand", [{value:"auto",label:"自动"},{value:"custom",label:"自定义"}], brandMode)}</div>
           <div class="form-grid fp-mode-fields" data-fp-custom="brand">
             <div class="form-field"><label for="fp-edit-brand">浏览器品牌</label><input id="fp-edit-brand" value="${esc(fp.brand || "")}" placeholder="Chrome / Edge"></div>
-            <div class="form-field"><label for="fp-edit-brand-version">浏览器版本</label><input id="fp-edit-brand-version" value="${esc(fp.brand_version || "")}" placeholder="例如 148.0.0.0"></div>
+            <div class="form-field"><label for="fp-edit-brand-version">浏览器版本</label><input id="fp-edit-brand-version" value="${esc(fp.brand_version || "")}" placeholder="例如 150.0.0.0"></div>
           </div>
           ${fp.actual_ua ? `<div class="fp-readonly"><span>User Agent</span><code>${esc(fp.actual_ua)}</code></div>` : ""}
           <div class="fp-config-row"><div><b>语言</b><span>可跟随来源 IP 自动匹配</span></div>${modeButtons("language", [{value:"auto",label:"跟随 IP"},{value:"custom",label:"自定义"}], fp.language_mode || "auto")}</div>
@@ -8428,14 +8466,14 @@ async function delAccount(id) {
 // ─── API 兼容矩阵 / 多账号环境隔离 ───
 let TRANSPORT_MATRIX = null;
 function transportModeLabel(mode) {
-  return ({ api: "API 直连", browser: "浏览器", hybrid: "API / CLI → 浏览器回退",
-    cli: "官方 CLI", auto: "原生协议优先", protocol: "仅原生协议",
+  return ({ api: "API 直连", browser: "浏览器", hybrid: "API → 浏览器回退",
+    auto: "原生协议优先", protocol: "仅原生协议",
     manual: "人工草稿", unavailable: "当前不可用", deferred: "已暂缓" })[mode] || mode || "未知";
 }
 function transportModeTag(mode) {
   const safe = ["api", "browser", "hybrid", "manual", "unavailable", "deferred"].includes(mode)
     ? mode
-    : (mode === "cli" ? "api" : "manual");
+    : "manual";
   return `<span class="transport-mode ${safe}">${esc(transportModeLabel(mode))}</span>`;
 }
 function transportSupportTag(enabled, label) {
@@ -10329,14 +10367,6 @@ const CreatorHubDouyinCli = (() => {
     authPollingInFlight = false;
   }
 
-  function modeChipText(mode, enabled, flagOn) {
-    if (!enabled || !flagOn) return "未启用（浏览器）";
-    if (mode === "cli") return "仅官方 CLI";
-    if (mode === "hybrid") return "官方 CLI 优先";
-    if (mode === "api") return "网页 API";
-    return "仅浏览器（需切换）";
-  }
-
   function updateStep(stepIdx, statusClass, numText, descText) {
     const box = $(`dy-cli-step-${stepIdx}`);
     const num = $(`dy-cli-step-${stepIdx}-num`);
@@ -10355,18 +10385,11 @@ const CreatorHubDouyinCli = (() => {
     const installed = Boolean(data.installed);
     const enabled = Boolean(cfg.enabled);
     const authCount = Number(data.authorized_count || 0);
-    const pubMode = String(cfg.douyin_publish_mode || "browser");
-    const writeMode = String(cfg.douyin_write_mode || "browser");
-    const pubActive = enabled && cfg.use_for_publish !== false && (pubMode === "hybrid" || pubMode === "cli");
-    const cmtActive = enabled && cfg.use_for_comments_write !== false && (writeMode === "hybrid" || writeMode === "cli");
-    const anyReadActive = enabled && (
-      cfg.use_for_comments_read !== false
-      || cfg.use_for_account_works !== false
-      || cfg.use_for_search !== false
-      || cfg.use_for_health !== false
-      || cfg.use_for_transcript !== false
-    );
-    const needsPolicyUpgrade = installed && authCount > 0 && (!enabled || (!pubActive && !cmtActive));
+    const worksOn = cfg.use_for_account_works !== false;
+    const transcriptOn = cfg.use_for_transcript !== false;
+    const worksActive = enabled && worksOn;
+    const transcriptActive = enabled && transcriptOn;
+    const anyReadActive = worksActive || transcriptActive;
 
     // 1. 三步进度条
     updateStep(
@@ -10381,17 +10404,22 @@ const CreatorHubDouyinCli = (() => {
       authCount > 0 ? "✓" : "2",
       authCount > 0 ? `已有 ${authCount} 个抖音号授权` : "点击账号右侧「扫码授权」"
     );
+    const step3Desc = !enabled
+      ? "总开关未开启"
+      : (worksActive && transcriptActive)
+        ? "作品同步与文案直取已开启"
+        : worksActive
+          ? "已开启本账号作品同步"
+          : transcriptActive
+            ? "已开启视频文案直取"
+            : "未勾选任何加速场景";
     updateStep(
       3,
-      (enabled && (pubActive || cmtActive || anyReadActive) && !needsPolicyUpgrade)
+      (enabled && anyReadActive && authCount > 0)
         ? "is-done"
         : (installed && authCount > 0 ? "is-warn" : ""),
-      (enabled && !needsPolicyUpgrade && authCount > 0) ? "✓" : "3",
-      !enabled
-        ? "总开关未开启"
-        : (pubActive || cmtActive)
-          ? `${pubActive ? "投稿" : ""}${pubActive && cmtActive ? "与" : ""}${cmtActive ? "评论" : ""}已走官方 CLI`
-          : "发布与评论仍为仅浏览器"
+      (enabled && anyReadActive && authCount > 0) ? "✓" : "3",
+      step3Desc
     );
 
     // 2. 顶部环境状态条
@@ -10401,12 +10429,12 @@ const CreatorHubDouyinCli = (() => {
     const installBtn = $("dy-cli-install-btn");
 
     if (badge) {
-      if (installed && enabled && authCount > 0 && !needsPolicyUpgrade) {
+      if (installed && enabled && authCount > 0 && anyReadActive) {
         badge.className = "pill active";
         badge.textContent = `已生效 · ${authCount} 号已授权`;
-      } else if (installed && needsPolicyUpgrade) {
+      } else if (installed && authCount > 0 && (!enabled || !anyReadActive)) {
         badge.className = "pill pending";
-        badge.textContent = `待开启推荐策略`;
+        badge.textContent = "已授权 · 待开启场景";
       } else if (installed && enabled) {
         badge.className = "pill downloading";
         badge.textContent = "已启用 · 待扫码授权";
@@ -10446,37 +10474,14 @@ const CreatorHubDouyinCli = (() => {
       }
     }
 
-    // 3. 智能推荐横幅
-    const recBanner = $("dy-cli-recommend-banner");
-    if (recBanner) {
-      recBanner.hidden = !needsPolicyUpgrade;
-      if (needsPolicyUpgrade) {
-        const titleEl = $("dy-cli-recommend-title");
-        const descEl = $("dy-cli-recommend-desc");
-        if (titleEl) {
-          titleEl.textContent = !enabled
-            ? "账号已就绪，开启推荐配置即可生效"
-            : "就差最后一步：将发布与评论切换为官方 CLI 优先";
-        }
-        if (descEl) {
-          descEl.textContent = `已有 ${authCount} 个抖音号完成授权，但当前发布策略为「${pubMode === "browser" ? "仅浏览器" : pubMode}」、评论策略为「${writeMode === "browser" ? "仅浏览器" : writeMode}」。点击一键切换为「官方 CLI 优先（图文/草稿或失败自动回退浏览器）」。`;
-        }
-      }
-    }
-
-    // 4. 场景开关卡片
+    // 3. 场景开关卡片
     const setChecked = (id, val) => {
       const el = $(id);
       if (el) el.checked = Boolean(val);
     };
     setChecked("dy-cli-enabled", enabled);
-    setChecked("dy-cli-cap-publish", pubActive);
-    setChecked("dy-cli-cap-cmt-write", cmtActive);
-    setChecked("dy-cli-cap-cmt-read", cfg.use_for_comments_read !== false);
-    setChecked("dy-cli-cap-works", cfg.use_for_account_works !== false);
-    setChecked("dy-cli-cap-search", cfg.use_for_search !== false);
-    setChecked("dy-cli-cap-health", cfg.use_for_health !== false);
-    setChecked("dy-cli-cap-transcript", cfg.use_for_transcript !== false);
+    setChecked("dy-cli-cap-works", worksOn);
+    setChecked("dy-cli-cap-transcript", transcriptOn);
 
     const setCardState = (cardId, tagId, on, labelText) => {
       const c = $(cardId);
@@ -10484,19 +10489,12 @@ const CreatorHubDouyinCli = (() => {
       if (c) c.classList.toggle("is-on", Boolean(on));
       if (t) t.textContent = labelText;
     };
-    setCardState("dy-cli-card-publish", "dy-cli-tag-publish", pubActive, modeChipText(pubMode, enabled, cfg.use_for_publish !== false));
-    setCardState("dy-cli-card-cmt-write", "dy-cli-tag-cmt-write", cmtActive, modeChipText(writeMode, enabled, cfg.use_for_comments_write !== false));
-    setCardState("dy-cli-card-cmt-read", "dy-cli-tag-cmt-read", enabled && cfg.use_for_comments_read !== false, enabled && cfg.use_for_comments_read !== false ? "CLI 优先" : "未启用");
-    setCardState("dy-cli-card-works", "dy-cli-tag-works", enabled && cfg.use_for_account_works !== false, enabled && cfg.use_for_account_works !== false ? "CLI 优先" : "未启用");
-    setCardState("dy-cli-card-search", "dy-cli-tag-search", enabled && cfg.use_for_search !== false, enabled && cfg.use_for_search !== false ? "V3 搜索" : "未启用");
-    setCardState("dy-cli-card-health", "dy-cli-tag-health", enabled && cfg.use_for_health !== false, enabled && cfg.use_for_health !== false ? "免浏览器" : "未启用");
-    setCardState("dy-cli-card-transcript", "dy-cli-tag-transcript", enabled && cfg.use_for_transcript !== false, enabled && cfg.use_for_transcript !== false ? "免 ASR 加速" : "未启用");
+    setCardState("dy-cli-card-works", "dy-cli-tag-works", worksActive, worksActive ? "CLI 优先" : "未启用");
+    setCardState("dy-cli-card-transcript", "dy-cli-tag-transcript", transcriptActive, transcriptActive ? "免 ASR 加速" : "未启用");
 
-    // 5. 高级表单同步
+    // 4. 高级表单同步
     if ($("dy-cli-path")) $("dy-cli-path").value = cfg.binary_path || "";
     if ($("dy-cli-timeout")) $("dy-cli-timeout").value = String(cfg.timeout_seconds || 120);
-    if ($("dy-cli-pub-mode") && cfg.douyin_publish_mode) $("dy-cli-pub-mode").value = cfg.douyin_publish_mode;
-    if ($("dy-cli-write-mode") && cfg.douyin_write_mode) $("dy-cli-write-mode").value = cfg.douyin_write_mode;
     if (typeof csSyncAll === "function") csSyncAll();
 
     renderAccounts(Array.isArray(data.accounts) ? data.accounts : [], installed);
@@ -10626,18 +10624,14 @@ const CreatorHubDouyinCli = (() => {
       const oidText = acc.cli_open_id ? ` · OpenID ${acc.cli_open_id.slice(0, 12)}…` : "";
       const caps = acc.cli_capabilities || {};
       const capLabels = [
-        ["publish", "视频投稿"],
-        ["comment_write", "发评论"],
-        ["comment_read", "读评论"],
-        ["search", "关键词搜索"],
-        ["video_text", "文案直取"],
         ["video_list", "作品列表"],
+        ["video_text", "文案直取"],
       ];
       const capHtml = ok
         ? capLabels.map(([k, lb]) =>
           `<span class="dy-cli-cap-chip${caps[k] ? "" : " is-off"}">${caps[k] ? "✓" : "–"} ${esc(lb)}</span>`
         ).join("")
-        : `<span class="mut" style="font-size:12px">点击右侧「扫码授权」后自动解锁视频投稿、评论与文案直取</span>`;
+        : `<span class="mut" style="font-size:12px">点击右侧「扫码授权」后自动解锁本账号作品同步与视频文案直取</span>`;
 
       const disableAttr = installed ? "" : "disabled";
       const actionsHtml = ok
@@ -10728,21 +10722,9 @@ const CreatorHubDouyinCli = (() => {
   }
 
   async function onMasterToggle(checked) {
-    const cfg = state?.config || {};
-    const patch = { enabled: Boolean(checked) };
-    if (checked) {
-      if ((cfg.douyin_publish_mode || "browser") === "browser") {
-        patch.douyin_publish_mode = "hybrid";
-        patch.use_for_publish = true;
-      }
-      if ((cfg.douyin_write_mode || "browser") === "browser") {
-        patch.douyin_write_mode = "hybrid";
-        patch.use_for_comments_write = true;
-      }
-    }
     await patchConfig(
-      patch,
-      checked ? "已开启抖音官方 CLI（默认优先走 CLI，失败自动回退浏览器）" : "已关闭抖音官方 CLI 通道"
+      { enabled: Boolean(checked) },
+      checked ? "已开启抖音官方 CLI（作品同步与文案直取优先走官方 CLI，未命中自动回退）" : "已关闭抖音官方 CLI 通道"
     );
   }
 
@@ -10752,51 +10734,18 @@ const CreatorHubDouyinCli = (() => {
     if (on && !state?.config?.enabled) {
       patch.enabled = true;
     }
-    if (scene === "publish") {
-      patch.use_for_publish = on;
-      patch.douyin_publish_mode = on ? "hybrid" : "browser";
-    } else if (scene === "comment_write") {
-      patch.use_for_comments_write = on;
-      patch.douyin_write_mode = on ? "hybrid" : "browser";
-    } else if (scene === "comment_read") {
-      patch.use_for_comments_read = on;
-    } else if (scene === "works") {
+    if (scene === "works") {
       patch.use_for_account_works = on;
-    } else if (scene === "search") {
-      patch.use_for_search = on;
-    } else if (scene === "health") {
-      patch.use_for_health = on;
     } else if (scene === "transcript") {
       patch.use_for_transcript = on;
+    } else {
+      return;
     }
     const labels = {
-      publish: on ? "视频投稿已切换为官方 CLI 优先" : "视频投稿已切回创作中心浏览器",
-      comment_write: on ? "评论发表已切换为官方 CLI 优先" : "评论发表已切回浏览器模式",
-      comment_read: on ? "已开启作品与全网评论官方 CLI 抓取" : "已关闭作品与全网评论官方 CLI 抓取",
       works: on ? "已开启本账号作品官方 CLI 同步" : "已关闭本账号作品官方 CLI 同步",
-      search: on ? "已开启关键词爆款官方 V3 搜索采集" : "已关闭关键词爆款官方 V3 搜索采集",
-      health: on ? "已开启账号体检与粉丝快照官方 CLI 通道" : "已关闭账号体检官方 CLI 通道",
       transcript: on ? "已开启抖音视频文案快速通道" : "已关闭抖音视频文案快速通道",
     };
     await patchConfig(patch, labels[scene] || "已更新场景设置");
-  }
-
-  async function applyRecommended() {
-    const btn = $("dy-cli-recommend-btn");
-    await withBusy(btn, "应用中…", async () => {
-      await patchConfig({
-        enabled: true,
-        use_for_publish: true,
-        use_for_comments_write: true,
-        use_for_comments_read: true,
-        use_for_account_works: true,
-        use_for_search: true,
-        use_for_health: true,
-        use_for_transcript: true,
-        douyin_publish_mode: "hybrid",
-        douyin_write_mode: "hybrid",
-      }, "已应用推荐配置：官方 CLI 优先，图文/草稿与异常自动回退浏览器");
-    });
   }
 
   async function load({ refresh = false } = {}) {
@@ -10817,15 +10766,7 @@ const CreatorHubDouyinCli = (() => {
       enabled: Boolean($("dy-cli-enabled")?.checked),
       binary_path: String($("dy-cli-path")?.value || "").trim(),
       timeout_seconds: Math.max(15, Math.min(600, Number($("dy-cli-timeout")?.value || 120) || 120)),
-      douyin_publish_mode: String($("dy-cli-pub-mode")?.value || "hybrid"),
-      douyin_write_mode: String($("dy-cli-write-mode")?.value || "hybrid"),
     };
-    if (payload.douyin_publish_mode === "hybrid" || payload.douyin_publish_mode === "cli") {
-      payload.use_for_publish = true;
-    }
-    if (payload.douyin_write_mode === "hybrid" || payload.douyin_write_mode === "cli") {
-      payload.use_for_comments_write = true;
-    }
     const btn = $("dy-cli-save-btn");
     await withBusy(btn, "保存中", async () => {
       await patchConfig(payload, "抖音官方 CLI 高级配置已保存");
@@ -10998,10 +10939,9 @@ const CreatorHubDouyinCli = (() => {
         const res = await api(`/api/douyin/open-cli/accounts/${accountId}/probe`, { method: "POST" });
         probeResults.set(Number(accountId), res);
         if (res.ok) {
-          const nick = res.profile?.nickname ? `「${res.profile.nickname}」` : "";
-          toast(`官方 CLI 实测通过 ✓ ${nick}可正常读取资料、作品与评论`, "ok", 5000);
+          toast("官方 CLI 实测通过 ✓ 可正常读取本账号作品与视频文案", "ok", 5000);
         } else {
-          toast(`官方 CLI 探测未通过：${res.error || res.profile_error || "请查看下方明细"}`, "err", 6500);
+          toast(`官方 CLI 探测未通过：${res.error || res.own_works_error || res.video_text_error || "请查看下方明细"}`, "err", 6500);
         }
         await load();
       } catch (e) {
@@ -11085,7 +11025,6 @@ const CreatorHubDouyinCli = (() => {
     install,
     onMasterToggle,
     onSceneToggle,
-    applyRecommended,
     openAuthModal,
     closeAuthModal,
     copyVerificationUrl,
@@ -12172,15 +12111,25 @@ function collectionProgress(job) {
   const currentFraction = itemTotal && processedKeywords < totalKeywords ? itemIndex / itemTotal : 0;
   return Math.min(100, Math.round((processedKeywords + currentFraction) * 100 / totalKeywords));
 }
+function collectionNeedsVerify(job) {
+  if (!job || !(Number(job.account_id) > 0)) return false;
+  if (job.manual_review_required || job.verification_required) return true;
+  if (!["pending", "partial", "failed"].includes(job.status)) return false;
+  const text = `${job.blocked_signal || ""} ${job.blocked_reason || ""} ${job.error_detail || ""} ${job.error || ""}`.toLowerCase();
+  return /verification_required|checkpoint_required|challenge_required|安全验证|人机验证|滑块|验证码|captcha|verifycenter/.test(text);
+}
 function openCollectionVerifyBrowser(jobId) {
   const job = COLLECTION_JOBS.find(item => item.id === Number(jobId));
-  if (!job || !job.account_id) return;
-  let targetUrl = "";
-  if (job.platform === "douyin" && job.source_type === "keyword") {
+  if (!job || !job.account_id) {
+    toast("该任务未绑定账号，无法打开验证页", "err");
+    return;
+  }
+  let targetUrl = String(job.verify_url || "").trim();
+  if (!targetUrl && job.platform === "douyin" && job.source_type === "keyword") {
     const kw = String(job.current_keyword || (job.keywords && job.keywords[0]) || "").trim();
     if (kw) targetUrl = "https://www.douyin.com/search/" + encodeURIComponent(kw);
   }
-  openAccountBrowser(job.account_id, targetUrl);
+  return openAccountBrowser(job.account_id, targetUrl);
 }
 let COLLECTION_RENDERED_JOB_ID = 0;
 let COLLECTION_RENDERED_SIG = "";
@@ -12315,6 +12264,7 @@ function renderCollectionJobs() {
     const isRunning = job.status === "running";
     const isSelected = !isRunning && selCollection.has(job.id);
     const needsManualClear = !!(job.manual_review_required && Number(job.account_id) > 0);
+    const needsVerify = collectionNeedsVerify(job);
     const errorText = collectionLastError(job);
     const sortLabel = { general: "综合", latest: "最新", most_liked: "最多点赞" }[job.search_sort] || "综合";
     const timeLabel = { all: "不限时间", day: "一天内", week: "一周内", half_year: "半年内" }[job.publish_time] || "不限时间";
@@ -12347,7 +12297,8 @@ function renderCollectionJobs() {
       ${job.error_count ? `<button type="button" class="collection-task-error" onclick="openCollectionResults(${job.id})" title="${esc(errorText)}">${ic("i-info")}<span class="collection-task-error-text">${job.error_count} 条异常 · ${esc(errorText)}</span><span class="collection-task-error-link">查看详情</span></button>` : ""}
       <div class="collection-task-actions" aria-label="任务 ${job.id} 操作">
         <button type="button" class="sm collection-task-primary" onclick="openCollectionResults(${job.id})">${ic("i-eye")}查看结果</button>
-        ${needsManualClear ? `<button type="button" class="ghost sm" onclick="openCollectionVerifyBrowser(${job.id})" title="直接打开对应搜索/站点页面检查并完成验证">打开验证页</button><button type="button" class="ghost sm" onclick="clearRiskAccount(${job.account_id})" title="确认验证已完成或无需验证后，解除风控并立即恢复任务">解除风控继续</button>` : ""}
+        ${needsVerify ? `<button type="button" class="ghost sm" onclick="openCollectionVerifyBrowser(${job.id})" title="直接打开对应搜索/站点页面检查并完成验证">${ic("i-external")}打开验证页</button>` : ""}
+        ${needsManualClear ? `<button type="button" class="ghost sm" onclick="clearRiskAccount(${job.account_id})" title="确认验证已完成或无需验证后，解除风控并立即恢复任务">解除风控继续</button>` : ""}
         ${canEdit ? `<button type="button" class="ghost sm" onclick="editCollection(${job.id})">${ic("i-settings")}编辑</button>` : ""}
         <button type="button" class="ghost sm" onclick="exportCollection(${job.id}, this)"${job.content_count ? "" : " disabled"}>${ic("i-download")}导出</button>
         ${canCancel ? `<button type="button" class="ghost sm" onclick="cancelCollection(${job.id})">${ic("i-x")}取消任务</button>` : ""}
@@ -12588,8 +12539,31 @@ function updateCollectionResultStats(job) {
   $("col-stat-errors").textContent = fmtNum(job.error_count);
   const errorBox = $("collection-results-error");
   const errorText = collectionLastError(job);
-  errorBox.style.display = errorText ? "" : "none";
-  errorBox.textContent = errorText ? `最近异常：${errorText}` : "";
+  const needsManualClear = !!(job.manual_review_required && Number(job.account_id) > 0);
+  const needsVerify = collectionNeedsVerify(job);
+  const isLegacySource = (job.source_type || "keyword") !== "keyword";
+  const canRetry = !isLegacySource && ["done", "partial", "failed", "canceled"].includes(job.status);
+  const bannerText = errorText
+    ? `最近异常：${errorText}`
+    : (needsManualClear ? `当前受阻：${job.blocked_reason || "平台要求人工验证，请先打开验证页完成验证后解除风控继续"}` : "");
+  errorBox.style.display = bannerText ? "" : "none";
+  if (bannerText) {
+    const actions = [];
+    if (needsVerify) {
+      actions.push(`<button type="button" class="sm" onclick="openCollectionVerifyBrowser(${job.id})" title="直接打开对应搜索/站点页面检查并完成验证">${ic("i-external")}打开验证页</button>`);
+    }
+    if (needsManualClear) {
+      actions.push(`<button type="button" class="ghost sm" onclick="clearRiskAccount(${job.account_id})" title="确认验证已完成或无需验证后，解除风控并立即恢复任务">解除风控继续</button>`);
+    } else if (needsVerify && canRetry) {
+      actions.push(`<button type="button" class="ghost sm" onclick="retryCollection(${job.id})" title="完成验证后点击继续采集剩余关键词（若验证窗口未关将自动同步登录态并关闭）">${ic("i-play")}续跑</button>`);
+    }
+    setHtmlIfChanged(
+      errorBox,
+      `<div class="collection-error-text">${esc(bannerText)}</div>${actions.length ? `<div class="collection-error-actions">${actions.join("")}</div>` : ""}`,
+    );
+  } else {
+    setHtmlIfChanged(errorBox, "");
+  }
   $("collection-results-title").childNodes[0].nodeValue = `任务 #${job.id} 采集结果 `;
   $("collection-results-sub").textContent = `${job.source_type === "keyword" ? (job.keywords || []).join("、") : (job.source_name || "收藏来源")} · ${collectionStatus(job.status).label}`;
 }
@@ -12933,8 +12907,16 @@ async function cancelCollection(jobId) {
 async function retryCollection(jobId) {
   const btn = evtBtn();
   await withBusy(btn, "提交中", async () => {
-    try { await api(`/api/collections/${jobId}/retry`, { method: "POST" }); toast("任务已重新进入队列，已有结果会自动去重", "ok"); await refreshCollections(); }
-    catch (e) { toast("续跑失败：" + e.message, "err"); }
+    try {
+      const r = await api(`/api/collections/${jobId}/retry`, { method: "POST" });
+      toast(
+        r && r.browser_synced
+          ? "已同步验证窗口登录态，任务已继续排队（已有结果会自动去重）"
+          : "任务已重新进入队列，已有结果会自动去重",
+        "ok",
+      );
+      await refreshCollections();
+    } catch (e) { toast("续跑失败：" + e.message, "err"); }
   });
 }
 async function deleteCollection(jobId) {
@@ -14338,6 +14320,16 @@ function onTrClearKeyToggle(kind) {
   }
 }
 
+const TR_VISION_LIKELY_RE = /(?:gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3|claude-(?:sonnet|opus|haiku)-4|gemini|qwen.*vl|qvq|omni|vl\b|vision|pixtral|glm-4v|kimi|doubao.*(?:vision|pro|1\.5))/i;
+
+function isTrVisionModelLikely(modelId, ch = null) {
+  const mid = String(modelId || "").trim();
+  if (!mid) return false;
+  const hit = Array.isArray(ch?.llm_models) ? ch.llm_models.find(m => m.id === mid) : null;
+  if (hit && typeof hit.vision_likely === "boolean") return hit.vision_likely;
+  return TR_VISION_LIKELY_RE.test(mid);
+}
+
 function syncTrStatusBanner() {
   const strip = $("tr-status-strip");
   const title = $("tr-status-title");
@@ -14395,24 +14387,42 @@ function syncTrStatusBanner() {
   const llmOn = $("tr-llm-enabled") ? Boolean($("tr-llm-enabled").checked) : true;
   let llmReady = !llmOn;
   let llmLabel = "AI 拆解已关闭";
+  let effectiveLlmModel = "";
+  let effectiveLlmCh = null;
   if (llmOn) {
     if (($("tr-llm-source")?.value || "channel") === "custom") {
       const lb = ($("tr-llm-base")?.value || "").trim();
       const lm = ($("tr-llm-model")?.value || "").trim();
+      effectiveLlmModel = lm;
       llmReady = Boolean(lb && lm);
       llmLabel = llmReady ? `独立解析 · ${lm}` : "独立解析接口未填完";
     } else {
       const lch = getSelectedTrLlmChannel();
+      effectiveLlmCh = lch;
       const pickerVal = $("tr-llm-model-select")?.value || "";
       const chosenModel = pickerVal === "__custom__"
         ? ($("tr-llm-model-override")?.value || "").trim()
         : (pickerVal || lch?.recommended_llm_model || lch?.model || "").trim();
+      effectiveLlmModel = chosenModel;
       llmReady = Boolean(lch?.base_url && chosenModel);
       llmLabel = llmReady ? `AI 拆解 · ${lch.display_name} (${chosenModel})` : "请先在共享渠道配好对话模型";
     }
   }
 
-  if (asrReady && llmReady) {
+  const isNoAsrMode = (TR_ACTIVE_SCENE === "no_asr" || $("tr-asr-mode")?.value === "subtitle_only") && !autoCand;
+  const visionOverride = ($("tr-vision-model")?.value || "").trim();
+  const effectiveVisionModel = visionOverride || effectiveLlmModel;
+  const visionLikely = effectiveVisionModel
+    ? isTrVisionModelLikely(effectiveVisionModel, visionOverride ? null : effectiveLlmCh)
+    : false;
+
+  if (asrReady && llmReady && isNoAsrMode && (!llmOn || (effectiveVisionModel && !visionLikely))) {
+    strip.dataset.state = "warn";
+    title.textContent = !llmOn
+      ? "未配语音转写且已关闭 AI 拆解 · 仅支持自带软字幕视频"
+      : `未配语音转写 · 当前模型（${effectiveVisionModel}）不支持画面识图，无字幕视频将提取失败`;
+    desc.textContent = "如需提取抖音/快手口播完整文案，请在第一步点选「硅基流动 SenseVoice / 本地离线 / Groq」填写语音 API；或更换支持视觉识图的多模态模型。";
+  } else if (asrReady && llmReady) {
     strip.dataset.state = "ready";
     title.textContent = `已就绪 · ${asrLabel} ＋ ${llmLabel}`;
     desc.textContent = "保存设置后，即可在「汇总预览库 / 链接下载 / 作品监控 / 关键词采集」中一键提文案与爆款拆解。";
@@ -14421,7 +14431,7 @@ function syncTrStatusBanner() {
     title.textContent = `待完成最后一步 · ${asrLabel} / ${llmLabel}`;
     desc.textContent = !llmReady
       ? "请先点击右上角「管理共享模型渠道」配置一个对话大模型，或在第二步点选可用模型。"
-      : "补全上方提示的密钥，或直接点击第一张卡片「✨ 仅用现有 AI 渠道（免语音 Key）」立即可用。";
+      : "请补全上方提示的语音 API 密钥或接口地址，再点击底部「一键检测当前配置」与「保存设置」。";
   }
 }
 
@@ -15907,16 +15917,12 @@ async function refreshDouyinPublishAccess() {
   status.hidden = PLATFORM !== "douyin" || !accountId;
   if (status.hidden) return;
   status.textContent = "正在核对抖音发布通道…";
-  const query = new URLSearchParams({
-    account_ids: accountId, media_type: $("pub-type")?.value || "video",
-    publish_action: $("pub-action")?.value || "publish",
-  });
+  const query = new URLSearchParams({account_ids: accountId});
   try {
     const access = (await api("/api/publish/douyin-access?" + query))[accountId];
     if (request !== douyinAccessRequest) return;
-    status.textContent = access?.channel === "cli"
-      ? `发布通道：官方 CLI${access.browser_fallback ? "，提交前失败可回退浏览器" : ""}`
-      : access?.channel === "browser" ? "发布通道：创作中心浏览器" : (access?.reason || "暂无可用发布通道");
+    status.textContent = access?.channel === "browser"
+      ? "发布通道：创作中心浏览器" : (access?.reason || "暂无可用发布通道");
   } catch (_) {
     if (request === douyinAccessRequest) status.textContent = "暂时无法核对抖音发布通道";
   }
@@ -15948,7 +15954,6 @@ function updatePubCoverHelp() {
 }
 
 function onPubActionChange() {
-  refreshDouyinPublishAccess();
   const action = $("pub-action")?.value || "publish";
   const lbl = $("pub-submit-label");
   if (lbl) lbl.textContent = action === "draft" ? "加入平台草稿队列" : "加入发布队列";
@@ -16056,7 +16061,6 @@ function onPubType() {
   pubFilesClear();
   updatePubCoverHelp();
   syncPublishPlatformFields();
-  refreshDouyinPublishAccess();
 }
 function pubFilesClear() { pubFilesDT = new DataTransfer(); _pubSync(); }
 function _pubSync() { const inp = $("pub-files"); if (inp) inp.files = pubFilesDT.files; renderPubFiles(); }

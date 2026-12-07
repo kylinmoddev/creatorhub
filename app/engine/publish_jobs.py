@@ -30,7 +30,6 @@ from app.services.login_sessions import (
 from app.platforms.bilibili import publish_bilibili
 from app.platforms.channels import publish_channels
 from app.platforms.douyin import publish_douyin
-from app.platforms.douyin.open_cli import publish_douyin_open_cli
 from app.platforms.douyin.publish_access import resolve_douyin_publish_access
 from app.platforms.facebook import MAX_FACEBOOK_IMAGES, publish_facebook
 from app.platforms.youtube import MAX_YOUTUBE_TITLE_LEN, publish_youtube
@@ -149,18 +148,14 @@ class PublishJobMixin:
                 s.commit(); s.refresh(task)
             return task.id
 
-    def _publish_is_api_only(self, platform: str, acc, *, publish_action: str = "publish",
-                             media_type: str = "video") -> bool:
-        """判断当前发布任务是否走纯 API / 官方 CLI 无窗通道，避免阻塞有头浏览器发布串行锁。"""
+    def _publish_is_api_only(self, platform: str, acc, *, publish_action: str = "publish") -> bool:
+        """判断当前发布任务是否走纯 API 无窗通道，避免阻塞有头浏览器发布串行锁。"""
         if acc is None:
             return False
         if str(publish_action or "publish").strip().lower() == "draft":
             # 推送到平台草稿箱需要浏览器交互点击平台「存草稿 / 暂存离开」控件，绝不走无草稿接口的纯 API 通道。
             return False
         pf = str(platform or "").lower()
-        if pf == "douyin":
-            access = resolve_douyin_publish_access(self.cfg, acc, media_type, publish_action)
-            return access.channel == "cli" and not access.browser_fallback
         if pf == "instagram":
             t = resolve_transport(self.cfg, "instagram", "publish", acc)
             return bool(t and t.get("effective_mode") == "api")
@@ -377,7 +372,7 @@ class PublishJobMixin:
                 platform = t.platform
                 acc_probe = s.get(DouyinAccount, account_id) if account_id else None
                 api_only_publish = self._publish_is_api_only(
-                    platform, acc_probe, publish_action=t.publish_action, media_type=t.media_type,
+                    platform, acc_probe, publish_action=t.publish_action,
                 )
                 pub_sem = getattr(self, "_api_publish_sem", self._publish_sem) if api_only_publish else self._publish_sem
 
@@ -530,7 +525,7 @@ class PublishJobMixin:
             publish_action = str(getattr(t, "publish_action", "publish") or "publish").strip().lower()
             save_to_platform_draft = (publish_action == "draft")
             dy_access = (
-                resolve_douyin_publish_access(self.cfg, acc, t.media_type, publish_action)
+                resolve_douyin_publish_access(acc)
                 if platform == "douyin" else None)
             if dy_access and not dy_access.channel:
                 self._defer_row(t, dy_access.reason, fallback_seconds=300)
@@ -545,8 +540,7 @@ class PublishJobMixin:
                 and self._rednote_publish_mode() == "api"
             )
             api_only = (not save_to_platform_draft) and bool(
-                (dy_access and dy_access.channel == "cli")
-                or (ig_publish_transport and ig_publish_transport["effective_mode"] == "api")
+                (ig_publish_transport and ig_publish_transport["effective_mode"] == "api")
                 or rn_api_publish
             )
             skip_env_check = (
@@ -663,77 +657,11 @@ class PublishJobMixin:
                 cover_path=cover_path, save_as_draft=save_to_platform_draft)
 
         if platform == "douyin":
-            if dy_access.channel == "cli":
-                cli_submitted = {"flag": False}
-
-                def _on_cli_submit():
-                    cli_submitted["flag"] = True
-                    self._mark_write_submit(PublishTask, task_id, channel="api")
-
-                try:
-                    cli_ok, cli_url, cli_err = await publish_douyin_open_cli(
-                        account_id=pub_acc_id,
-                        data_dir=Path(self.cfg.db_path).expanduser().resolve().parent,
-                        binary_path=str(getattr(self.cfg.engine, "douyin_open_cli_path", "") or ""),
-                        media_type=media_type,
-                        title=title,
-                        desc=desc,
-                        media_paths=files,
-                        topics=topics,
-                        visibility=visibility,
-                        allow_save=allow_save,
-                        cover_path=cover_path,
-                        save_as_draft=save_to_platform_draft,
-                        timeout_seconds=float(
-                            getattr(self.cfg.engine, "douyin_open_cli_timeout_seconds", 120) or 120
-                        ),
-                        on_submit=_on_cli_submit,
-                        on_stage=lambda msg: self._set_publish_stage(task_id, msg),
-                    )
-                except asyncio.CancelledError:
-                    self._set_publish_stage(task_id, "")
-                    await self._finish_publish(
-                        task_id, False, "",
-                        "write_uncertain:抖音官方 CLI 发布已中断，结果需到平台核对",
-                        platform="douyin")
-                    raise
-                except Exception as exc:
-                    log.exception("抖音官方 CLI 发布任务 #%s 异常", task_id)
-                    prefix = "write_uncertain:" if cli_submitted["flag"] else ""
-                    cli_ok, cli_url, cli_err = False, "", f"{prefix}官方 CLI 发布异常: {exc!r}"
-
-                if cli_ok:
-                    self._set_publish_stage(task_id, "")
-                    return await self._finish_publish(
-                        task_id, True, cli_url, "", platform="douyin")
-
-                # 仅在「混合模式 + 尚未提交 publish 请求 + 明确非不确定错误 + 具备浏览器登录态」时回退浏览器
-                can_fallback_browser = (
-                    dy_access.browser_fallback
-                    and not cli_submitted["flag"]
-                    and not str(cli_err or "").startswith("write_uncertain:")
-                    and bool(state)
-                    and identity is not None
-                )
-                if not can_fallback_browser:
-                    self._set_publish_stage(task_id, "")
-                    return await self._finish_publish(
-                        task_id, False, "", cli_err or "抖音官方 CLI 发布失败",
-                        platform="douyin")
-                environment_error = self._native_write_environment_error(acc)
-                if environment_error:
-                    return await self._finish_publish(task_id, False, "", environment_error, platform="douyin")
-                log.info(
-                    "抖音发布任务 #%s 官方 CLI 未提交前失败(%s)，混合模式自动回退创作中心浏览器",
-                    task_id, str(cli_err)[:160],
-                )
-                self._set_publish_stage(task_id, "官方 CLI 不可用，正在切换创作中心浏览器发布…")
-
             # 抖音浏览器发布:登录态在该账号持久 profile 里
             if not state:
                 return await self._finish_publish(
                     task_id, False, "",
-                    "该账号未完成抖音「创作者登录」,请先在账号页点「创作者登录」（或配置并授权抖音官方 CLI）",
+                    "该账号未完成抖音「创作者登录」,请先在账号页点「创作者登录」",
                     platform="douyin")
             return await self._run_browser_publish(
                 task_id, "douyin", publish_douyin,
