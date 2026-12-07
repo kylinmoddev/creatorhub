@@ -28,11 +28,14 @@ def youtube_visibility(options: Mapping, visibility: str | None, default: str = 
     return validate_visibility("youtube", default if selected is None else selected)
 
 
-def facebook_visibility(visibility: str, options: Mapping) -> str:
-    requested = options.get("privacy") or visibility
-    if requested in ("only_me", "self"):
-        requested = "private"
-    selected = validate_visibility("facebook", requested)
+def facebook_visibility(visibility: str | None, options: Mapping, default: str = "public") -> str:
+    audience = options.get("privacy")
+    if audience in ("only_me", "self"):
+        audience = "private"
+    if visibility is not None and audience is not None and visibility != audience:
+        raise ValueError("Facebook 可见范围与扩展参数冲突，请确认最终发布权限")
+    selected = visibility if visibility is not None else audience
+    selected = validate_visibility("facebook", default if selected is None else selected)
     if selected != "public" and (
             options.get("target_type", "profile") != "profile"
             or options.get("group_url") or options.get("page_id")):

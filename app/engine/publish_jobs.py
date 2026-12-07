@@ -588,12 +588,15 @@ class PublishJobMixin:
             fb_options = _loads(getattr(t, "fb_options_json", "{}") or "{}")
             yt_options = _loads(getattr(t, "yt_options_json", "{}") or "{}")
             try:
+                # Older rows stored public as a default even when their platform
+                # options explicitly restricted the audience.
+                stored_visibility = None if visibility == "public" else visibility
                 if platform == "youtube":
                     visibility = youtube_visibility(
-                        yt_options if isinstance(yt_options, dict) else {}, None, visibility)
+                        yt_options if isinstance(yt_options, dict) else {}, stored_visibility)
                 elif platform == "facebook":
                     visibility = facebook_visibility(
-                        visibility, fb_options if isinstance(fb_options, dict) else {})
+                        stored_visibility, fb_options if isinstance(fb_options, dict) else {})
                 else:
                     visibility = validate_visibility(platform, visibility)
             except ValueError as exc:

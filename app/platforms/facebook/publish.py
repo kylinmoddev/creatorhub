@@ -819,7 +819,7 @@ async def publish_facebook(
     files: Sequence[str],
     *,
     topics: str = "",
-    visibility: str = "public",
+    visibility: str | None = None,
     allow_comment: bool = True,
     cover_path: str = "",
     save_as_draft: bool = False,

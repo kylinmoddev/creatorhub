@@ -48,8 +48,12 @@ def _recipient_key(subscription: WebhookSubscription) -> str:
     return f"{subscription.id}:{subscription.created_at.isoformat()}:{destination}"
 
 
-def _snapshot_subscriptions(session, event_type: str) -> dict[int, str]:
-    rows = session.exec(select(WebhookSubscription).where(WebhookSubscription.enabled == True))
+def _snapshot_subscriptions(session, event_type: str, *, unchanged_since: datetime | None = None) -> dict[int, str]:
+    statement = select(WebhookSubscription).where(WebhookSubscription.enabled == True)
+    if unchanged_since is not None:
+        statement = statement.where(WebhookSubscription.created_at <= unchanged_since,
+                                    WebhookSubscription.updated_at <= unchanged_since)
+    rows = session.exec(statement)
     return {row.id: _recipient_key(row) for row in rows if _subscribed(row, event_type)}
 
 
@@ -88,7 +92,8 @@ async def _deliver_event(event_id: int) -> dict:
             return {"ok": False, "event_id": event_id, "status": "uncertain",
                     "error": event.last_error}
         if not event.target_subscriptions_json:
-            event.target_subscriptions_json = json.dumps(_snapshot_subscriptions(session, event.event_type))
+            event.target_subscriptions_json = json.dumps(_snapshot_subscriptions(
+                session, event.event_type, unchanged_since=event.created_at))
         try:
             recipients = json.loads(event.target_subscriptions_json)
             if not isinstance(recipients, dict) or any(

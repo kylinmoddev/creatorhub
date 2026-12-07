@@ -110,6 +110,31 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
         self.assertEqual(edited.json()["visibility"], "private")
         self.assertEqual(edited.json()["yt_options"]["visibility"], "private")
 
+    async def test_facebook_conflict_is_rejected_by_create_edit_and_batch(self):
+        aid = self.account("facebook")
+        draft = {"account_id": aid, "save_as_draft": True, "title": "fixture"}
+        conflict = {"visibility": "private", "fb_options": {"privacy": "public"}}
+        single = await self.client.post("/api/publish", json={**draft, **conflict})
+        self.assertEqual(single.status_code, 422, single.text)
+        batch = await self.client.post("/api/matrix/publish-batch", json={
+            "account_ids": [aid], "save_as_draft": True, "title": "fixture",
+            "platform_overrides": {"facebook": conflict}})
+        self.assertEqual(batch.status_code, 422, batch.text)
+        with db.get_session() as session:
+            self.assertEqual(session.exec(select(PublishTask)).all(), [])
+        created = await self.client.post("/api/publish", json={
+            **draft, "visibility": "private", "fb_options": {"privacy": "only_me"}})
+        self.assertEqual(created.status_code, 200, created.text)
+        tid = created.json()["id"]
+        edit = await self.client.put(f"/api/publish/{tid}", json={**conflict, "keep_draft": True})
+        self.assertEqual(edit.status_code, 422, edit.text)
+        with db.get_session() as session:
+            self.assertEqual(session.get(PublishTask, tid).visibility, "private")
+        options_only = await self.client.put(f"/api/publish/{tid}", json={
+            "keep_draft": True, "fb_options": {"privacy": "friends"}})
+        self.assertEqual(options_only.status_code, 200, options_only.text)
+        self.assertEqual(options_only.json()["visibility"], "friends")
+
     async def test_scheduled_claim_uses_new_time(self):
         account = self.account("youtube")
         task = self.add(PublishTask(platform="youtube", account_id=account))
@@ -542,6 +567,19 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
         self.assertEqual([row["aweme_id"] for row in parts], ["own", "monitor", "collection"])
         self.assertEqual(parts[1]["transcript_status"], "done")
 
+    async def test_monitor_pages_filter_legacy_negative_likes_before_count_and_limit(self):
+        stamp = datetime(2026, 1, 1)
+        for i, likes in enumerate((0, 3, -1)):
+            self.add(ContentRecord(target_id=1, aweme_id=str(i), like_count=likes,
+                                   created_at=stamp + timedelta(seconds=i)))
+        for page, expected in ((1, "1"), (2, "0"), (3, "0")):
+            result = await self.client.get("/api/matrix/media-hub", params={
+                "source_kind": "monitor", "page_size": 1, "page": page})
+            body = result.json()
+            self.assertEqual(body["source_counts"]["monitor"], 3)
+            self.assertEqual((body["total"], body["pages"]), (2, 2))
+            self.assertEqual([item["aweme_id"] for item in body["items"]], [expected])
+
     async def test_gallery_filters_combine_with_latest_transcript_and_preserve_counts(self):
         created = datetime(2026, 1, 1)
         included = self.add(ContentRecord(target_id=1, aweme_id="fixture", media_type="video",
@@ -574,6 +612,25 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
         self.assertEqual(report["publish_oldest_due_seconds"], 600)
         self.assertEqual(report["publish_uncertain"], 1)
         self.assertEqual(report["publish_failed"], 1)
+
+    async def test_legacy_pending_webhook_excludes_new_and_retargeted_subscriptions(self):
+        before, event_time, after = (datetime(2026, 1, day) for day in (1, 2, 3))
+        for name, created, updated in (("original", before, before), ("new", after, after),
+                                        ("retargeted", before, after)):
+            self.add(WebhookSubscription(url=f"https://hooks.example.test/{name}", event_types='["*"]',
+                                         created_at=created, updated_at=updated))
+        event_id = self.add(WebhookEvent(event_type="fixture", created_at=event_time))
+        seen = []
+
+        def respond(request):
+            seen.append(request.url.path)
+            return httpx.Response(200)
+
+        client = httpx.AsyncClient
+        with patch("httpx.AsyncClient", side_effect=lambda **kw: client(
+                transport=httpx.MockTransport(respond), **kw)):
+            self.assertEqual((await dispatch_event(event_id))["status"], "delivered")
+        self.assertEqual(seen, ["/original"])
 
     async def test_webhook_retries_only_subscribers_without_receipts(self):
         for name in ("first", "retry"):

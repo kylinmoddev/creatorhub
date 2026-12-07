@@ -328,9 +328,9 @@ def _set_youtube_visibility(options: dict, visibility: str | None, default: str 
     return selected
 
 
-def _set_facebook_visibility(options: dict, visibility: str) -> str:
+def _set_facebook_visibility(options: dict, visibility: str | None, default: str = "public") -> str:
     try:
-        selected = facebook_visibility(visibility, options)
+        selected = facebook_visibility(visibility, options, default)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     options["privacy"] = selected
@@ -470,7 +470,8 @@ async def add_publish(body: PublishIn, request: Request = None):
                 vis = _set_youtube_visibility(
                     yt_opts, body.visibility if "visibility" in body.model_fields_set else None)
             elif acc.platform == "facebook":
-                vis = _set_facebook_visibility(fb_opts, body.visibility)
+                vis = _set_facebook_visibility(
+                    fb_opts, body.visibility if "visibility" in body.model_fields_set else None)
             else:
                 vis = _validate_publish_visibility(acc.platform, body.visibility)
             title_cap = _publish_title_cap(acc.platform)
@@ -582,7 +583,7 @@ async def update_publish(tid: int, body: PublishUpdate):
                 fb_opts = {}
             if body.visibility is not None and body.fb_options is None:
                 fb_opts.pop("privacy", None)
-            t.visibility = _set_facebook_visibility(fb_opts, t.visibility)
+            t.visibility = _set_facebook_visibility(fb_opts, body.visibility, t.visibility)
             t.fb_options_json = json.dumps(fb_opts, ensure_ascii=False)
         if "cover_path" in body.model_fields_set:
             new_cover = _validate_cover_path(body.cover_path)

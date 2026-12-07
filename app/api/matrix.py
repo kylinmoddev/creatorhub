@@ -1669,8 +1669,7 @@ def list_media_hub(
                 m_stmt = m_stmt.where(ContentRecord.download_status == "done", ContentRecord.local_path != "")
             if m_type in {"video", "images"}:
                 m_stmt = m_stmt.where(ContentRecord.media_type == m_type)
-            if min_likes:
-                m_stmt = m_stmt.where(ContentRecord.like_count >= min_likes)
+            m_stmt = m_stmt.where(func.coalesce(ContentRecord.like_count, 0) >= min_likes)
             paged_total = row_count(m_stmt)
             page = min(page, max(1, (paged_total + page_size - 1) // page_size))
             captured = ContentRecord.created_at.desc()
@@ -2649,7 +2648,8 @@ def _create_matrix_batch_publish(session, body: MatrixBatchPublishIn) -> dict:
                 requested = ov.visibility if ov and "visibility" in ov.model_fields_set else None
                 eff_vis = _set_youtube_visibility(yt_opts, requested)
             elif acc.platform == "facebook":
-                eff_vis = _set_facebook_visibility(fb_opts, ov.visibility if ov else "public")
+                requested = ov.visibility if ov and "visibility" in ov.model_fields_set else None
+                eff_vis = _set_facebook_visibility(fb_opts, requested)
             else:
                 eff_vis = _validate_publish_visibility(acc.platform, ov.visibility if ov else "public")
             eff_cover = _resolve_task_cover_path(acc.platform, raw_cover, bili_opts, yt_opts)
