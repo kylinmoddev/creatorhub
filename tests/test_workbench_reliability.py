@@ -36,12 +36,89 @@ from app.platforms.douyin import open_cli
 from app.services.content_cleanup import clean_content_media
 from app.processes import lock_file
 from app.transcript.config import TranscriptSettings, resolve_runtime_asr
+from app.transcript.pipeline import enqueue_batch_extract
 from creatorhub import verify_venv_python
 from desktop.launcher import snapshot
 from preview.build_preview import build, build_demo_exports
 
 
 class WorkbenchTests(IsolatedAsyncioTestCase):
+    async def test_overlapping_batches_share_identical_work_and_serialize_new_instructions(self):
+        tid = self.add(ContentTranscript(source_kind="local", source_id=1, status="queued"))
+        refs = [{"source_kind": "local", "source_id": tid}]
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = []
+        async def execute(record_id, *, custom_instruction, **kwargs):
+            calls.append((record_id, custom_instruction))
+            entered.set()
+            await release.wait()
+            return Mock(status="done")
+        def start(instruction):
+            job = enqueue_batch_extract(refs, custom_instruction=instruction)["batch"]["id"]
+            return job, runtime._transcript_tasks[f"transcript_batch:{job}"]
+        with patch("app.transcript.pipeline.resolve_source_context", return_value=Mock(media_type="video")), patch(
+                "app.transcript.pipeline.resolve_runtime_asr", return_value={"mode": "subtitle_only"}), patch(
+                "app.transcript.pipeline._execute_transcript_job", side_effect=execute):
+            jobs = [start("first")]
+            await asyncio.wait_for(entered.wait(), 3)
+            jobs.extend([start("first"), start("second")])
+            await asyncio.sleep(0)
+            try:
+                self.assertEqual(calls, [(tid, "first")])
+            finally:
+                release.set()
+                await asyncio.wait_for(asyncio.gather(*(worker for _, worker in jobs)), 5)
+        self.assertEqual(calls, [(tid, "first"), (tid, "second")])
+        with db.get_session() as session:
+            self.assertTrue(all(session.get(TranscriptBatchJob, job).done_count == 1 for job, _ in jobs))
+
+    async def test_source_failure_finishes_child_and_new_batch_can_retry(self):
+        tid = self.add(ContentTranscript(source_kind="local", source_id=1, status="queued"))
+        refs = [{"source_kind": "local", "source_id": tid}]
+        with patch("app.transcript.pipeline.resolve_runtime_asr", return_value={"mode": "subtitle_only"}):
+            with patch("app.transcript.pipeline.resolve_source_context", side_effect=ValueError("media unavailable")):
+                job = enqueue_batch_extract(refs)["batch"]["id"]
+                await runtime._transcript_tasks[f"transcript_batch:{job}"]
+            with db.get_session() as session:
+                self.assertEqual(session.get(TranscriptBatchJob, job).failed_count, 1)
+                row = session.get(ContentTranscript, tid)
+                self.assertEqual(row.status, "failed")
+                self.assertIn("media unavailable", row.error)
+            with patch("app.transcript.pipeline.resolve_source_context", return_value=Mock(media_type="video")), patch(
+                    "app.transcript.pipeline._execute_transcript_job", new=AsyncMock(return_value=Mock(status="done"))) as retry:
+                job = enqueue_batch_extract(refs)["batch"]["id"]
+                await runtime._transcript_tasks[f"transcript_batch:{job}"]
+                retry.assert_awaited_once()
+
+    async def test_invalid_webhook_receipts_never_send(self):
+        self.add(WebhookSubscription(url="https://fixture.invalid", event_types='["*"]'))
+        for saved in ("{invalid", "[]", '["unknown"]'):
+            event = emit_event("fixture", {})
+            with db.get_session() as session:
+                row = session.get(WebhookEvent, event)
+                row.delivered_count = 1
+                row.delivered_subscriptions_json = saved
+                row.status = "partial"
+                session.add(row)
+                session.commit()
+            with patch("httpx.AsyncClient") as client:
+                self.assertEqual((await dispatch_event(event))["status"], "uncertain")
+                client.assert_not_called()
+
+    async def test_gallery_search_page_matches_unicode_and_literal_punctuation(self):
+        aid = self.add(DouyinAccount(platform="douyin", nickname="张 Élodie"))
+        self.add(AccountWork(account_id=aid, platform="douyin", item_id="001", desc="旅行"))
+        for i in range(3):
+            self.add(ContentRecord(target_id=7, aweme_id=str(i), desc="旅行%_ ÉLODIE"))
+        for query, total in (("éLoDie", 4), ("旅行%_", 3), ("监控 #7", 3), ("张 é", 1), ("unmatched", 0)):
+            for page in (1, 3):
+                res = await self.client.get("/api/matrix/media-hub", params={
+                    "q": query, "page_size": 1, "page": page})
+                body = res.json()
+                self.assertEqual(body["total"], total, res.text)
+                self.assertEqual(len(body["items"]), int(bool(total)))
+                self.assertEqual(body["source_counts"]["monitor"], 3)
+
     async def asyncSetUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)

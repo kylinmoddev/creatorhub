@@ -79,10 +79,18 @@ async def _deliver_event(event_id: int) -> dict:
                     "subscriptions": event.delivered_count, "delivered": event.delivered_count,
                     "errors": []}
         try:
-            saved = json.loads(event.delivered_subscriptions_json or "[]")
+            saved = json.loads(event.delivered_subscriptions_json)
+            if not isinstance(saved, list) or any(not isinstance(key, str) for key in saved):
+                raise ValueError("invalid delivery receipts")
+            receipts = set(saved)
+            if len(receipts) != len(saved) or len(receipts) != event.delivered_count:
+                raise ValueError("inconsistent delivery count")
         except (TypeError, ValueError):
-            saved = []
-        receipts = {value for value in saved if isinstance(value, str)} if isinstance(saved, list) else set()
+            event.status = "uncertain"
+            event.last_error = "投递回执损坏或与成功计数不符，请人工核对"
+            session.add(event)
+            session.commit()
+            return {"ok": False, "event_id": event_id, "status": event.status, "error": event.last_error}
         if event.status == "uncertain" or (not event.target_subscriptions_json and
                 (event.delivered_count or receipts)):
             event.status = "uncertain"
@@ -99,6 +107,8 @@ async def _deliver_event(event_id: int) -> dict:
             if not isinstance(recipients, dict) or any(
                     not key.isdecimal() or not isinstance(value, str) for key, value in recipients.items()):
                 raise ValueError("invalid recipients")
+            if not receipts.issubset(recipients.values()):
+                raise ValueError("unknown delivery receipt")
         except (TypeError, ValueError):
             event.status = "uncertain"
             event.last_error = "事件收件方记录无效，请人工核对"
@@ -161,6 +171,7 @@ async def _deliver_event(event_id: int) -> dict:
                 if row is None:
                     return {"ok": False, "error": "事件已被删除"}
                 row.delivered_subscriptions_json = json.dumps(sorted(receipts))
+                row.delivered_count = len(receipts)
                 session.add(row)
                 session.commit()
 

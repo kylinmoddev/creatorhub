@@ -168,6 +168,12 @@ def init_db(db_path: str):
 
     @event.listens_for(_engine, "connect")
     def _configure_sqlite(dbapi_connection, _connection_record):
+        dbapi_connection.create_function(
+            "gallery_matches", -1,
+            lambda query, *fields: query in " ".join(str(field) for field in fields).lower(),
+            deterministic=True,
+        )
+        dbapi_connection.create_function("gallery_strip", 1, lambda value: (value or "").strip(), deterministic=True)
         cursor = dbapi_connection.cursor()
         try:
             cursor.execute("PRAGMA busy_timeout=10000")

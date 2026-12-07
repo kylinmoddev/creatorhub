@@ -18,7 +18,8 @@ from sqlmodel import select
 from app import runtime as app_runtime
 from app.agent.privacy import redact
 from app.db import get_session
-from app.models import ContentTranscript, TranscriptBatchJob
+from app.models import (AccountWork, ContentRecord, ContentTranscript, KeywordCollectionContent,
+                        ShareDownloadRecord, TranscriptBatchJob)
 from app.progress_hub import progress_hub, run_in_io_pool, run_in_media_pool
 from app.scheduling import utc_iso
 
@@ -1035,7 +1036,9 @@ def enqueue_extract(
             .order_by(ContentTranscript.id.desc())
         ).first()
 
-        if existing and existing.status in ACTIVE_TRANSCRIPT_STATUSES:
+        if existing and existing.status in ACTIVE_TRANSCRIPT_STATUSES and (
+                f"transcript:{existing.id}" in app_runtime._transcript_tasks
+                or (kind, source_id) in _batch_items):
             return {"queued": True, "already_running": True, "transcript": serialize_transcript(existing)}
 
         now = datetime.utcnow()
@@ -1343,6 +1346,62 @@ def enqueue_batch_extract(
         channel_id=channel_id, model_override=model_override, custom_instruction=custom_instruction)
 
 
+# One application process owns the database and runs all batch workers on one event loop.
+_batch_items: dict[tuple[str, int], tuple[tuple, asyncio.Future]] = {}
+
+
+def _record_item_failure(key, error):
+    kind, source_id = key
+    with get_session() as session:
+        row = session.exec(select(ContentTranscript).where(
+            ContentTranscript.source_kind == kind, ContentTranscript.source_id == source_id
+        ).order_by(ContentTranscript.id.desc())).first()
+        if row is None:
+            model = {"monitor": ContentRecord, "collection": KeywordCollectionContent,
+                     "own": AccountWork, "share": ShareDownloadRecord}.get(kind)
+            source = session.get(model, source_id) if model else None
+            if not source:
+                return
+            row = ContentTranscript(source_kind=kind, source_id=source_id, platform=source.platform,
+                                    title=(getattr(source, "desc", "") or getattr(source, "title", "")),
+                                    item_key=(getattr(source, "aweme_id", "") or getattr(source, "item_id", "")))
+        elif row.status not in ACTIVE_TRANSCRIPT_STATUSES:
+            return
+        row.status = "failed"
+        row.error = error
+        row.finished_at = row.updated_at = datetime.utcnow()
+        session.add(row)
+        session.commit()
+        _emit_transcript_sse(row)
+
+
+async def _join_batch_item(key, options, cancel, execute):
+    different_request = False
+    while key in _batch_items:
+        active_options, future = _batch_items[key]
+        result = await asyncio.shield(future)
+        if active_options == options:
+            return result
+        different_request = True
+    if cancel.is_set():
+        return "canceled", ""
+    future = asyncio.get_running_loop().create_future()
+    _batch_items[key] = (options, future)
+    result = ("failed", "提取中断")
+    try:
+        result = await execute(different_request)
+    except Exception as exc:
+        result = ("failed", str(redact(str(exc)))[:480] or "提取失败")
+    finally:
+        try:
+            if result[0] == "failed":
+                _record_item_failure(key, result[1])
+        finally:
+            future.set_result(result)
+            del _batch_items[key]
+    return result
+
+
 def start_transcript_batch(
     job_dict: dict,
     cleaned_refs: list[dict],
@@ -1380,6 +1439,104 @@ def start_transcript_batch(
     )
     progress_hub.register_cancel(batch_key, lambda: cancel_batch_job(batch_id))
 
+    request_options = (eff_preset, custom_instruction, force_asr, include_comments, channel_id, model_override)
+
+    async def process_item(sk, sid, asr_ready_batch, different_request):
+        # 先准备或复用 ContentTranscript 记录
+        ctx = await run_in_media_pool(resolve_source_context, sk, sid, include_comments=False)
+        with get_session() as s:
+            existing = s.exec(
+                select(ContentTranscript)
+                .where(ContentTranscript.source_kind == sk, ContentTranscript.source_id == sid)
+                .order_by(ContentTranscript.id.desc())
+            ).first()
+            has_real_content = bool(
+                existing
+                and (
+                    (existing.raw_transcript or "").strip()
+                    or (existing.visual_ocr_text or "").strip()
+                    or (existing.polished_text or "").strip()
+                )
+            )
+            # 若是视频且历史仅通过视觉抽帧/标题兜底，现在已配置有效 ASR，则不跳过而是升级为完整语音转写
+            needs_asr_upgrade = bool(
+                existing
+                and ctx.media_type == "video"
+                and asr_ready_batch
+                and not (existing.raw_transcript or "").strip()
+            )
+            if (
+                existing
+                and existing.status == "done"
+                and existing.analysis_preset == eff_preset
+                and has_real_content
+                and not needs_asr_upgrade
+                and not force_asr
+                and not different_request
+                and not custom_instruction
+                and not model_override
+                and not channel_id
+            ):
+                return "skipped", ""
+
+            if existing:
+                t_rec = existing
+                re_fast = bool(
+                    ((t_rec.raw_transcript or "").strip() or (
+                        (t_rec.visual_ocr_text or "").strip() and not needs_asr_upgrade
+                    ))
+                    and not force_asr
+                )
+                t_rec.analysis_preset = eff_preset
+                t_rec.status = "queued"
+                t_rec.error = ""
+                t_rec.updated_at = datetime.utcnow()
+                s.add(t_rec)
+                s.commit()
+                s.refresh(t_rec)
+            else:
+                re_fast = False
+                t_rec = ContentTranscript(
+                    source_kind=sk,
+                    source_id=sid,
+                    platform=ctx.platform,
+                    item_key=ctx.item_key,
+                    title=ctx.title,
+                    author_name=ctx.author_name,
+                    local_media_path=str(ctx.local_files[0]) if ctx.local_files else "",
+                    media_paths_json=json.dumps([str(p) for p in ctx.local_files], ensure_ascii=False),
+                    media_type=ctx.media_type,
+                    duration_seconds=ctx.duration_seconds,
+                    analysis_preset=eff_preset,
+                    status="queued",
+                )
+                s.add(t_rec)
+                s.commit()
+                s.refresh(t_rec)
+            tid = int(t_rec.id)
+
+        item_cancel = threading.Event()
+        _cancel_events[tid] = item_cancel
+        try:
+            res_rec = await _execute_transcript_job(
+                tid,
+                preset_id=eff_preset,
+                force_asr=force_asr,
+                include_comments=include_comments,
+                channel_id=channel_id,
+                model_override=model_override,
+                custom_instruction=custom_instruction,
+                reanalyze_only=re_fast,
+                cancel_event=item_cancel,
+            )
+            if res_rec and res_rec.status == "done":
+                return "done", ""
+            return "failed", str(getattr(res_rec, "error", "") or "提取失败")
+        finally:
+            if _cancel_events.get(tid) is item_cancel:
+                _cancel_events.pop(tid, None)
+
+
     async def _batch_runner() -> None:
         done_cnt = 0
         fail_cnt = 0
@@ -1416,116 +1573,19 @@ def start_transcript_batch(
                     unit="items",
                 )
 
-                # 先准备或复用 ContentTranscript 记录
-                try:
-                    ctx = await run_in_media_pool(resolve_source_context, sk, sid, include_comments=False)
-                except Exception as ctx_exc:
+                outcome, error = await _join_batch_item(
+                    (sk, sid), request_options, batch_cancel,
+                    lambda different: process_item(sk, sid, asr_ready_batch, different))
+                if outcome == "canceled":
+                    break
+                if outcome == "done":
+                    done_cnt += 1
+                elif outcome == "skipped":
+                    skip_cnt += 1
+                else:
                     fail_cnt += 1
                     if len(fail_reasons) < 5:
-                        fail_reasons.append(f"{sk}:{sid} {str(ctx_exc)[:80]}")
-                    continue
-
-                with get_session() as s:
-                    existing = s.exec(
-                        select(ContentTranscript)
-                        .where(ContentTranscript.source_kind == sk, ContentTranscript.source_id == sid)
-                        .order_by(ContentTranscript.id.desc())
-                    ).first()
-                    has_real_content = bool(
-                        existing
-                        and (
-                            (existing.raw_transcript or "").strip()
-                            or (existing.visual_ocr_text or "").strip()
-                            or (existing.polished_text or "").strip()
-                        )
-                    )
-                    # 若是视频且历史仅通过视觉抽帧/标题兜底，现在已配置有效 ASR，则不跳过而是升级为完整语音转写
-                    needs_asr_upgrade = bool(
-                        existing
-                        and ctx.media_type == "video"
-                        and asr_ready_batch
-                        and not (existing.raw_transcript or "").strip()
-                    )
-                    if (
-                        existing
-                        and existing.status == "done"
-                        and existing.analysis_preset == eff_preset
-                        and has_real_content
-                        and not needs_asr_upgrade
-                        and not force_asr
-                        and not custom_instruction
-                    ):
-                        skip_cnt += 1
-                        jb = s.get(TranscriptBatchJob, batch_id)
-                        if jb:
-                            jb.skipped_count = skip_cnt
-                            s.add(jb)
-                            s.commit()
-                        continue
-
-                    if existing:
-                        t_rec = existing
-                        re_fast = bool(
-                            ((t_rec.raw_transcript or "").strip() or (
-                                (t_rec.visual_ocr_text or "").strip() and not needs_asr_upgrade
-                            ))
-                            and not force_asr
-                        )
-                        t_rec.analysis_preset = eff_preset
-                        t_rec.status = "queued"
-                        t_rec.error = ""
-                        t_rec.updated_at = datetime.utcnow()
-                        s.add(t_rec)
-                        s.commit()
-                        s.refresh(t_rec)
-                    else:
-                        re_fast = False
-                        t_rec = ContentTranscript(
-                            source_kind=sk,
-                            source_id=sid,
-                            platform=ctx.platform,
-                            item_key=ctx.item_key,
-                            title=ctx.title,
-                            author_name=ctx.author_name,
-                            local_media_path=str(ctx.local_files[0]) if ctx.local_files else "",
-                            media_paths_json=json.dumps([str(p) for p in ctx.local_files], ensure_ascii=False),
-                            media_type=ctx.media_type,
-                            duration_seconds=ctx.duration_seconds,
-                            analysis_preset=eff_preset,
-                            status="queued",
-                        )
-                        s.add(t_rec)
-                        s.commit()
-                        s.refresh(t_rec)
-                    tid = int(t_rec.id)
-
-                item_cancel = threading.Event()
-                _cancel_events[tid] = item_cancel
-                try:
-                    res_rec = await _execute_transcript_job(
-                        tid,
-                        preset_id=eff_preset,
-                        force_asr=force_asr,
-                        include_comments=include_comments,
-                        channel_id=channel_id,
-                        model_override=model_override,
-                        custom_instruction=custom_instruction,
-                        reanalyze_only=re_fast,
-                        cancel_event=item_cancel,
-                    )
-                    if res_rec and res_rec.status == "done":
-                        done_cnt += 1
-                    else:
-                        fail_cnt += 1
-                        if len(fail_reasons) < 5:
-                            err_txt = (res_rec.error if res_rec else "") or "未知错误"
-                            item_lbl = (ctx.title or f"{sk}:{sid}").splitlines()[0][:24]
-                            fail_reasons.append(f"《{item_lbl}》{err_txt[:90]}")
-                except Exception as item_exc:
-                    fail_cnt += 1
-                    if len(fail_reasons) < 5:
-                        item_lbl = (ctx.title or f"{sk}:{sid}").splitlines()[0][:24]
-                        fail_reasons.append(f"《{item_lbl}》{str(item_exc)[:90]}")
+                        fail_reasons.append(f"{sk}:{sid} {error[:90]}")
 
                 with get_session() as s:
                     jb = s.get(TranscriptBatchJob, batch_id)
@@ -1583,7 +1643,7 @@ def start_transcript_batch(
                     failed.finished_at = datetime.utcnow()
                     session.add(failed)
                 for ref in cleaned_refs:
-                    if ref["source_kind"] != "local":
+                    if ref["source_kind"] != "local" or ("local", ref["source_id"]) in _batch_items:
                         continue
                     record = session.get(ContentTranscript, ref["source_id"])
                     if record and record.source_kind == "local" and record.status == "queued":

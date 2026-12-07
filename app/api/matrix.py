@@ -12,7 +12,7 @@ import uuid
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field as PydanticField
-from sqlalchemy import func, tuple_
+from sqlalchemy import String, case, cast, func, literal, tuple_
 from sqlmodel import select
 
 from app import runtime as app_runtime
@@ -1571,7 +1571,7 @@ def list_media_hub(
     unified: list[dict[str, Any]] = []
     source_counts = {"monitor": 0, "collection": 0, "own": 0, "share": 0, "local": 0, "remix": 0}
     paged_total = None
-    windowed = src == "all" and sort == "latest" and not query_text
+    windowed = (sort == "latest" and src == "all") or bool(query_text)
     omitted = {}
     common_order = {
         "monitor": (ContentRecord, ContentRecord.created_at, ContentRecord.like_count),
@@ -1592,6 +1592,27 @@ def list_media_hub(
             if windowed and kind in common_order:
                 source_counts[kind] = row_count(statement)
                 model, captured, likes = common_order[kind]
+                if query_text:
+                    if kind == "monitor":
+                        m = MonitorTarget
+                        statement = statement.outerjoin(m, m.id == model.target_id)
+                        base = case((m.target_kind == "keyword", literal("#") + m.keyword),
+                                    else_=func.coalesce(func.nullif(m.nickname, ""), func.substr(m.sec_uid, 1, 12), ""))
+                        label = case((m.id.is_(None), literal("监控 #") + cast(model.target_id, String)),
+                                     (m.alias != "", m.alias + " · " + base), else_=base)
+                        fields = (model.desc, model.aweme_id, label, func.coalesce(m.group_name, ""))
+                    elif kind == "own":
+                        acc = DouyinAccount
+                        statement = statement.outerjoin(acc, acc.id == model.account_id)
+                        label = func.coalesce(func.nullif(func.gallery_strip(acc.alias), ""),
+                                              func.nullif(func.gallery_strip(acc.nickname), ""),
+                                              literal("账号 #") + cast(model.account_id, String))
+                        fields = (model.desc, model.item_id, label)
+                    elif kind == "collection":
+                        fields = (model.desc, model.aweme_id, model.author_name, model.keyword)
+                    else:
+                        fields = (model.title, model.author, model.item_id)
+                    statement = statement.where(func.gallery_matches(query_text, *fields))
                 if (kind == "own" and local_only) or (kind == "share" and min_likes):
                     return ()
                 if local_only:
@@ -1611,10 +1632,17 @@ def list_media_hub(
                     ).order_by(ContentTranscript.id.desc()).limit(1).scalar_subquery()
                     statement = statement.where(latest_status == "done")
                 order = [captured.desc()]
+                visible_likes = func.coalesce(likes, 0) if likes is not None else literal(0)
                 if likes is not None:
-                    visible_likes = func.coalesce(likes, 0)
                     statement = statement.where(visible_likes >= min_likes)
                     order.append(visible_likes.desc())
+                if sort == "likes_desc":
+                    order = [visible_likes.desc(), captured.desc()]
+                elif sort == "comments_desc":
+                    comments = literal(0) if kind == "share" else func.coalesce(model.comment_count, 0)
+                    order = [comments.desc(), visible_likes.desc()]
+                elif sort == "publish_desc" and kind != "share":
+                    order = [func.coalesce(model.create_time, 0).desc(), captured.desc()]
                 order.append(model.id.asc())
                 visible = row_count(statement)
                 limit = min(page * page_size, visible)
