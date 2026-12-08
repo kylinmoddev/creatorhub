@@ -142,6 +142,9 @@ def _build_files(destination: Path) -> None:
     shutil.copy2(SOURCE / "app.js", destination / "app.js")
     shutil.copy2(PREVIEW / "demo-api.js", destination / "demo-api.js")
     build_demo_exports(destination / "exports")
+    announcements_file = ROOT / "app" / "announcements.json"
+    if announcements_file.is_file():
+        shutil.copy2(announcements_file, destination / "announcements.json")
     build_guide(destination / "guide")
     (destination / ".nojekyll").write_text("", encoding="utf-8")
     (destination / ".creatorhub-preview").write_text("CreatorHub static preview\n", encoding="utf-8")
