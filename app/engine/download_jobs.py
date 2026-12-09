@@ -91,10 +91,25 @@ class MediaDownloadMixin:
             log.warning("通知发送失败: %s", e)
 
     @staticmethod
-    def _publish_download_progress(record_id: int, aweme, data: dict) -> None:
+    def _publish_download_progress(
+        record_id: int,
+        aweme,
+        data: dict,
+        *,
+        target_id: int | None = None,
+    ) -> None:
         dl = int(data.get("downloaded_bytes") or 0)
         tot = int(data.get("total_bytes") or 0)
-        pct = round(min(99.5, (dl * 100.0) / tot), 1) if tot > 0 else None
+        raw_pct = data.get("percent")
+        if raw_pct is not None:
+            pct = round(max(0.0, min(99.5, float(raw_pct))), 1)
+        elif tot > 0:
+            pct = round(min(99.5, (dl * 100.0) / tot), 1)
+        else:
+            pct = None
+        extra: dict[str, object] = {"record_id": record_id}
+        if target_id is not None:
+            extra["target_id"] = target_id
         progress_hub.upsert(
             f"download:content:{record_id}",
             category="monitor_download",
@@ -104,75 +119,349 @@ class MediaDownloadMixin:
             status="running",
             phase=str(data.get("phase") or "downloading"),
             phase_label=str(data.get("phase_label") or "正在下载媒体"),
-            determinate=tot > 0,
+            determinate=bool(pct is not None),
             percent=pct,
             current=dl,
             total=tot,
             unit="bytes",
             speed_bps=data.get("speed_bps"),
             eta_seconds=data.get("eta_seconds"),
-            extra={"record_id": record_id},
+            extra=extra,
         )
 
+    def _settle_interrupted_target_downloads(self, target_id: int) -> int:
+        """扫描异常中止时，回收该目标下未由独立手动队列接管的 pending/downloading 下载记录。"""
+        inflight: set[int] = self.__dict__.setdefault("_manual_dl_inflight", set())
+        task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_content_download_tasks", {})
+        settled_ids: list[int] = []
+        with get_session() as s:
+            rows = s.exec(
+                select(ContentRecord)
+                .where(ContentRecord.target_id == target_id)
+                .where(ContentRecord.download_status.in_(("pending", "downloading")))
+            ).all()
+            for rec in rows:
+                rid = rec.id
+                if rid is None:
+                    continue
+                if rid in inflight:
+                    continue
+                live = task_map.get(rid)
+                if live is not None and not live.done():
+                    continue
+                rec.download_status = "skipped"
+                rec.next_retry_at = None
+                s.add(rec)
+                settled_ids.append(rid)
+            if settled_ids:
+                s.commit()
+        for rid in settled_ids:
+            progress_hub.unregister_cancel(f"download:content:{rid}")
+            progress_hub.remove(f"download:content:{rid}")
+        return len(settled_ids)
+
+    async def cancel_content_download(
+        self,
+        record_id: int,
+        *,
+        clear_error: bool = True,
+        timeout: float = 1.5,
+    ) -> bool:
+        """立即取消单条监控作品的在途或排队下载，落库为 skipped 并释放进度总线。"""
+        task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_content_download_tasks", {})
+        canceled_set: set[int] = self.__dict__.setdefault("_canceled_content_downloads", set())
+        inflight: set[int] = self.__dict__.setdefault("_manual_dl_inflight", set())
+        canceled_set.add(record_id)
+        task = task_map.get(record_id)
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+            try:
+                await asyncio.wait({task}, timeout=max(0.1, float(timeout)))
+            except Exception:
+                pass
+        if task_map.get(record_id) is task:
+            task_map.pop(record_id, None)
+        inflight.discard(record_id)
+        progress_hub.unregister_cancel(f"download:content:{record_id}")
+        changed = False
+        with get_session() as s:
+            rec = s.get(ContentRecord, record_id)
+            if rec and rec.download_status in {"pending", "downloading", "failed"}:
+                rec.download_status = "skipped"
+                rec.next_retry_at = None
+                if clear_error:
+                    rec.error = ""
+                s.add(rec)
+                s.commit()
+                changed = True
+            elif rec and rec.download_status == "skipped":
+                changed = True
+        progress_hub.remove(f"download:content:{record_id}")
+        canceled_set.discard(record_id)
+        return changed
+
     async def _download(self, record_id: int, aweme, base_dir: str = "", proxy: str = "",
-                        *, user_agent: str = "", cookies=None, referer: str = ""):
-        await download_stagger(0.15, 0.6)
-        async with self._sem:
+                        *, user_agent: str = "", cookies=None, referer: str = "",
+                        target_id: int | None = None) -> bool:
+        title = str(getattr(aweme, "desc", "") or getattr(aweme, "aweme_id", "") or f"作品 #{record_id}")[:120]
+        pf = str(getattr(aweme, "platform", "") or "")
+        extra: dict[str, object] = {"record_id": record_id}
+        if target_id is not None:
+            extra["target_id"] = target_id
+        task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_content_download_tasks", {})
+        cur_task = asyncio.current_task()
+        registered_self = False
+        if cur_task is not None and record_id not in task_map:
+            task_map[record_id] = cur_task
+            registered_self = True
+        progress_hub.register_cancel(
+            f"download:content:{record_id}",
+            lambda rid=record_id: self.cancel_content_download(rid),
+        )
+        try:
+            await download_stagger(0.15, 0.6)
+            async with self._sem:
+                with get_session() as s:
+                    rec = s.get(ContentRecord, record_id)
+                    if not rec or rec.download_status in {"done", "skipped"}:
+                        return bool(rec and rec.download_status == "done")
+                    rec.download_status = "downloading"
+                    rec.error = ""
+                    s.add(rec); s.commit()
+                progress_hub.upsert(
+                    f"download:content:{record_id}",
+                    immediate=True,
+                    category="monitor_download",
+                    title=title,
+                    platform=pf,
+                    source_tab="monitors",
+                    status="running",
+                    phase="downloading",
+                    phase_label="开始下载媒体",
+                    determinate=False,
+                    percent=None,
+                    unit="bytes",
+                    cancelable=True,
+                    extra=extra,
+                )
+                try:
+                    ok, path, err = await self.downloader.download_aweme(
+                        aweme, base_dir, self._dl_proxy(proxy), user_agent=user_agent,
+                        cookies=cookies, referer=referer,
+                        on_progress=lambda d: self._publish_download_progress(
+                            record_id, aweme, d, target_id=target_id
+                        ),
+                    )
+                except asyncio.CancelledError:
+                    with get_session() as s:
+                        rec = s.get(ContentRecord, record_id)
+                        if rec and rec.download_status in {"pending", "downloading"}:
+                            rec.download_status = "skipped"
+                            rec.next_retry_at = None
+                            s.add(rec); s.commit()
+                    progress_hub.upsert(
+                        f"download:content:{record_id}",
+                        immediate=True,
+                        category="monitor_download",
+                        title=title,
+                        platform=pf,
+                        source_tab="monitors",
+                        status="canceled",
+                        phase="canceled",
+                        phase_label="已取消",
+                        determinate=False,
+                        percent=None,
+                        cancelable=False,
+                        extra=extra,
+                    )
+                    raise
+                except Exception as exc:
+                    ok, path, err = False, "", str(exc)[:300]
+                progress_hub.upsert(
+                    f"download:content:{record_id}",
+                    immediate=True,
+                    category="monitor_download",
+                    title=title,
+                    platform=pf,
+                    source_tab="monitors",
+                    status="completed" if ok else "failed",
+                    phase="completed" if ok else "failed",
+                    phase_label="下载完成" if ok else "下载失败",
+                    error="" if ok else str(err or ""),
+                    determinate=True if ok else False,
+                    percent=100.0 if ok else None,
+                    cancelable=False,
+                    extra=extra,
+                )
+                with get_session() as s:
+                    rec = s.get(ContentRecord, record_id)
+                    if rec:
+                        rec.download_status = "done" if ok else "failed"
+                        rec.local_path = path
+                        rec.error = err
+                        s.add(rec); s.commit()
+                return bool(ok)
+        except asyncio.CancelledError:
             with get_session() as s:
                 rec = s.get(ContentRecord, record_id)
-                if rec:
-                    rec.download_status = "downloading"
+                if rec and rec.download_status in {"pending", "downloading"}:
+                    rec.download_status = "skipped"
+                    rec.next_retry_at = None
                     s.add(rec); s.commit()
-            title = str(getattr(aweme, "desc", "") or getattr(aweme, "aweme_id", "") or f"作品 #{record_id}")[:120]
-            pf = str(getattr(aweme, "platform", "") or "")
-            progress_hub.upsert(
+            progress_hub.update_if_exists(
                 f"download:content:{record_id}",
+                immediate=True,
+                status="canceled",
+                phase="canceled",
+                phase_label="已取消",
+                determinate=False,
+                percent=None,
+                cancelable=False,
+            )
+            raise
+        finally:
+            if registered_self and task_map.get(record_id) is cur_task:
+                task_map.pop(record_id, None)
+            progress_hub.unregister_cancel(f"download:content:{record_id}")
+
+    async def _run_monitor_downloads(
+        self,
+        target_id: int,
+        download_jobs: list[dict],
+        *,
+        total_new: int = 0,
+    ) -> dict[str, int]:
+        """统一调度全平台主页监控新增作品的并发下载，并实时推送队列、下载进度与父扫描阶段。"""
+        if not download_jobs:
+            return {"total": 0, "ok": 0, "failed": 0}
+
+        total_dl = len(download_jobs)
+        scan_key = f"monitor_scan:{target_id}"
+        task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_content_download_tasks", {})
+        canceled_set: set[int] = self.__dict__.setdefault("_canceled_content_downloads", set())
+        for job in download_jobs:
+            rid = int(job["record_id"])
+            aw = job["aweme"]
+            title = str(getattr(aw, "desc", "") or getattr(aw, "aweme_id", "") or f"作品 #{rid}")[:120]
+            pf = str(getattr(aw, "platform", "") or "")
+            progress_hub.upsert(
+                f"download:content:{rid}",
                 immediate=True,
                 category="monitor_download",
                 title=title,
                 platform=pf,
                 source_tab="monitors",
-                status="running",
-                phase="downloading",
-                phase_label="开始下载媒体",
+                status="queued",
+                phase="queued",
+                phase_label="等待下载队列",
                 determinate=False,
                 percent=None,
                 unit="bytes",
-                extra={"record_id": record_id},
+                cancelable=True,
+                extra={"record_id": rid, "target_id": target_id},
             )
-            ok, path, err = await self.downloader.download_aweme(
-                aweme, base_dir, self._dl_proxy(proxy), user_agent=user_agent,
-                cookies=cookies, referer=referer,
-                on_progress=lambda d: self._publish_download_progress(record_id, aweme, d),
+            progress_hub.register_cancel(
+                f"download:content:{rid}",
+                lambda _rid=rid: self.cancel_content_download(_rid),
             )
-            progress_hub.upsert(
-                f"download:content:{record_id}",
-                immediate=True,
-                category="monitor_download",
-                title=title,
-                platform=pf,
-                source_tab="monitors",
-                status="completed" if ok else "failed",
-                phase="completed" if ok else "failed",
-                phase_label="下载完成" if ok else "下载失败",
-                error="" if ok else str(err or ""),
-                determinate=True if ok else False,
-                percent=100.0 if ok else None,
-                extra={"record_id": record_id},
+
+        done_dl = 0
+        ok_dl = 0
+        fail_dl = 0
+
+        def _sync_scan_progress(immediate: bool = True) -> None:
+            prefix = f"已入库 {total_new} 条，" if total_new else ""
+            detail = (
+                f"成功 {ok_dl}" + (f" · 失败 {fail_dl}" if fail_dl else "")
+                if done_dl
+                else f"共 {total_dl} 条媒体待下载"
             )
+            progress_hub.update_if_exists(
+                scan_key,
+                immediate=immediate,
+                phase="downloading",
+                phase_label=f"{prefix}正在下载媒体 ({done_dl}/{total_dl})",
+                detail=detail,
+                determinate=True,
+                current=done_dl,
+                total=total_dl,
+                unit="items",
+            )
+
+        _sync_scan_progress(immediate=True)
+
+        async def _run_one(job: dict) -> None:
+            nonlocal done_dl, ok_dl, fail_dl
+            rid = int(job["record_id"])
+            try:
+                ok = await self._download(
+                    rid,
+                    job["aweme"],
+                    str(job.get("base_dir") or ""),
+                    str(job.get("proxy") or ""),
+                    user_agent=str(job.get("user_agent") or ""),
+                    cookies=job.get("cookies"),
+                    referer=str(job.get("referer") or ""),
+                    target_id=target_id,
+                )
+            except asyncio.CancelledError:
+                if rid in canceled_set:
+                    canceled_set.discard(rid)
+                    done_dl += 1
+                    _sync_scan_progress(immediate=True)
+                    return
+                raise
+            finally:
+                cur = asyncio.current_task()
+                if cur is not None and task_map.get(rid) is cur:
+                    task_map.pop(rid, None)
+            done_dl += 1
+            if ok:
+                ok_dl += 1
+            else:
+                fail_dl += 1
+            _sync_scan_progress(immediate=True)
+
+        child_tasks: list[tuple[int, asyncio.Task]] = []
+        for job in download_jobs:
+            rid = int(job["record_id"])
+            t = asyncio.create_task(_run_one(job))
+            task_map[rid] = t
+            child_tasks.append((rid, t))
+        try:
+            await asyncio.gather(*(t for _, t in child_tasks))
+        except asyncio.CancelledError:
+            for _, t in child_tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*(t for _, t in child_tasks), return_exceptions=True)
+            rem_ids = [rid for rid, _ in child_tasks]
             with get_session() as s:
-                rec = s.get(ContentRecord, record_id)
-                if rec:
-                    rec.download_status = "done" if ok else "failed"
-                    rec.local_path = path
-                    rec.error = err
-                    s.add(rec); s.commit()
+                for rec in s.exec(
+                    select(ContentRecord)
+                    .where(ContentRecord.id.in_(rem_ids))
+                    .where(ContentRecord.download_status.in_(("pending", "downloading")))
+                ).all():
+                    rec.download_status = "skipped"
+                    rec.next_retry_at = None
+                    s.add(rec)
+                s.commit()
+            for rid in rem_ids:
+                progress_hub.unregister_cancel(f"download:content:{rid}")
+                progress_hub.remove(f"download:content:{rid}")
+            raise
+        finally:
+            for rid, t in child_tasks:
+                if task_map.get(rid) is t:
+                    task_map.pop(rid, None)
+        return {"total": total_dl, "ok": ok_dl, "failed": fail_dl}
 
     # ── 失败重试 ──
     def _rebuild_aweme(self, rec: ContentRecord, author_name: str) -> Aweme:
         aw = Aweme(aweme_id=rec.aweme_id, desc=rec.desc, create_time=rec.create_time,
                    author_name=author_name, media_type=rec.media_type,
                    cover=rec.cover_url or None,
+                   quality_label=rec.quality or "",
                    object_nonce_id=rec.xsec_token if rec.platform == "shipinhao" else "")
         aw.platform = rec.platform or "douyin"
         for m in _loads_list(rec.media_json) if rec.media_json else []:
@@ -191,6 +480,70 @@ class MediaDownloadMixin:
     async def retry_download(self, record_id: int) -> dict:
         """重新下载某条作品(用入库时存下的媒体直链;直链可能过期则需重抓目标)。
         小红书:若当初连详情都没拿到(无媒体快照),这里会用 xsec_token 重新拉一次详情。"""
+        task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_content_download_tasks", {})
+        cur_task = asyncio.current_task()
+        registered_self = False
+        if cur_task is not None and record_id not in task_map:
+            task_map[record_id] = cur_task
+            registered_self = True
+        progress_hub.register_cancel(
+            f"download:content:{record_id}",
+            lambda rid=record_id: self.cancel_content_download(rid),
+        )
+        try:
+            return await self._retry_download_body(record_id)
+        except asyncio.CancelledError:
+            with get_session() as s:
+                rec = s.get(ContentRecord, record_id)
+                if rec and rec.download_status in {"pending", "downloading"}:
+                    rec.download_status = "skipped"
+                    rec.next_retry_at = None
+                    s.add(rec)
+                    s.commit()
+            progress_hub.update_if_exists(
+                f"download:content:{record_id}",
+                immediate=True,
+                status="canceled",
+                phase="canceled",
+                phase_label="已取消",
+                determinate=False,
+                percent=None,
+                cancelable=False,
+            )
+            raise
+        except Exception as exc:
+            err_msg = (str(exc) or repr(exc))[:300]
+            log.warning("重新下载作品异常(record=%s): %s", record_id, exc)
+            with get_session() as s:
+                rec = s.get(ContentRecord, record_id)
+                if rec and rec.download_status in {"pending", "downloading"}:
+                    rec.download_status = "failed"
+                    rec.error = err_msg
+                    rec.retry_count = (rec.retry_count or 0) + 1
+                    backoff_sec = min(1800.0, 120.0 * (2 ** max(0, int(rec.retry_count or 1) - 1)))
+                    rec.next_retry_at = datetime.utcnow() + timedelta(
+                        seconds=backoff_sec * random.uniform(0.85, 1.35)
+                    )
+                    s.add(rec)
+                    s.commit()
+            progress_hub.update_if_exists(
+                f"download:content:{record_id}",
+                immediate=True,
+                status="failed",
+                phase="failed",
+                phase_label="下载失败",
+                error=err_msg,
+                determinate=False,
+                percent=None,
+                cancelable=False,
+            )
+            return {"ok": False, "error": err_msg}
+        finally:
+            if registered_self and task_map.get(record_id) is cur_task:
+                task_map.pop(record_id, None)
+            progress_hub.unregister_cancel(f"download:content:{record_id}")
+
+    async def _retry_download_body(self, record_id: int) -> dict:
         with get_session() as s:
             rec = s.get(ContentRecord, record_id)
             if not rec:
@@ -234,10 +587,50 @@ class MediaDownloadMixin:
                 not media_json or not aw.medias)
             needs_yt_refetch = platform == "youtube" and (
                 not media_json or not aw.medias)
+            target_id = rec.target_id
             rec.download_status = "downloading"
+            rec.error = ""
             if not needs_xhs_refetch and not needs_bili_refetch and not needs_ig_refetch and not needs_tw_refetch and not needs_fb_refetch and not needs_yt_refetch:
                 rec.retry_count = (rec.retry_count or 0) + 1
             s.add(rec); s.commit()
+
+        retry_title = str(getattr(aw, "desc", "") or getattr(aw, "aweme_id", "") or f"作品 #{record_id}")[:120]
+        retry_extra: dict[str, object] = {"record_id": record_id}
+        if target_id is not None:
+            retry_extra["target_id"] = target_id
+        progress_hub.upsert(
+            f"download:content:{record_id}",
+            immediate=True,
+            category="monitor_download",
+            title=retry_title,
+            platform=str(platform or ""),
+            source_tab="monitors",
+            status="running",
+            phase="downloading",
+            phase_label="正在准备下载媒体",
+            determinate=False,
+            percent=None,
+            unit="bytes",
+            extra=retry_extra,
+        )
+
+        def _fail_retry(err_msg: str) -> dict:
+            progress_hub.upsert(
+                f"download:content:{record_id}",
+                immediate=True,
+                category="monitor_download",
+                title=retry_title,
+                platform=str(platform or ""),
+                source_tab="monitors",
+                status="failed",
+                phase="failed",
+                phase_label="下载失败",
+                error=str(err_msg or "")[:300],
+                determinate=False,
+                percent=None,
+                extra=retry_extra,
+            )
+            return {"ok": False, "error": err_msg}
 
         if platform == "youtube" and (not media_json or not aw.medias):
             aw.source_url = aw.source_url or yt_video_url(note_id)
@@ -346,7 +739,7 @@ class MediaDownloadMixin:
                         rec.download_status = "failed"
                         rec.error = tw_err or "重拉 Twitter 推文详情仍无可用媒体直链(可能为纯文本推文)"
                         s.add(rec); s.commit()
-                return {"ok": False, "error": tw_err or "重拉 Twitter 推文详情仍无可用媒体直链"}
+                return _fail_retry(tw_err or "重拉 Twitter 推文详情仍无可用媒体直链")
 
         if platform == "instagram" and (not media_json or not aw.medias):
             async def _refetch_ig():
@@ -403,7 +796,7 @@ class MediaDownloadMixin:
                         rec.download_status = "failed"
                         rec.error = ig_err or "重拉 Instagram 作品详情仍无可用媒体直链"
                         s.add(rec); s.commit()
-                return {"ok": False, "error": ig_err or "重拉 Instagram 作品详情仍无可用媒体直链"}
+                return _fail_retry(ig_err or "重拉 Instagram 作品详情仍无可用媒体直链")
 
         if platform == "bilibili" and (not media_json or not aw.medias):
             async def _refetch_bili():
@@ -454,7 +847,7 @@ class MediaDownloadMixin:
                         rec.download_status = "failed"
                         rec.error = berr or "重拉 B 站稿件详情仍无可用直链"
                         s.add(rec); s.commit()
-                return {"ok": False, "error": berr or "重拉 B 站稿件详情仍无可用直链"}
+                return _fail_retry(berr or "重拉 B 站稿件详情仍无可用直链")
 
         # 小红书 / 海外小红书:无媒体快照时,重新拉详情补齐媒体直链
         if platform == "rednote" and (not media_json or not aw.medias):
@@ -523,7 +916,7 @@ class MediaDownloadMixin:
                         rec.download_status = "failed"
                         rec.error = derr or "重拉海外小红书详情仍无媒体(笔记可能已删/私密)"
                         s.add(rec); s.commit()
-                return {"ok": False, "error": derr or "重拉海外小红书详情仍无媒体"}
+                return _fail_retry(derr or "重拉海外小红书详情仍无媒体")
         elif platform == "xhs" and (not media_json or not aw.medias):
             browser_reads = bool(identity is not None and self._xhs_browser_reads_enabled(identity))
             client = None if browser_reads else self._xhs_client(
@@ -586,7 +979,7 @@ class MediaDownloadMixin:
                         rec.download_status = "failed"
                         rec.error = derr or "重拉详情仍无媒体(笔记可能已删/私密)"
                         s.add(rec); s.commit()
-                return {"ok": False, "error": derr or "重拉详情仍无媒体"}
+                return _fail_retry(derr or "重拉详情仍无媒体")
         elif not media_json or not aw.medias:
             with get_session() as s:
                 rec = s.get(ContentRecord, record_id)
@@ -594,7 +987,7 @@ class MediaDownloadMixin:
                     rec.download_status = "failed"
                     rec.error = "无媒体直链快照,请对该目标重新抓取"
                     s.add(rec); s.commit()
-            return {"ok": False, "error": "无媒体直链快照"}
+            return _fail_retry("无媒体直链快照")
 
         download_ua = ""
         download_cookies = None
@@ -623,10 +1016,11 @@ class MediaDownloadMixin:
             download_referer = "https://www.youtube.com/"
             if acc_state:
                 download_cookies = yt_cookie_map(acc_state)
+        dl_progress_cb = lambda d: self._publish_download_progress(record_id, aw, d, target_id=target_id)
         ok, path, err = await self.downloader.download_aweme(
             aw, base_dir, self._dl_proxy(acc_proxy), user_agent=download_ua,
             cookies=download_cookies, referer=download_referer,
-            on_progress=lambda d: self._publish_download_progress(record_id, aw, d),
+            on_progress=dl_progress_cb,
         )
         if not ok and platform == "bilibili" and not needs_bili_refetch and "403" in str(err):
             # B 站 CDN 防盗链签名过期时自动重拉一次最新直链重试下载
@@ -642,7 +1036,9 @@ class MediaDownloadMixin:
                 aw = aw_fresh
                 ok, path, err = await self.downloader.download_aweme(
                     aw, base_dir, self._dl_proxy(acc_proxy), user_agent=download_ua,
-                    cookies=download_cookies, referer=download_referer)
+                    cookies=download_cookies, referer=download_referer,
+                    on_progress=lambda d: self._publish_download_progress(record_id, aw, d, target_id=target_id),
+                )
         elif not ok and platform == "instagram" and not needs_ig_refetch and "403" in str(err):
             icli_refresh = InstagramClient(
                 acc_state,
@@ -656,7 +1052,9 @@ class MediaDownloadMixin:
                 aw = aw_fresh
                 ok, path, err = await self.downloader.download_aweme(
                     aw, base_dir, self._dl_proxy(acc_proxy), user_agent=download_ua,
-                    cookies=download_cookies, referer=download_referer)
+                    cookies=download_cookies, referer=download_referer,
+                    on_progress=lambda d: self._publish_download_progress(record_id, aw, d, target_id=target_id),
+                )
         elif not ok and platform == "twitter" and not needs_tw_refetch and "403" in str(err):
             tcli_refresh = TwitterClient(
                 acc_state,
@@ -670,7 +1068,9 @@ class MediaDownloadMixin:
                 aw = aw_fresh
                 ok, path, err = await self.downloader.download_aweme(
                     aw, base_dir, self._dl_proxy(acc_proxy), user_agent=download_ua,
-                    cookies=download_cookies, referer=download_referer)
+                    cookies=download_cookies, referer=download_referer,
+                    on_progress=lambda d: self._publish_download_progress(record_id, aw, d, target_id=target_id),
+                )
         with get_session() as s:
             rec = s.get(ContentRecord, record_id)
             if rec:
@@ -698,7 +1098,7 @@ class MediaDownloadMixin:
             error="" if ok else str(err or ""),
             determinate=True if ok else False,
             percent=100.0 if ok else None,
-            extra={"record_id": record_id},
+            extra=retry_extra,
         )
         return {"ok": ok, "error": err}
 
@@ -708,6 +1108,7 @@ class MediaDownloadMixin:
         from app.services import contents as contents_service
 
         inflight: set[int] = self.__dict__.setdefault("_manual_dl_inflight", set())
+        task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_content_download_tasks", {})
         queued_ids: list[int] = []
         skipped_done = 0
         skipped_running = 0
@@ -719,7 +1120,7 @@ class MediaDownloadMixin:
                 if rec is None:
                     missing += 1
                     continue
-                if rid in inflight or rec.download_status == "downloading":
+                if rid in inflight or (rid in task_map and not task_map[rid].done()):
                     skipped_running += 1
                     continue
                 if rec.download_status == "done" and contents_service._content_local_media_paths(rec):
@@ -744,7 +1145,12 @@ class MediaDownloadMixin:
                     determinate=False,
                     percent=None,
                     unit="bytes",
+                    cancelable=True,
                     extra={"record_id": rid},
+                )
+                progress_hub.register_cancel(
+                    f"download:content:{rid}",
+                    lambda _rid=rid: self.cancel_content_download(_rid),
                 )
             if queued_ids:
                 s.commit()
@@ -759,8 +1165,10 @@ class MediaDownloadMixin:
                     rec = s.get(ContentRecord, rid)
                     if rec and rec.download_status in {"pending", "downloading"}:
                         rec.download_status = "skipped"
+                        rec.next_retry_at = None
                         s.add(rec)
                         s.commit()
+                progress_hub.remove(f"download:content:{rid}")
                 raise
             except Exception as exc:
                 log.warning("批量补下载异常(record=%s): %s", rid, exc)
@@ -783,13 +1191,19 @@ class MediaDownloadMixin:
                     error=str(exc)[:300],
                     determinate=False,
                     percent=None,
+                    cancelable=False,
                     extra={"record_id": rid},
                 )
             finally:
                 inflight.discard(rid)
+                cur = asyncio.current_task()
+                if cur is not None and task_map.get(rid) is cur:
+                    task_map.pop(rid, None)
+                progress_hub.unregister_cancel(f"download:content:{rid}")
 
         for rid in queued_ids:
             bg_task = asyncio.create_task(_run_one(rid))
+            task_map[rid] = bg_task
             app_runtime._background_tasks.add(bg_task)
             bg_task.add_done_callback(lambda t: app_runtime._background_tasks.discard(t))
 
@@ -810,10 +1224,13 @@ class MediaDownloadMixin:
                 select(ContentRecord.id)
                 .where(ContentRecord.download_status == "failed")
                 .where(ContentRecord.retry_count < MAX_AUTO_RETRY)).all())
+            existing_targets = set(s.exec(select(MonitorTarget.id)).all())
             ids = []
             for rid in rows:
                 record = s.get(ContentRecord, rid)
                 if record is None:
+                    continue
+                if record.target_id not in existing_targets:
                     continue
                 if record.next_retry_at and record.next_retry_at > now:
                     continue

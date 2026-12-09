@@ -86,6 +86,8 @@ class MonitorEngine(
         self._commenting: set[int] = set()         # 正在执行的评论任务 id
         self._actioning: set[int] = set()           # 正在执行的写操作任务 id
         self._collection_tasks: dict[int, asyncio.Task] = {}  # 一次性关键词采集
+        self._content_download_tasks: dict[int, asyncio.Task] = {}  # 监控作品媒体下载协程
+        self._canceled_content_downloads: set[int] = set()          # 用户显式取消的单条监控下载 id
         self._last_acct_check = 0.0   # 启动后首轮校验，不沿用历史“正常”状态
         self._last_shipinhao_check = 0.0  # 视频号独立高频保活计时
         self._pending_account_checks: set[int] = set()
@@ -287,6 +289,26 @@ class MonitorEngine(
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._collection_tasks.clear()
+        dl_tasks = [
+            t for t in self._content_download_tasks.values()
+            if not t.done() and t is not asyncio.current_task()
+        ]
+        for t in dl_tasks:
+            t.cancel()
+        if dl_tasks:
+            await asyncio.gather(*dl_tasks, return_exceptions=True)
+        self._content_download_tasks.clear()
+        col_dl_map = getattr(self.keyword_collector, "_collection_download_tasks", None) or {}
+        col_dl_tasks = [
+            t for t in col_dl_map.values()
+            if not t.done() and t is not asyncio.current_task()
+        ]
+        for t in col_dl_tasks:
+            t.cancel()
+        if col_dl_tasks:
+            await asyncio.gather(*col_dl_tasks, return_exceptions=True)
+        if isinstance(col_dl_map, dict):
+            col_dl_map.clear()
         await self.dm_automation.stop()
 
     def set_dm_event_sink(self, sink) -> None:
@@ -953,6 +975,7 @@ class MonitorEngine(
         progress_hub.unregister_cancel(f"collection:{job_id}")
         canceled_now = False
         canceled_job = None
+        settled_content_ids: list[int] = []
         with get_session() as s:
             job = s.get(KeywordCollectionJob, job_id)
             if job and job.status in {"pending", "running"}:
@@ -961,13 +984,36 @@ class MonitorEngine(
                 job.current_step = "已取消"
                 job.finished_at = job.finished_at or datetime.utcnow()
                 s.add(job)
+                for crow in s.exec(
+                        select(KeywordCollectionContent)
+                        .where(KeywordCollectionContent.job_id == job_id)
+                        .where(KeywordCollectionContent.download_status.in_(("pending", "downloading")))).all():
+                    crow.download_status = "skipped"
+                    s.add(crow)
+                    if crow.id is not None:
+                        settled_content_ids.append(crow.id)
                 s.commit()
                 self._log_collection_operation(job, "canceled", "canceled", "用户取消任务")
                 canceled_now = True
                 canceled_job = job
             elif job and job.status == "canceled":
+                for crow in s.exec(
+                        select(KeywordCollectionContent)
+                        .where(KeywordCollectionContent.job_id == job_id)
+                        .where(KeywordCollectionContent.download_status.in_(("pending", "downloading")))).all():
+                    crow.download_status = "skipped"
+                    s.add(crow)
+                    if crow.id is not None:
+                        settled_content_ids.append(crow.id)
+                if settled_content_ids:
+                    s.commit()
                 canceled_now = True
                 canceled_job = job
+        for cid in settled_content_ids:
+            if hasattr(self.keyword_collector, "cancel_collection_download"):
+                await self.keyword_collector.cancel_collection_download(cid, clear_error=False)
+            else:
+                progress_hub.remove(f"download:collection:{cid}")
         if canceled_job is not None:
             self._sync_collection_hub(canceled_job, status="canceled", step="已取消", immediate=True)
         if self._running and len(self._collection_tasks) < self._collection_concurrency():

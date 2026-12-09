@@ -109,6 +109,10 @@ class TargetScanMixin:
                     res["error"] = str(error)
             # 用该账号成功抓取过=登录态被有效使用,顺带续期,免得再被闲置保活重复摸
             return res
+        except BaseException:
+            if hasattr(self, "_settle_interrupted_target_downloads"):
+                self._settle_interrupted_target_downloads(target_id)
+            raise
         finally:
             self._inflight.discard(target_id)
 
@@ -318,9 +322,20 @@ class TargetScanMixin:
         if new_records and not should_backfill:
             await self._notify_new(target_name, [aw for _, aw, _ in new_records])
 
-        await asyncio.gather(*(self._download(rec.id, aw, base_dir, proxy)
-                               for rec, aw, should_download in new_records
-                               if should_download))
+        await self._run_monitor_downloads(
+            target_id,
+            [
+                {
+                    "record_id": rec.id,
+                    "aweme": aw,
+                    "base_dir": base_dir,
+                    "proxy": proxy,
+                }
+                for rec, aw, should_download in new_records
+                if should_download and rec.id is not None
+            ],
+            total_new=len(new_records),
+        )
         return {"ok": not error, "new": len(new_records), "error": error,
                 "scanned": len(selected), "filtered": filtered_count,
                 "backfill_count": backfill_count}
@@ -431,9 +446,20 @@ class TargetScanMixin:
         if new_records and not should_backfill:
             await self._notify_new(target_name, [aw for _, aw, _ in new_records])
 
-        await asyncio.gather(*(self._download(rec.id, aw, base_dir, proxy)
-                               for rec, aw, should_download in new_records
-                               if should_download))
+        await self._run_monitor_downloads(
+            target_id,
+            [
+                {
+                    "record_id": rec.id,
+                    "aweme": aw,
+                    "base_dir": base_dir,
+                    "proxy": proxy,
+                }
+                for rec, aw, should_download in new_records
+                if should_download and rec.id is not None
+            ],
+            total_new=len(new_records),
+        )
         return {"ok": not error, "new": len(new_records), "error": error,
                 "scanned": len(selected), "filtered": filtered_count,
                 "backfill_count": backfill_count}
@@ -629,11 +655,23 @@ class TargetScanMixin:
 
         if new_records and not should_backfill:
             await self._notify_new(target_name, [aw for _, aw, _ in new_records])
-        await asyncio.gather(*(self._download(
-            rec.id, aw, base_dir, proxy, user_agent=download_ua,
-            cookies=download_cookies,
-            referer=aw.source_url or tiktok_profile_url(unique_id))
-            for rec, aw, should_download in new_records if should_download))
+        await self._run_monitor_downloads(
+            target_id,
+            [
+                {
+                    "record_id": rec.id,
+                    "aweme": aw,
+                    "base_dir": base_dir,
+                    "proxy": proxy,
+                    "user_agent": download_ua,
+                    "cookies": download_cookies,
+                    "referer": aw.source_url or tiktok_profile_url(unique_id),
+                }
+                for rec, aw, should_download in new_records
+                if should_download and rec.id is not None
+            ],
+            total_new=len(new_records),
+        )
         return {"ok": not error, "new": len(new_records), "error": error,
                 "scanned": len(selected), "filtered": filtered_count,
                 "backfill_count": backfill_count}
@@ -806,14 +844,21 @@ class TargetScanMixin:
         if new_records and not should_backfill:
             await self._notify_new(target_name, [aw for _, aw, _ in new_records])
 
-        await asyncio.gather(*(
-            self._download(
-                rec.id, aw, base_dir, proxy,
-                referer="https://channels.weixin.qq.com/",
-            )
-            for rec, aw, should_download in new_records
-            if should_download
-        ))
+        await self._run_monitor_downloads(
+            target_id,
+            [
+                {
+                    "record_id": rec.id,
+                    "aweme": aw,
+                    "base_dir": base_dir,
+                    "proxy": proxy,
+                    "referer": "https://channels.weixin.qq.com/",
+                }
+                for rec, aw, should_download in new_records
+                if should_download and rec.id is not None
+            ],
+            total_new=len(new_records),
+        )
         return {"ok": not error, "new": len(new_records), "error": error,
                 "scanned": len(selected), "filtered": filtered_count,
                 "backfill_count": backfill_count}

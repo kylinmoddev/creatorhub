@@ -363,6 +363,8 @@ async def batch_download_contents(body: contents_service.ContentBatchDownloadIn)
 
 @router.delete("/api/contents/{cid}")
 async def del_content(cid: int, with_file: bool = True):
+    if app_runtime.engine is not None and hasattr(app_runtime.engine, "cancel_content_download"):
+        await app_runtime.engine.cancel_content_download(cid, clear_error=False)
     with get_session() as session:
         record = session.get(ContentRecord, cid)
         if not record:
@@ -375,10 +377,14 @@ async def del_content(cid: int, with_file: bool = True):
 
 @router.post("/api/contents/batch-delete")
 async def batch_del_contents(body: contents_service.IdsIn):
+    record_ids = list(dict.fromkeys(body.ids))
+    if app_runtime.engine is not None and hasattr(app_runtime.engine, "cancel_content_download"):
+        for cid in record_ids:
+            await app_runtime.engine.cancel_content_download(cid, clear_error=False)
     deleted = 0
     cleanup_ids = []
     with get_session() as session:
-        for cid in dict.fromkeys(body.ids):
+        for cid in record_ids:
             record = session.get(ContentRecord, cid)
             if not record:
                 continue
