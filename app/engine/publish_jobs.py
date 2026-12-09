@@ -526,7 +526,7 @@ class PublishJobMixin:
             publish_action = str(getattr(t, "publish_action", "publish") or "publish").strip().lower()
             save_to_platform_draft = (publish_action == "draft")
             dy_access = (
-                resolve_douyin_publish_access(acc)
+                resolve_douyin_publish_access(self.cfg, acc)
                 if platform == "douyin" else None)
             if dy_access and not dy_access.channel:
                 self._defer_row(t, dy_access.reason, fallback_seconds=300)

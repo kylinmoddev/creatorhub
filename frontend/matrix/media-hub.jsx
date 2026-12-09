@@ -676,9 +676,10 @@ export function MediaHubGallery({ ctx }) {
       const details = [
         `删除 ${delCnt} 条素材记录`,
         filesCnt && `清理 ${filesCnt} 个文件`,
+        reasons.remix_project_reference && `${reasons.remix_project_reference} 个文件仍被二创工程引用`,
         reasons.referenced && `${reasons.referenced} 个文件仍被引用`,
         reasons.changed && `${reasons.changed} 个文件因变化保留`,
-        retained && !reasons.referenced && !reasons.changed && `保留 ${retained} 个文件`,
+        retained && !reasons.remix_project_reference && !reasons.referenced && !reasons.changed && `保留 ${retained} 个文件`,
         pending && `${pending} 个文件等待重试，可在日志与诊断查看原因`,
       ].filter(Boolean);
       matrixToast(

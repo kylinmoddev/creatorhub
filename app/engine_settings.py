@@ -55,7 +55,7 @@ class EngineSettingsPatch(BaseModel):
     douyin_followers_mode: Literal["hybrid", "api", "browser"] | None = None
     douyin_dm_sync_mode: Literal["hybrid", "api", "browser"] | None = None
     douyin_creator_danmaku_mode: Literal["hybrid", "api", "browser"] | None = None
-    douyin_publish_mode: Literal["hybrid", "api", "browser"] | None = None
+    douyin_publish_mode: Literal["auto", "browser", "api", "hybrid", "cli"] | None = None
     douyin_write_mode: Literal["hybrid", "api", "browser"] | None = None
     douyin_keyword_gap_seconds: float | None = Field(None, ge=0, le=300)
     xhs_keyword_gap_seconds: float | None = Field(None, ge=0, le=300)
@@ -142,10 +142,8 @@ def _read_patch(session) -> dict:
         return {}
     try:
         raw = json.loads(row.value)
-        if isinstance(raw, dict):
-            for key in ("douyin_publish_mode", "douyin_write_mode"):
-                if raw.get(key) == "cli":
-                    raw[key] = "browser"
+        if isinstance(raw, dict) and raw.get("douyin_write_mode") == "cli":
+            raw["douyin_write_mode"] = "browser"
         return _validated_patch(raw)
     except (ValueError, TypeError):
         # A malformed saved blob must not partially change startup state.

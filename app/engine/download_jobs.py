@@ -11,7 +11,7 @@ from sqlmodel import select
 from app.browser import fetch_facebook_post_detail, fetch_rednote_note_detail, fetch_twitter_tweet_detail, fetch_xhs_note_detail, fetch_youtube_video_detail
 from app.db import get_session
 from app.engine.monitor_helpers import MAX_AUTO_RETRY, _loads, _loads_list, _tiktok_download_session, log
-from app.models import ContentRecord, DouyinAccount, MonitorTarget, NotificationChannel
+from app.models import ContentRecord, DouyinAccount, KeywordCollectionContent, MonitorTarget, NotificationChannel
 from app.notifier import notify_all
 from app.pacing import download_stagger
 from app.platforms.bilibili import BilibiliClient, cookie_map_from_state as bili_cookie_map
@@ -129,32 +129,64 @@ class MediaDownloadMixin:
             extra=extra,
         )
 
-    def _settle_interrupted_target_downloads(self, target_id: int) -> int:
-        """扫描异常中止时，回收该目标下未由独立手动队列接管的 pending/downloading 下载记录。"""
-        inflight: set[int] = self.__dict__.setdefault("_manual_dl_inflight", set())
-        task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_content_download_tasks", {})
-        settled_ids: list[int] = []
-        with get_session() as s:
-            rows = s.exec(
-                select(ContentRecord)
-                .where(ContentRecord.target_id == target_id)
-                .where(ContentRecord.download_status.in_(("pending", "downloading")))
-            ).all()
-            for rec in rows:
-                rid = rec.id
-                if rid is None:
-                    continue
-                if rid in inflight:
-                    continue
-                live = task_map.get(rid)
-                if live is not None and not live.done():
-                    continue
-                rec.download_status = "skipped"
-                rec.next_retry_at = None
-                s.add(rec)
-                settled_ids.append(rid)
+    @staticmethod
+    def _can_auto_retry_download(record: ContentRecord, target_ids: set[int]) -> bool:
+        if record.target_id not in target_ids or (record.retry_count or 0) >= MAX_AUTO_RETRY:
+            return False
+        if record.platform in {"xhs", "rednote"}:
+            media = _loads(record.media_json)
+            return isinstance(media, list) and any(
+                isinstance(item, dict) and isinstance(item.get("url"), str)
+                and item["url"].strip() for item in media
+            )
+        return True
+
+    def _settle_interrupted_downloads(
+        self, session, *, target_id: int | None = None, allow_retry: bool = True,
+    ) -> list[int]:
+        """Release orphaned monitor downloads using the regular retry queue when eligible."""
+        inflight = getattr(self, "_manual_dl_inflight", set())
+        task_map = getattr(self, "_content_download_tasks", {})
+        rows = select(ContentRecord).where(ContentRecord.download_status.in_(("pending", "downloading")))
+        if target_id is not None:
+            rows = rows.where(ContentRecord.target_id == target_id)
+        records = session.exec(rows).all()
+        targets = set(session.exec(select(MonitorTarget.id)).all()) if records and allow_retry else set()
+        settled_ids = []
+        for record in records:
+            rid = record.id
+            live = task_map.get(rid)
+            if rid is None or rid in inflight or (live is not None and not live.done()):
+                continue
+            retry = allow_retry and self._can_auto_retry_download(record, targets)
+            record.download_status = "failed" if retry else "skipped"
+            record.next_retry_at = None
+            if not (record.error or "").strip():
+                record.error = ("下载已中断，等待自动或手动重试" if retry
+                                else "下载已中断，可在作品库手动重试")
+            session.add(record)
+            settled_ids.append(rid)
+        return settled_ids
+
+    def _recover_interrupted_downloads(self, session) -> int:
+        recovered = len(self._settle_interrupted_downloads(session))
+        for record in session.exec(select(KeywordCollectionContent).where(
+                KeywordCollectionContent.download_status.in_(("pending", "downloading")))):
+            record.download_status = "skipped"
+            if not (record.error or "").strip():
+                record.error = "下载已中断，可在采集结果中手动重试"
+            session.add(record)
+            recovered += 1
+        return recovered
+
+    def _settle_interrupted_target_downloads(self, target_id: int, *, allow_retry: bool) -> int:
+        """Release work left by a scan without touching independent downloads."""
+        with get_session() as session:
+            settled_ids = self._settle_interrupted_downloads(
+                session, target_id=target_id, allow_retry=allow_retry,
+            )
             if settled_ids:
-                s.commit()
+                session.commit()
         for rid in settled_ids:
             progress_hub.unregister_cancel(f"download:content:{rid}")
             progress_hub.remove(f"download:content:{rid}")
@@ -1220,28 +1252,18 @@ class MediaDownloadMixin:
         """自动重试可安全复用媒体快照的失败作品(带指数退避与单轮并发限流)。"""
         now = datetime.utcnow()
         with get_session() as s:
-            rows = list(s.exec(
-                select(ContentRecord.id)
-                .where(ContentRecord.download_status == "failed")
-                .where(ContentRecord.retry_count < MAX_AUTO_RETRY)).all())
+            rows = s.exec(select(ContentRecord)
+                         .where(ContentRecord.download_status == "failed")
+                         .where(ContentRecord.retry_count < MAX_AUTO_RETRY)
+                         .where((ContentRecord.next_retry_at == None) | (ContentRecord.next_retry_at <= now))
+                         .order_by(ContentRecord.id)
+                         .execution_options(yield_per=256))
             existing_targets = set(s.exec(select(MonitorTarget.id)).all())
             ids = []
-            for rid in rows:
-                record = s.get(ContentRecord, rid)
-                if record is None:
-                    continue
-                if record.target_id not in existing_targets:
-                    continue
-                if record.next_retry_at and record.next_retry_at > now:
-                    continue
-                if record.platform in {"xhs", "rednote"}:
-                    media = _loads(record.media_json)
-                    if not isinstance(media, list) or not any(
-                            isinstance(item, dict) and isinstance(item.get("url"), str)
-                            and item["url"].strip() for item in media):
-                        continue
-                ids.append(rid)
-                if len(ids) >= 3:
-                    break
+            for record in rows:
+                if self._can_auto_retry_download(record, existing_targets):
+                    ids.append(record.id)
+                    if len(ids) >= 3:
+                        break
         for rid in ids:
             await self.retry_download(rid)

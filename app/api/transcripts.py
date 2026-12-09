@@ -623,7 +623,10 @@ async def delete_transcript_endpoint(transcript_id: int, with_files: bool = True
         rec = session.get(ContentTranscript, transcript_id)
         if rec:
             if with_files:
-                cleanup_ids = schedule_media_cleanup(session, transcript_cleanup_paths(rec))
+                cleanup_ids = schedule_media_cleanup(
+                    session, transcript_cleanup_paths(rec),
+                    source_kind="local" if rec.source_kind == "local" else "", source_id=rec.id,
+                )
             session.delete(rec)
             session.commit()
     return {"ok": True, "deleted": transcript_id, **clean_content_media(cleanup_ids)}

@@ -394,7 +394,7 @@ def _validate_non_xhs_publish_files(platform: str, media_type: str,
 
 
 def require_douyin_publish_access(account) -> None:
-    access = resolve_douyin_publish_access(account)
+    access = resolve_douyin_publish_access(app_runtime.cfg, account)
     if not access.channel:
         raise HTTPException(422, access.reason)
 
@@ -405,7 +405,7 @@ def get_douyin_publish_access(
 ):
     with get_session() as session:
         return {
-            aid: resolve_douyin_publish_access(session.get(DouyinAccount, aid))._asdict()
+            aid: resolve_douyin_publish_access(app_runtime.cfg, session.get(DouyinAccount, aid))._asdict()
             for aid in dict.fromkeys(account_ids)
         }
 

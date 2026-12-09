@@ -14329,10 +14329,19 @@ async function contentBatchDownload() {
     } catch (e) { toast("批量下载失败:" + e.message, "err"); }
   });
 }
+function contentDeleteFileSummary(result) {
+  const remixFiles = Number(result.cleanup_reasons?.remix_project_reference || 0);
+  const otherRetained = Number(result.files_retained || 0) - remixFiles;
+  const details = [`清理 ${result.files_removed} 个文件`];
+  if (remixFiles) details.push(`${remixFiles} 个文件仍被二创工程引用`);
+  if (otherRetained > 0) details.push(`保留 ${otherRetained} 个文件`);
+  if (result.files_pending) details.push(`${result.files_pending} 个文件等待重试`);
+  return details.join("，");
+}
 async function contentBatchDelete() {
   if (!selContent.size) return;
   if (!await uiConfirm({ title: "批量删除作品", message: `删除选中的 ${selContent.size} 条作品及其本地文件?`, okText: "删除", danger: true })) return;
-  try { const r = await api("/api/contents/batch-delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: [...selContent], with_file: true }) }); toast(`已删除 ${r.deleted} 条(清理 ${r.files_removed} 个文件)`, "ok"); selContent.clear(); refreshContents(); }
+  try { const r = await api("/api/contents/batch-delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: [...selContent], with_file: true }) }); toast(`已删除 ${r.deleted} 条（${contentDeleteFileSummary(r)}）`, "ok"); selContent.clear(); refreshContents(); }
   catch (e) { toast("批量删除失败:" + e.message, "err"); }
 }
 const COMMENT_CBS = '#comment-table input[type="checkbox"]';
@@ -14611,7 +14620,7 @@ async function retryDl(id) {
 }
 async function delContent(id) {
   if (!await uiConfirm({ title: "删除作品", message: "删除这条作品记录及其已下载的本地文件?", okText: "删除", danger: true })) return;
-  try { const r = await api("/api/contents/" + id + "?with_file=true", { method: "DELETE" }); toast(`已删除(清理 ${r.files_removed} 个文件)`, "ok"); refreshContents(); }
+  try { const r = await api("/api/contents/" + id + "?with_file=true", { method: "DELETE" }); toast(`已删除（${contentDeleteFileSummary(r)}）`, "ok"); refreshContents(); }
   catch (e) { toast("删除失败:" + e.message, "err"); }
 }
 

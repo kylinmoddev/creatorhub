@@ -59,7 +59,7 @@ TRANSPORT_SPECS: tuple[dict[str, Any], ...] = (
      "wire_protocol": "imapi protobuf"},
     {"platform": "douyin", "operation": "publish", "label": "发布作品",
      "setting": "douyin_publish_mode", "api": False, "browser": True,
-     "note": "当前仅支持浏览器发布"},
+     "allowed_modes": ("auto", "browser"), "note": "当前仅支持浏览器发布"},
 
     # XHS modes that are actually configurable today.
     {"platform": "xhs", "operation": "public_monitor", "label": "作品/关键词/公开评论读取",
@@ -412,7 +412,11 @@ def resolve_transport(cfg: Any, platform: str, operation: str,
     effective = configured
     reason = ""
 
-    if (spec.get("native_browser_override") and account is not None
+    allowed_modes = spec.get("allowed_modes")
+    if allowed_modes and configured not in allowed_modes:
+        effective = "unavailable"
+        reason = f"配置的通道 {configured} 不可用：{spec['note']}"
+    elif (spec.get("native_browser_override") and account is not None
             and getattr(account, "identity_mode", "") == "native"
             and configured == "api"):
         effective = "browser"

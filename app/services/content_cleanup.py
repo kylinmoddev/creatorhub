@@ -10,8 +10,10 @@ from sqlmodel import select
 from app.db import get_session
 from app.engine.downloader import Downloader
 from app.models import (ContentMediaCleanup, ContentRecord, ContentTranscript,
-                        KeywordCollectionContent, PublishTask, RemixJob, ShareDownloadRecord)
+                        KeywordCollectionContent, PublishTask, RemixJob, RemixProject,
+                        ShareDownloadRecord)
 from app.publish_assets import RETAIN_ASSET_STATUSES, file_version, publish_assets
+from app.remix.schema import RemixSpec
 
 
 def schedule_content_cleanup(session, record: ContentRecord | KeywordCollectionContent) -> list[int]:
@@ -27,7 +29,8 @@ def schedule_content_cleanup(session, record: ContentRecord | KeywordCollectionC
                  if path == local or path.name.startswith(prefix)]
     except OSError:
         return []
-    return schedule_media_cleanup(session, paths)
+    kind = "monitor" if isinstance(record, ContentRecord) else "collection"
+    return schedule_media_cleanup(session, paths, source_kind=kind, source_id=record.id)
 
 
 def paths_from_json(raw: str) -> list[Path]:
@@ -41,7 +44,9 @@ def paths_from_json(raw: str) -> list[Path]:
     return [Path(value).expanduser() for value in values if isinstance(value, str) and value]
 
 
-def schedule_media_cleanup(session, paths: list[Path]) -> list[int]:
+def schedule_media_cleanup(
+    session, paths: list[Path], *, source_kind: str = "", source_id: int | None = None,
+) -> list[int]:
     work = []
     for path in dict.fromkeys(paths):
         if path.is_symlink():
@@ -50,7 +55,10 @@ def schedule_media_cleanup(session, paths: list[Path]) -> list[int]:
             version = file_version(path)
         except (OSError, ValueError, RuntimeError):
             continue
-        cleanup = ContentMediaCleanup(path=version[0], file_version_json=json.dumps(version))
+        cleanup = ContentMediaCleanup(
+            path=version[0], file_version_json=json.dumps(version),
+            source_kind=source_kind, source_id=source_id,
+        )
         session.add(cleanup)
         work.append(cleanup)
     session.flush()
@@ -89,6 +97,47 @@ def _cleanup_references(session):
     return references, owners
 
 
+def _remix_references(session) -> tuple[set[Path], set[tuple[str, int]]]:
+    paths: set[Path] = set()
+    sources: set[tuple[str, int]] = set()
+
+    def add_paths(*values):
+        paths.update(Path(value).expanduser().resolve()
+                     for value in values if isinstance(value, str) and value.strip())
+
+    # Projects have no archive flag. A saved project remains editable until deleted,
+    # including drafts with disabled scenes that can be enabled again.
+    projects = select(RemixProject.source_kind, RemixProject.source_id,
+                      RemixProject.spec_json, RemixProject.canvas_graph_json)
+    for kind, source_id, spec_json, canvas_json in session.exec(projects):
+        if source_id:
+            sources.add((kind, source_id))
+        spec = RemixSpec.model_validate_json(spec_json or "{}")
+        for scene in spec.scenes:
+            visual = scene.visual
+            if visual.kind in {"video_clip", "image_slide"}:
+                add_paths(visual.source_path)
+                if visual.source_id:
+                    sources.add((visual.source_kind, visual.source_id))
+            add_paths(scene.audio_source_path)
+        add_paths(spec.audio_global.bgm_path, spec.cover.custom_path, spec.brand_assets.logo_path,
+                  spec.brand_assets.intro_path, spec.brand_assets.outro_path)
+
+        canvas = json.loads(canvas_json or "{}")
+        nodes = canvas.get("nodes", []) if isinstance(canvas, dict) else []
+        if not isinstance(nodes, list):
+            raise ValueError("无效的二创画布节点")
+        for node in nodes:
+            data = node.get("data") if isinstance(node, dict) else None
+            if not isinstance(data, dict):
+                continue
+            add_paths(data.get("path"), data.get("output_path"), data.get("tail_frame_path"))
+            refs = data.get("ref_inputs")
+            if isinstance(refs, list):
+                add_paths(*(ref.get("path") for ref in refs if isinstance(ref, dict)))
+    return paths, sources
+
+
 def clean_content_media(ids: list[int] | None = None, *, limit: int = 100) -> dict:
     result = {"files_removed": 0, "files_retained": 0, "files_pending": 0, "cleanup_reasons": {}}
     if ids == []:
@@ -117,6 +166,7 @@ def clean_content_media(ids: list[int] | None = None, *, limit: int = 100) -> di
             return result
         try:
             references, owners = _cleanup_references(session)
+            remix_paths, remix_sources = _remix_references(session)
         except (OSError, ValueError, RuntimeError):
             # If ownership cannot be established, preserve the files for retry.
             for row in rows:
@@ -128,7 +178,9 @@ def clean_content_media(ids: list[int] | None = None, *, limit: int = 100) -> di
             try:
                 shared = path in references or any(
                     path.name.startswith(prefix) for prefix in owners.get(path.parent, ()))
-                if shared:
+                if path in remix_paths or (row.source_kind, row.source_id) in remix_sources:
+                    count("files_retained", "remix_project_reference")
+                elif shared:
                     count("files_retained", "referenced")
                 elif path.is_symlink() or json.dumps(file_version(path)) != row.file_version_json:
                     count("files_retained", "changed")

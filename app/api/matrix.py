@@ -2461,7 +2461,8 @@ async def delete_media_hub_items(body: MediaHubDeleteIn):
                 if not tr or tr.source_kind != "local":
                     continue
                 if with_files:
-                    cleanup_ids.extend(schedule_media_cleanup(session, transcript_cleanup_paths(tr)))
+                    cleanup_ids.extend(schedule_media_cleanup(
+                        session, transcript_cleanup_paths(tr), source_kind=sk, source_id=sid))
                 session.delete(tr)
                 deleted += 1
                 continue
@@ -2507,7 +2508,8 @@ async def delete_media_hub_items(body: MediaHubDeleteIn):
                 if not rec:
                     continue
                 if with_files:
-                    cleanup_ids.extend(schedule_media_cleanup(session, paths_from_json(rec.files_json)))
+                    cleanup_ids.extend(schedule_media_cleanup(
+                        session, paths_from_json(rec.files_json), source_kind=sk, source_id=sid))
                 session.delete(rec)
                 deleted += 1
             elif sk == "remix":
@@ -2518,7 +2520,7 @@ async def delete_media_hub_items(body: MediaHubDeleteIn):
                     paths = paths_from_json(rec.output_paths_json)
                     if rec.cover_path:
                         paths.append(Path(rec.cover_path).expanduser())
-                    cleanup_ids.extend(schedule_media_cleanup(session, paths))
+                    cleanup_ids.extend(schedule_media_cleanup(session, paths, source_kind=sk, source_id=sid))
                 session.delete(rec)
                 deleted += 1
             elif sk == "own":
@@ -2649,7 +2651,7 @@ def _create_matrix_batch_publish(session, body: MatrixBatchPublishIn) -> dict:
         reason = ""
         if acc.platform == "douyin":
             if not save_as_draft:
-                reason = resolve_douyin_publish_access(acc).reason
+                reason = resolve_douyin_publish_access(app_runtime.cfg, acc).reason
         elif acc.status == "invalid" or (acc.platform == "xhs" and not has_creator) or (
             acc.platform != "xhs" and not (has_creator or has_read or acc.cookie)
         ):

@@ -345,6 +345,8 @@ class ContentMediaCleanup(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     path: str
     file_version_json: str
+    source_kind: str = ""
+    source_id: Optional[int] = None
     last_error: str = ""
     last_attempt_at: Optional[datetime] = None
 

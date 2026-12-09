@@ -20,7 +20,7 @@ from app.engine.collection import KeywordCollector
 from app.engine.dm_automation import XhsDmAutomation
 from app.engine.downloader import Downloader
 from app.engine.monitor_helpers import _AccountCheckBusy, _WRITE_SUBMIT_PREFIX, log
-from app.models import (AccountActionTask, CommentTask, CommentWatch, ContentRecord, DanmakuWatch,
+from app.models import (AccountActionTask, CommentTask, CommentWatch, DanmakuWatch,
                         DouyinAccount, KeywordCollectionContent, KeywordCollectionJob,
                         MonitorTarget, PublishTask)
 from app.operations import record_account_operation
@@ -233,21 +233,7 @@ class MonitorEngine(
                     job.finished_at = None
                 s.add(job)
                 recovered += 1
-            for record in s.exec(select(ContentRecord).where(
-                    ContentRecord.download_status.in_(("pending", "downloading")))).all():
-                # Retry eligible reads from persisted source data. A finished
-                # file left behind before the last commit can be reused by the downloader.
-                record.download_status = "failed"
-                record.next_retry_at = None
-                record.error = "服务中断，等待自动或手动重试下载"
-                s.add(record)
-                recovered += 1
-            for record in s.exec(select(KeywordCollectionContent).where(
-                    KeywordCollectionContent.download_status.in_(("pending", "downloading")))):
-                record.download_status = "failed"
-                record.error = "服务中断，请重试采集素材下载"
-                s.add(record)
-                recovered += 1
+            recovered += self._recover_interrupted_downloads(s)
             if recovered:
                 s.commit()
         return recovered

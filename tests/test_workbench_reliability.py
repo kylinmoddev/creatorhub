@@ -21,14 +21,16 @@ from app import db, runtime
 from app.agent.config import AgentSettings
 from app.agent.providers import ModelError, ModelSession
 from app.agent.tools import read_tool
-from app.config import Config
+from app.config import Config, load_config
 from app.diagnostics import build_job_diagnostics
 from app.engine.downloader import Downloader
 from app.engine.monitor import MonitorEngine
+from app.engine.monitor_helpers import MAX_AUTO_RETRY
 from app.event_center import dispatch_event, emit_event
 from app.main import create_app
 from app.models import (AccountWork, ContentMediaCleanup, ContentRecord, ContentTranscript,
-                        DouyinAccount, KeywordCollectionContent, LiveLead, PublishTask, TranscriptBatchJob,
+                        DouyinAccount, KeywordCollectionContent, LiveLead, MonitorTarget, PublishTask, RemixProject,
+                        TranscriptBatchJob,
                         WebhookEvent, WebhookSubscription)
 from app.platforms.facebook.publish import _apply_privacy_range
 from app.platforms._upload_wait import UploadProgressTracker
@@ -315,10 +317,11 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
         self.assertEqual({r["title"] for r in unscoped["transcripts"]}, {"a", "b", "c"})
 
     async def test_recovers_interrupted_download_without_replaying_publish(self):
+        target = self.add(MonitorTarget(sec_uid="fixture"))
         downloading = self.add(ContentRecord(
-            target_id=1, aweme_id="downloading", download_status="downloading"))
-        pending = self.add(ContentRecord(target_id=1, aweme_id="pending", download_status="pending"))
-        completed = self.add(ContentRecord(target_id=1, aweme_id="done", download_status="done"))
+            target_id=target, aweme_id="downloading", download_status="downloading"))
+        pending = self.add(ContentRecord(target_id=target, aweme_id="pending", download_status="pending"))
+        completed = self.add(ContentRecord(target_id=target, aweme_id="done", download_status="done"))
         publish = self.add(PublishTask(status="publishing"))
         engine = MonitorEngine(Config(), None)
         self.assertEqual(engine.recover_interrupted_tasks(), 3)
@@ -327,6 +330,51 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
             self.assertEqual(session.get(ContentRecord, pending).download_status, "failed")
             self.assertEqual(session.get(ContentRecord, completed).download_status, "done")
             self.assertEqual(session.get(PublishTask, publish).status, "uncertain")
+
+    async def test_download_recovery_reuses_retry_budget_and_skips_ineligible_or_canceled_work(self):
+        target = self.add(MonitorTarget(sec_uid="fixture"))
+        eligible = self.add(ContentRecord(
+            target_id=target, aweme_id="eligible", download_status="downloading",
+            retry_count=MAX_AUTO_RETRY - 1,
+        ))
+        exhausted = self.add(ContentRecord(
+            target_id=target, aweme_id="exhausted", download_status="pending",
+            retry_count=MAX_AUTO_RETRY, error="原有的下载错误",
+        ))
+        unsafe = self.add(ContentRecord(
+            target_id=target, aweme_id="no-snapshot", platform="xhs", download_status="downloading",
+        ))
+        orphaned = self.add(ContentRecord(
+            target_id=target + 1, aweme_id="no-target", download_status="downloading",
+        ))
+        engine = MonitorEngine(Config(), None)
+        self.assertEqual(engine.recover_interrupted_tasks(), 4)
+        with db.get_session() as session:
+            for record in (exhausted, unsafe, orphaned):
+                self.assertEqual(session.get(ContentRecord, record).download_status, "skipped")
+            self.assertEqual(session.get(ContentRecord, exhausted).error, "原有的下载错误")
+            self.assertEqual(session.get(ContentRecord, eligible).retry_count, MAX_AUTO_RETRY - 1)
+
+        delayed = self.add(ContentRecord(
+            target_id=target, aweme_id="backoff", download_status="failed",
+            next_retry_at=datetime.utcnow() + timedelta(minutes=2),
+        ))
+        canceled = self.add(ContentRecord(target_id=target, aweme_id="stop", download_status="pending"))
+        interrupted = self.add(ContentRecord(target_id=target, aweme_id="scan", download_status="pending"))
+        manual = self.add(ContentRecord(target_id=target, aweme_id="manual", download_status="downloading"))
+        engine._manual_dl_inflight = {manual, interrupted}
+        self.assertEqual(engine._settle_interrupted_target_downloads(target, allow_retry=False), 1)
+        engine._manual_dl_inflight.discard(interrupted)
+        self.assertEqual(engine._settle_interrupted_target_downloads(target, allow_retry=True), 1)
+        with db.get_session() as session:
+            self.assertEqual(session.get(ContentRecord, canceled).download_status, "skipped")
+            self.assertEqual(session.get(ContentRecord, manual).download_status, "downloading")
+            self.assertEqual(session.get(ContentRecord, delayed).download_status, "failed")
+            self.assertEqual(session.get(ContentRecord, interrupted).download_status, "failed")
+
+        with patch.object(engine, "retry_download", new_callable=AsyncMock) as retry:
+            await engine._retry_failed()
+            self.assertEqual([call.args[0] for call in retry.await_args_list], [eligible, interrupted])
 
     async def test_failed_upload_cleans_up_entire_request(self):
         dest = self.root / "uploads"
@@ -497,6 +545,45 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
                 accepted = await self.client.post(url, json={**arguments, **field})
                 self.assertEqual(accepted.status_code, 200, accepted.text)
 
+    async def test_douyin_explicit_unavailable_mode_blocks_preview_queue_and_worker(self):
+        account = self.add(DouyinAccount(platform="douyin", creator_storage_state="fixture"))
+        video = self.root / "fixture.mp4"
+        video.write_bytes(b"fixture")
+        config_path = self.root / "config.yaml"
+        cfg = Config()
+        task = self.add(PublishTask(platform="douyin", account_id=account, media_type="video",
+                                   media_json=json.dumps([str(video)])))
+        request = {"media_type": "video", "media_paths": [str(video)], "title": "示例"}
+        engine = MonitorEngine(cfg, Mock())
+        with patch.object(runtime, "cfg", cfg), patch(
+                "app.engine.publish_jobs.publish_douyin", new_callable=AsyncMock) as browser:
+            for mode in ("api", "hybrid", "cli"):
+                with self.subTest(mode=mode):
+                    config_path.write_text(f"engine: {{douyin_publish_mode: {mode}}}\n"
+                                           f"storage: {{db_path: '{self.db_path}'}}", encoding="utf-8")
+                    cfg.engine.douyin_publish_mode = load_config(str(config_path)).engine.douyin_publish_mode
+                    self.assertEqual(cfg.engine.douyin_publish_mode, mode)
+                    preview = await self.client.get("/api/publish/douyin-access", params={"account_ids": account})
+                    access = preview.json()[str(account)]
+                    self.assertEqual(access["channel"], "")
+                    self.assertIn(mode, access["reason"])
+                    for url, field in (("/api/publish", {"account_id": account}),
+                                       ("/api/matrix/publish-batch", {"account_ids": [account]})):
+                        response = await self.client.post(url, json={**request, **field})
+                        self.assertEqual(response.status_code, 422, response.text)
+                        self.assertIn(access["reason"], response.text)
+                    if mode == "api":
+                        result = await engine._publish_task_locked(task, scheduled=False, expected_account_id=account)
+                        self.assertTrue(result["deferred"])
+                        self.assertEqual(result["error"], access["reason"])
+            cfg.engine.douyin_publish_mode = "auto"
+            preview = await self.client.get("/api/publish/douyin-access", params={"account_ids": account})
+            self.assertEqual(preview.json()[str(account)]["channel"], "browser")
+            browser.assert_not_awaited()
+            engine.browser.identity_for.assert_not_called()
+        with db.get_session() as session:
+            self.assertEqual(list(session.exec(select(PublishTask.id))), [task])
+
     async def test_douyin_browser_disconnect_after_submit_requires_confirmation(self):
         account = self.add(DouyinAccount(platform="douyin", creator_storage_state="fixture"))
         video = self.root / "fixture.mp4"
@@ -572,6 +659,50 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
         self.assertFalse(file.exists())
         self.assertEqual(build_job_diagnostics()["file_cleanup_pending"], 0)
 
+    async def test_cleanup_retains_remix_source_by_project_id_scene_path_and_canvas(self):
+        for reference in ("project_id", "scene_path", "canvas_path"):
+            with self.subTest(reference=reference):
+                media = self.root / f"{reference}_1.mp4"
+                media.write_bytes(b"fixture")
+                record = self.add(ContentRecord(target_id=1, aweme_id=reference, local_path=str(media)))
+                project = RemixProject(source_kind="local")
+                if reference == "project_id":
+                    project.source_kind = "monitor"
+                    project.source_id = record
+                elif reference == "scene_path":
+                    project.spec_json = json.dumps({
+                        "scenes": [{"visual": {"kind": "video_clip", "source_path": str(media)}}],
+                    })
+                else:
+                    project.canvas_graph_json = json.dumps({
+                        "nodes": [{"data": {"ref_inputs": [{"path": str(media)}]}}],
+                    })
+                self.add(project)
+                if reference == "canvas_path":
+                    response = await self.client.post("/api/matrix/media-hub/delete", json={
+                        "items": [{"source_kind": "monitor", "id": record}], "with_files": True,
+                    })
+                else:
+                    response = await self.client.delete(f"/api/contents/{record}")
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["cleanup_reasons"], {"remix_project_reference": 1})
+                self.assertEqual(response.json()["files_retained"], 1)
+                self.assertEqual(response.json()["files_removed"], 0)
+                self.assertEqual(media.read_bytes(), b"fixture")
+                with db.get_session() as session:
+                    self.assertIsNone(session.get(ContentRecord, record))
+
+    async def test_cleanup_does_not_retain_sources_of_deleted_remix_projects(self):
+        media = self.root / "discarded_1.mp4"
+        media.write_bytes(b"fixture")
+        record = self.add(ContentRecord(target_id=1, aweme_id="discarded", local_path=str(media)))
+        project = self.add(RemixProject(source_kind="monitor", source_id=record))
+        response = await self.client.delete(f"/api/remix/projects/{project}")
+        self.assertEqual(response.status_code, 200, response.text)
+        response = await self.client.delete(f"/api/contents/{record}")
+        self.assertEqual(response.json()["files_removed"], 1)
+        self.assertFalse(media.exists())
+
     async def test_database_failure_does_not_delete_monitor_media(self):
         media = self.root / "job_1.mp4"
         media.write_bytes(b"fixture")
@@ -590,7 +721,7 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
         engine = MonitorEngine(Config(), None)
         self.assertEqual(engine.recover_interrupted_tasks(), 1)
         with db.get_session() as session:
-            self.assertEqual(session.get(KeywordCollectionContent, content).download_status, "failed")
+            self.assertEqual(session.get(KeywordCollectionContent, content).download_status, "skipped")
 
     async def test_proxy_failure_rolls_back_only_the_new_certificate(self):
         ca = Mock()

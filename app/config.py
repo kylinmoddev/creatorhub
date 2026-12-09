@@ -108,7 +108,7 @@ class EngineConfig:
     douyin_followers_mode: str = "hybrid"    # hybrid | api | browser
     douyin_dm_sync_mode: str = "hybrid"      # hybrid | api | browser
     douyin_creator_danmaku_mode: str = "hybrid"  # hybrid | api | browser
-    douyin_publish_mode: str = "browser"     # browser (api reserved)
+    douyin_publish_mode: str = "browser"     # auto / browser; other explicit modes are blocked
     # browser=页面写入(默认推荐，真机拟人交互)；api=仅网页 HTTP/imapi；hybrid=API 优先、明确拒绝时页面回退。
     # 不确定的网络结果一律不回退，避免重复提交非幂等写请求。
     douyin_write_mode: str = "browser"       # 默认真机浏览器写入，避免无 DTrait 直连高频触发风控
@@ -312,12 +312,9 @@ def load_config(path: str | None = None) -> Config:
             mode = str(getattr(cfg.engine, name, default) or default).strip().lower()
             setattr(cfg.engine, name, mode if mode in {"hybrid", "api", "browser"}
                     else default)
-        for name, default in (
-                ("douyin_publish_mode", "browser"),
-                ("douyin_write_mode", "browser")):
-            mode = str(getattr(cfg.engine, name, default) or default).strip().lower()
-            setattr(cfg.engine, name, mode if mode in {"hybrid", "api", "browser"}
-                    else default)
+        cfg.engine.douyin_publish_mode = str(cfg.engine.douyin_publish_mode or "browser").strip().lower()
+        write_mode = str(cfg.engine.douyin_write_mode or "browser").strip().lower()
+        cfg.engine.douyin_write_mode = write_mode if write_mode in {"hybrid", "api", "browser"} else "browser"
         cfg.engine.douyin_open_cli_enabled = bool(cfg.engine.douyin_open_cli_enabled)
         cfg.engine.douyin_open_cli_path = str(cfg.engine.douyin_open_cli_path or "").strip()
         cfg.engine.douyin_open_cli_timeout_seconds = max(
