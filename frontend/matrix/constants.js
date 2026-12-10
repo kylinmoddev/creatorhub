@@ -34,14 +34,26 @@ export const GROUP_COLOR_META = {
 export async function matrixApi(path, opts) {
   if (typeof window.api === "function") return window.api(path, opts);
   const send = async options => {
-    const res = await fetch(path, { credentials: "same-origin", ...options });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      const error = new Error(body.detail || `请求失败 (${res.status})`);
-      error.status = res.status;
-      throw error;
+    const fetchOpts = { credentials: "same-origin", ...options };
+    const method = (fetchOpts.method || "GET").toUpperCase();
+    let timer = null;
+    if (method === "GET" && !fetchOpts.signal && typeof AbortController === "function") {
+      const controller = new AbortController();
+      fetchOpts.signal = controller.signal;
+      timer = setTimeout(() => controller.abort(), 30000);
     }
-    return res.json();
+    try {
+      const res = await fetch(path, fetchOpts);
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        const error = new Error(body.detail || `请求失败 (${res.status})`);
+        error.status = res.status;
+        throw error;
+      }
+      return res.json();
+    } finally {
+      clearTimeout(timer);
+    }
   };
   return window.CreatorHubSubmissions
     ? window.CreatorHubSubmissions.run(path, opts || {}, send)

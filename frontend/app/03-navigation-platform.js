@@ -215,6 +215,9 @@ const PAGE_META = {
   hub: {
     title: "矩阵数据与私信", desc: "横向对比全部账号涨粉、播放、0播异常与全平台聚合私信，或下钻单账号明细。"
   },
+  "growth-monitor": {
+    title: "作品增长监控", desc: "持续记录作品播放量、点赞量历史变化，计算真实增量与每小时增速，并在达标或起量时自动预警。"
+  },
   "tiktok-tools": {
     title: "用户互动", desc: "搜索其他 TikTok 用户并创建关注、取关、私信、评论或回复任务。"
   },
@@ -234,7 +237,7 @@ const PAGE_META = {
     title: "链接下载", desc: "从分享文案识别链接，检查媒体信息并下载到本地。"
   },
   notifications: {
-    title: "通知渠道", desc: "配置 Bark、钉钉或 Telegram，及时接收任务提醒。"
+    title: "通知渠道", desc: "配置飞书、钉钉、Bark、Telegram 与 Webhook，支持按事件订阅、发送前测试与推送记录追踪。"
   },
   settings: {
     title: "设置", desc: "管理外观、下载、AI 文案与采集运行配置。"
@@ -264,6 +267,8 @@ function updatePageContext(name = CURRENT_TAB) {
     } else if (name === "hub") {
       effectiveTitle = "数据与私信";
       effectiveDesc = `对比 ${pfName} 各账号涨粉、播放、0播异常与聚合私信，或下钻单账号明细。`;
+    } else if (name === "growth-monitor") {
+      effectiveDesc = `追踪 ${pfName} 自有账号、创作者主页或指定作品的播放与点赞增长曲线，触发阈值自动推送预警。`;
     } else if (name === "publish") {
       effectiveDesc = `支持 ${pfName} 单账号精细发布或同平台多账号错峰群发。`;
     }
@@ -419,17 +424,17 @@ function applyPlatformUI() {
     if (pubType.value !== before) onPubType();
   }
   const pubSub = $("pub-head-sub");
-  if (pubSub) pubSub.textContent = dy ? "上传图集 / 视频到抖音创作平台(实验性)"
-    : ks ? "上传图集 / 视频到快手创作平台(实验性)"
-    : sph ? "上传图集 / 视频到视频号助手(实验性)"
-    : tk ? "上传视频到 TikTok Studio(实验性)"
+  if (pubSub) pubSub.textContent = dy ? "上传图集 / 视频到抖音创作平台"
+    : ks ? "上传图集 / 视频到快手创作平台"
+    : sph ? "上传图集 / 视频到视频号助手（支持合集、剧集/小程序/公众号链接挂载与草稿箱）"
+    : tk ? "上传视频到 TikTok Studio"
     : bili ? "上传图文动态 / 视频稿件到哔哩哔哩创作中心"
     : ig ? "上传单图 / 轮播 / Reels / Story 到 Instagram"
     : tw ? "发布纯文本 / 图集（最多 4 图） / 视频推文到 X (Twitter)"
     : fb ? "发布纯文本 / 图集（最多 20 图） / 视频到 Facebook 个人主页、公共主页、群组或 Story"
     : yt ? "通过 YouTube Studio 上传常规视频或 Shorts（支持品牌频道切换、标签/播单/缩略图与首评）"
     : rn ? "上传图集 / 视频到海外小红书 creator.rednote.com"
-    : "上传图集 / 视频到小红书(实验性)";
+    : "上传图集 / 视频到小红书创作平台";
   if ($("pub-head-lead")) $("pub-head-lead").textContent = tw ? "发布推文" : fb ? "发布帖子" : yt ? "上传视频" : (ks || dy || sph || tk || bili || ig) ? "发布作品" : "发布笔记";
   const titleCap = fb ? 5000 : tw ? ($("pub-tw-long")?.value === "1" ? 4000 : 280) : ig ? 2200 : yt ? 100 : bili ? 80 : rn ? 40 : dy ? 30 : sph ? 16 : 20;
   if ($("pub-title-label-text")) $("pub-title-label-text").textContent = fb ? `首行标题（可选，正文与话题合并 ≤${titleCap} 字）` : tw ? `推文首行标题（可选，合并总重 ≤${titleCap}）` : yt ? `视频标题（必填，≤${titleCap} 字符）` : rn ? "标题(≤20 汉字 / 40 英文字符)" : `标题(≤${titleCap} 字)`;
@@ -1059,13 +1064,25 @@ function switchTab(name, pushHistory = false) {
     else if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   } catch (e) {}
   updatePageContext(name);
+  requestAnimationFrame(() => window.dispatchEvent(new Event("creatorhub:layout")));
   window.scrollTo({ top: 0, behavior: "auto" });
   if (changed) requestAnimationFrame(() => {
     const title = $("page-title");
     if (title && (!activePanel || !activePanel.contains(document.activeElement))) title.focus({ preventScroll: true });
   });
-  if (name === "hub") { refreshHubSummary(); refreshHubPanel(); }
+  if (name === "hub") {
+    if (typeof TRANSPORT_MATRIX !== "undefined" && !TRANSPORT_MATRIX && typeof refreshTransportMatrix === "function") refreshTransportMatrix();
+    refreshHubSummary();
+    refreshHubPanel();
+  }
   else stopDmStream();   // 离开本账号管理即断开私信实时流
+  if (name === "accounts") {
+    if (typeof refreshBrowserRuntimes === "function") refreshBrowserRuntimes();
+    if (typeof refreshProxies === "function") refreshProxies();
+  }
+  if (name === "settings" && typeof loadSettings === "function") {
+    loadSettings({ full: true });
+  }
   if (name === "share-download") {
     loadShareAccounts();
     refreshShareHistory();
@@ -1075,7 +1092,8 @@ function switchTab(name, pushHistory = false) {
   if (name === "youtube-tools") populateYouTubeToolsAccounts();
   if (name === "queue") refreshTaskQueue();
   if (name === "risk-control") refreshRiskCenter();
-  if (changed && !["hub", "share-download", "collections", "queue", "risk-control"].includes(name)) loop();
+  if (name === "notifications") { refreshChannels(); refreshNotificationHistory(true); refreshWebhooks(); }
+  if (changed && !["hub", "share-download", "collections", "queue", "risk-control", "notifications", "settings"].includes(name)) loop();
 }
 
 

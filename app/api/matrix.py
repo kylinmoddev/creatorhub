@@ -54,6 +54,7 @@ from app.models import (
     RemixProject,
     ShareDownloadRecord,
 )
+from app.platforms.channels.options import validate_channels_options
 from app.platforms.douyin.open_cli import read_account_cli_meta
 from app.platforms.douyin.publish_access import resolve_douyin_publish_access
 from app.platforms.rednote import has_web_session as rednote_has_web_session, weighted_truncate
@@ -236,7 +237,7 @@ def _account_health_state(
         return "risk"
     if same_platform_shared_proxy:
         return "shared_proxy"
-    if str(acc.browser_backend or "").strip().lower() == "bitbrowser":
+    if str(acc.browser_backend or "").strip().lower() == "adspower":
         return "healthy"
     if not acc.proxy and (
         acc.platform in {"tiktok", "rednote", "instagram", "twitter", "facebook", "youtube"}
@@ -805,7 +806,7 @@ async def list_matrix_accounts(platform: str = ""):
                 "cross_platform_shared": cross_pf_shared,
                 "proxy_warnings": (
                     []
-                    if str(acc.browser_backend or "").strip().lower() == "bitbrowser"
+                    if str(acc.browser_backend or "").strip().lower() == "adspower"
                     else proxy_warns
                 ),
                 "exit_ip": acc.exit_ip or "",
@@ -824,7 +825,7 @@ async def list_matrix_accounts(platform: str = ""):
                 "worker_running": aid in running_workers or int(t_roll.get("running", 0)) > 0,
                 "profile_isolated": (
                     True
-                    if str(acc.browser_backend or "").strip().lower() == "bitbrowser"
+                    if str(acc.browser_backend or "").strip().lower() == "adspower"
                     else bool(p_key and profile_counts.get(p_key) == 1)
                 ),
                 "monitor_count": mon_counts.get(aid, 0),
@@ -979,8 +980,8 @@ async def batch_operate_accounts(body: AccountBatchActionIn):
         runtime_id = str(body.browser_runtime_id or "").strip()
         if requested not in ACCOUNT_BROWSER_BACKENDS:
             raise HTTPException(400, "浏览器后端取值无效")
-        if requested == "bitbrowser":
-            raise HTTPException(400, "比特浏览器需为每个账号逐个绑定独立窗口 ID，请在单个账号的「切换浏览器内核」中配置")
+        if requested == "adspower":
+            raise HTTPException(400, "AdsPower 需为每个账号逐个绑定独立环境 ID，请在单个账号的「切换浏览器内核」中配置")
         status = browser_runtimes_service._browser_backend_status(requested, runtime_id)
         if not status["available"]:
             raise HTTPException(400, f"所选浏览器内核不可用：{status['detail']}")
@@ -2572,6 +2573,8 @@ class MatrixPublishOverrideIn(BaseModel):
     tw_options: dict[str, Any] = PydanticField(default_factory=dict)
     fb_options: dict[str, Any] = PydanticField(default_factory=dict)
     yt_options: dict[str, Any] = PydanticField(default_factory=dict)
+    channels_options: dict[str, Any] = PydanticField(default_factory=dict)
+    location: str | None = None
 
 
 class MatrixBatchPublishIn(BaseModel):
@@ -2678,6 +2681,22 @@ def _create_matrix_batch_publish(session, body: MatrixBatchPublishIn) -> dict:
             or (ov.cover_path if (ov and ov.cover_path is not None) else body.cover_path)
             or ""
         )
+        channels_opts: dict[str, Any] = {}
+        eff_location = (ov.location if (ov and ov.location is not None) else body.location or "").strip()[:60]
+        if acc.platform == "shipinhao":
+            channels_opts, ch_err = validate_channels_options(
+                (ov.channels_options if ov else {}) or {},
+                media_type=body.media_type,
+                allow_incomplete_for_draft=save_as_draft,
+            )
+            if ch_err:
+                skipped.append({
+                    "account_id": aid,
+                    "account_name": _account_display_name(acc, aid),
+                    "platform": acc.platform,
+                    "reason": ch_err,
+                })
+                continue
 
         # 校验该平台媒体合法性（优先使用账号专属派生变体文件覆盖）
         acc_media_ov = [str(p).strip() for p in (body.account_media_overrides.get(aid) or []) if str(p).strip()]
@@ -2746,7 +2765,7 @@ def _create_matrix_batch_publish(session, body: MatrixBatchPublishIn) -> dict:
             title=norm_title,
             desc=eff_desc,
             topics=eff_topics,
-            location=(body.location or "").strip()[:60],
+            location=eff_location,
             cover_path=eff_cover,
             publish_action=publish_action,
             status="draft" if save_as_draft else "pending",
@@ -2757,6 +2776,7 @@ def _create_matrix_batch_publish(session, body: MatrixBatchPublishIn) -> dict:
             tw_options_json=json.dumps((ov.tw_options if ov else {}) or {}, ensure_ascii=False),
             fb_options_json=json.dumps(fb_opts, ensure_ascii=False),
             yt_options_json=json.dumps(yt_opts, ensure_ascii=False),
+            channels_options_json=json.dumps(channels_opts, ensure_ascii=False),
             scheduled_at=sched_time,
             scheduled_at_is_utc=True,
             source_platform=body.source_platform or "",

@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 import asyncio
 import json
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, Field as PydanticField, StrictInt
 from sqlalchemy import func, or_
 from sqlmodel import select
 
@@ -409,7 +410,9 @@ class RepostIn(BaseModel):
     visibility: str = "public"           # 抖音:public | friends | private
     allow_save: bool = True              # 抖音:是否允许他人保存
     media_order: list[StrictInt] | None = None  # 剔除/调序后保留的图片原始序号(按新顺序);None=全部原序
-    media_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    media_revision: str | None = PydanticField(default=None, pattern=r"^[a-f0-9]{64}$")
+    location: str = ""                   # 视频号:位置 POI(可选)
+    channels_options: dict[str, Any] = PydanticField(default_factory=dict)  # 视频号扩展参数(合集/剧集/小程序/公众号链接等)
 
 
 async def _repost_content(cid: int, body: RepostIn, target_platform: str, request: Request = None):
@@ -441,10 +444,22 @@ async def _repost_content(cid: int, body: RepostIn, target_platform: str, reques
             elif not (acc.creator_storage_state or has_creator_cookies(acc.storage_state)):
                 raise HTTPException(400, "请先完成小红书扫码登录或创作者登录")
             cover_path = _validate_cover_path(body.cover_path)
+            channels_opts: dict[str, Any] = {}
+            if target_platform == "shipinhao":
+                from app.platforms.channels.options import validate_channels_options
+                channels_opts, ch_err = validate_channels_options(
+                    body.channels_options,
+                    media_type="video" if rec.media_type == "video" else "images",
+                    allow_incomplete_for_draft=bool(body.save_as_draft),
+                )
+                if ch_err:
+                    raise HTTPException(422, ch_err)
             try:
                 tid = app_runtime.engine.create_relay_publish(
                     cid, body.account_id, target_platform=target_platform,
                     title=body.title, desc=body.desc, topics=body.topics,
+                    location=body.location,
+                    channels_options=channels_opts,
                     cover_path=cover_path,
                     publish_action=publish_action,
                     save_as_draft=bool(body.save_as_draft),

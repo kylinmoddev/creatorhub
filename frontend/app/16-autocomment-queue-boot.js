@@ -1750,13 +1750,13 @@ async function refreshTaskQueue(resetPage = false) {
   }
 }
 
-async function refreshTaskQueueBadge() {
+async function refreshTaskQueueBadge({ quiet = true } = {}) {
   if (TASK_QUEUE_BADGE_LOADING || CURRENT_TAB === "queue") return;
   const isCurrent = beginViewRequest("task-queue-badge");
   TASK_QUEUE_BADGE_LOADING = true;
   try {
     const params = new URLSearchParams({ platform: GLOBAL_MODE ? "all" : PLATFORM });
-    const data = await api("/api/task-queue/summary?" + params.toString());
+    const data = await api("/api/task-queue/summary?" + params.toString(), quiet ? { quiet: true } : undefined);
     if (!isCurrent() || CURRENT_TAB === "queue") return;
     globalThis.CreatorHubWorkbench?.queueSummary?.(data.summary || {});
     const badge = $("tb-queue");
@@ -1816,7 +1816,7 @@ async function loop() {
   const editing = focused && focused.matches("input, textarea, select, .cs-trg, .dt-trg, [contenteditable='true']");
   const refreshers = {
     overview: [refreshOverviewSummary, refreshOverviewChart],
-    accounts: [refreshAccounts],
+    accounts: [() => refreshAccounts({ quiet: true })],
     monitors: [refreshMonitors, refreshContents],
     comments: [refreshWatches, refreshComments],
     danmaku: [refreshDanmakuWatches, refreshDanmaku],
@@ -1827,8 +1827,8 @@ async function loop() {
     queue: [refreshTaskQueue],
     hub: [refreshHubSummary],
   };
-  const jobs = editing ? [] : (refreshers[tab] || []);
-  if (tab !== "queue") jobs.push(refreshTaskQueueBadge);
+  const jobs = editing ? [] : [...(refreshers[tab] || [])];
+  if (tab !== "queue") jobs.push(() => refreshTaskQueueBadge({ quiet: true }));
   try {
     const results = await Promise.allSettled(jobs.map(fn => Promise.resolve().then(() => fn())));
     const failed = _apiFailures > failuresBefore || results.some(result => result.status === "rejected");
@@ -1863,7 +1863,7 @@ GLOBAL_MODE = (() => { try { const g = localStorage.getItem("dym-global"); retur
 if ($("queue-platform") && GLOBAL_MODE) $("queue-platform").value = "all";
 
 // restore last-selected section (default: 总览);旧版四个独立页已并入「账号管理」
-const VALID_TABS = ["overview", "media-hub", "remix-studio", "accounts", "risk-control", "queue", "collections", "monitors", "comments", "danmaku", "hub", "tiktok-tools", "youtube-tools", "publish", "autocomment", "share-download", "notifications", "settings"];
+const VALID_TABS = ["overview", "media-hub", "remix-studio", "accounts", "risk-control", "queue", "collections", "monitors", "comments", "danmaku", "hub", "growth-monitor", "tiktok-tools", "youtube-tools", "publish", "autocomment", "share-download", "notifications", "settings"];
 const LEGACY_HUB_TABS = ["myworks", "following", "fans", "dm"];
 switchTab((() => {
   try {
@@ -1890,7 +1890,7 @@ updateTaskQueuePlatformLabel();
 setupMonitorInterval("t-interval", 300);
 setupMonitorInterval("w-interval", 600);
 setupMonitorInterval("d-w-interval", 0, true);
-onTypeChange(); bindPubFilePicker(); onPubType(); populateWatchAccount(); applyDanmakuForm(); resetAcReviewDefaultForPlatform(PLATFORM); onAcMode(); loadSettings(); refreshAccounts(); refreshBrowserRuntimes(); refreshProxies(); refreshChannels(); window.CreatorHubProgress?.start?.(); loop();
+onTypeChange(); bindPubFilePicker(); onPubType(); populateWatchAccount(); applyDanmakuForm(); resetAcReviewDefaultForPlatform(PLATFORM); onAcMode(); if (CURRENT_TAB !== "settings") loadSettings({ full: false, quiet: true }); refreshAccounts({ quiet: true }); window.CreatorHubProgress?.start?.(); if (CURRENT_TAB === "accounts") { refreshTaskQueueBadge({ quiet: true }); POLL_TIMER = setTimeout(loop, POLL_DELAY); } else { loop(); }
 enhanceAllSelects();   // 把所有原生 <select> 升级为美化下拉
 if (typeof syncShareHistoryPlatformControl === "function") syncShareHistoryPlatformControl();
 enhanceAllMetaControls(); // 分组/标签：当前平台词库下拉，可搜索并新增
@@ -2017,8 +2017,9 @@ window.CreatorHubBridge = {
       danmaku: [refreshDanmakuWatches, refreshDanmaku], collections: [refreshCollections],
       queue: [refreshTaskQueue], publish: [refreshPublish, () => window.dispatchEvent(new Event("creatorhub:matrix:refresh"))],
       autocomment: [refreshCommentRules, refreshCommentTasks],
-      notifications: [refreshChannels, refreshWebhooks], settings: [loadSettings],
+      notifications: [refreshChannels, refreshNotificationHistory, refreshWebhooks], settings: [loadSettings],
       "risk-control": [refreshRiskCenter], hub: [refreshHubSummary, refreshHubPanel, () => window.dispatchEvent(new Event("creatorhub:matrix:refresh"))],
+      "growth-monitor": [() => window.dispatchEvent(new Event("creatorhub:growth:refresh"))],
       "share-download": [refreshShareHistory],
     };
     await Promise.allSettled((refreshers[CURRENT_TAB] || []).map(fn => Promise.resolve().then(() => fn())));
