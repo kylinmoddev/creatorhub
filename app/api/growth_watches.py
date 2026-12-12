@@ -763,6 +763,8 @@ async def list_growth_watches(
     platform: str | None = None,
     enabled: str | None = None,
     q: str = "",
+    page: int | None = None,
+    page_size: int = 20,
 ):
     pf = (platform or "").strip().lower()
     if pf in {"all", ""}:
@@ -843,26 +845,61 @@ async def list_growth_watches(
             or query_text in str(it["platform_label"]).lower()
         ]
 
-    return {"kpi": kpi, "items": items}
+    total = len(items)
+    if page is not None:
+        safe_page = max(1, int(page or 1))
+        safe_size = max(1, min(100, int(page_size or 20)))
+        pages = max(1, (total + safe_size - 1) // safe_size)
+        safe_page = min(safe_page, pages)
+        start = (safe_page - 1) * safe_size
+        return {
+            "kpi": kpi,
+            "items": items[start:start + safe_size],
+            "page": safe_page,
+            "page_size": safe_size,
+            "total": total,
+            "pages": pages,
+            "has_prev": safe_page > 1,
+            "has_next": safe_page < pages,
+        }
+    return {"kpi": kpi, "items": items, "total": total}
 
 
 @router.get("/api/growth-watches/alerts")
 async def list_growth_alerts(
     platform: str | None = None,
     watch_id: int | None = None,
+    page: int = 1,
+    page_size: int | None = None,
     limit: int = 100,
 ):
-    limit = max(1, min(int(limit or 100), 500))
     pf = (platform or "").strip().lower()
     if pf in {"all", ""}:
         pf = ""
     with get_session() as s:
-        stmt = select(WorkGrowthAlertLog).order_by(WorkGrowthAlertLog.created_at.desc(), WorkGrowthAlertLog.id.desc())
+        filters = []
         if pf:
-            stmt = stmt.where(WorkGrowthAlertLog.platform == pf)
+            filters.append(WorkGrowthAlertLog.platform == pf)
         if watch_id:
-            stmt = stmt.where(WorkGrowthAlertLog.watch_id == watch_id)
-        rows = list(s.exec(stmt.limit(limit)).all())
+            filters.append(WorkGrowthAlertLog.watch_id == watch_id)
+        total = int(
+            s.exec(select(func.count(WorkGrowthAlertLog.id)).where(*filters)).one() or 0
+        )
+        stmt = (
+            select(WorkGrowthAlertLog)
+            .where(*filters)
+            .order_by(WorkGrowthAlertLog.created_at.desc(), WorkGrowthAlertLog.id.desc())
+        )
+        if page_size is not None:
+            safe_size = max(1, min(200, int(page_size or 20)))
+            pages = max(1, (total + safe_size - 1) // safe_size)
+            safe_page = min(max(1, int(page or 1)), pages)
+            rows = list(s.exec(stmt.offset((safe_page - 1) * safe_size).limit(safe_size)).all())
+        else:
+            safe_size = max(1, min(int(limit or 100), 500))
+            safe_page = 1
+            pages = max(1, (total + safe_size - 1) // safe_size)
+            rows = list(s.exec(stmt.limit(safe_size)).all())
         wids = {int(r.watch_id) for r in rows if r.watch_id}
         watch_titles = (
             {
@@ -872,7 +909,15 @@ async def list_growth_alerts(
             }
             if wids else {}
         )
-        return {"items": [_alert_log_dict(r, watch_titles) for r in rows]}
+        return {
+            "items": [_alert_log_dict(r, watch_titles) for r in rows],
+            "page": safe_page,
+            "page_size": safe_size,
+            "total": total,
+            "pages": pages,
+            "has_prev": safe_page > 1,
+            "has_next": safe_page < pages,
+        }
 
 
 @router.get("/api/growth-watches/export.xlsx")
@@ -1360,6 +1405,10 @@ async def update_growth_watch(watch_id: int, body: GrowthWatchUpdate):
         if body.interval_seconds is not None:
             w.interval_seconds = int(body.interval_seconds)
         if body.enabled is not None:
+            if body.enabled and w.account_id:
+                bound_acc = s.get(DouyinAccount, w.account_id)
+                if not bound_acc or bound_acc.platform != w.platform or bound_acc.status != "active":
+                    raise HTTPException(400, "绑定账号不存在或登录态已失效，无法启用增长监控；请先重新登录或更换有效账号")
             w.enabled = bool(body.enabled)
         if body.notify_enabled is not None:
             w.notify_enabled = bool(body.notify_enabled)
@@ -1477,8 +1526,13 @@ async def trigger_growth_watch_scan(watch_id: int):
     if app_runtime.engine is None:
         raise HTTPException(503, "后台监控引擎未就绪")
     with get_session() as s:
-        if s.get(WorkGrowthWatch, watch_id) is None:
+        w = s.get(WorkGrowthWatch, watch_id)
+        if w is None:
             raise HTTPException(404, "增长监控任务不存在")
+        if w.account_id:
+            acc = s.get(DouyinAccount, w.account_id)
+            if not acc or acc.platform != w.platform or acc.status != "active":
+                raise HTTPException(400, "绑定账号不存在或登录态已失效，无法立即采集；请先重新登录或更换有效账号")
     return await app_runtime.engine.scan_growth_watch(watch_id)
 
 

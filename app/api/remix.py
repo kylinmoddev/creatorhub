@@ -13,6 +13,7 @@ import uuid
 from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field as PydanticField, ValidationError
+from sqlalchemy import func
 from sqlmodel import select
 
 from app.agent.privacy import redact
@@ -38,6 +39,7 @@ from ..remix.config import (
     all_recipes,
     find_recipe,
     get_remix_settings,
+    list_available_voices,
     public_remix_settings,
     resolve_runtime_mediagen_channel,
     resolve_runtime_tts,
@@ -53,6 +55,7 @@ from ..remix.pipeline import (
     generate_matrix_variants,
     serialize_job,
     serialize_project,
+    transcribe_remix_project_audio,
 )
 from ..remix.probe import MediaProbeError, extract_video_frame_jpg
 from ..remix.schema import RemixSpec, VariantPolicySpec
@@ -579,6 +582,86 @@ class AiDirectIn(BaseModel):
     instruction: str = ""
     channel_id: str = ""
     model: str = ""
+    voice: str = ""
+
+
+class ProjectTranscribeIn(BaseModel):
+    force: bool = False
+    language: str = ""
+    spec: dict[str, Any] | None = None
+
+
+@router.post("/api/remix/projects/{project_id:int}/transcribe")
+async def transcribe_remix_project_endpoint(
+    project_id: int,
+    body: ProjectTranscribeIn | None = Body(default=None),
+):
+    """在二创工坊内一键对源视频执行语音识别（ASR / 多模态音频直出），回填真实口播台词与精确分镜时间轴。"""
+    req = body or ProjectTranscribeIn()
+    try:
+        return await transcribe_remix_project_audio(
+            project_id,
+            force=bool(req.force),
+            language=(req.language or "").strip(),
+            spec_override=req.spec,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(400, redact(str(exc) or exc.__class__.__name__)) from None
+
+
+class ProjectVoiceIn(BaseModel):
+    voice: str = PydanticField(default="", max_length=320)
+    scene_ids: list[str] = PydanticField(default_factory=list)
+    enable_tts: bool = False
+    speed: float | None = PydanticField(default=None, ge=0.6, le=1.8)
+    spec: dict[str, Any] | None = None
+
+
+@router.post("/api/remix/projects/{project_id:int}/voice")
+async def apply_project_voice_endpoint(project_id: int, body: ProjectVoiceIn):
+    """一键为当前工程全部分镜（或指定分镜）应用自定义复刻音色/预设音色，留空表示跟随全局默认音色。"""
+    target_voice = (body.voice or "").strip()
+    target_ids = {sid.strip() for sid in (body.scene_ids or []) if sid and sid.strip()}
+
+    with get_session() as session:
+        proj = session.get(RemixProject, project_id)
+        if not proj:
+            raise HTTPException(404, "二创工程不存在")
+        try:
+            cur_spec = (
+                RemixSpec.model_validate(body.spec)
+                if body.spec is not None
+                else RemixSpec.model_validate_json(proj.spec_json or "{}")
+            )
+        except ValidationError as exc:
+            raise _validation_http_error(exc) from None
+
+        updated = 0
+        for sc in cur_spec.scenes:
+            if target_ids and sc.id not in target_ids:
+                continue
+            sc.narration.voice = target_voice
+            if body.speed is not None:
+                sc.narration.speed = round(float(body.speed), 2)
+            if body.enable_tts:
+                sc.audio_mode = "tts_replace"
+                sc.original_volume = 0.0
+            updated += 1
+
+        proj.spec_json = json.dumps(cur_spec.model_dump(mode="json"), ensure_ascii=False)
+        proj.spec_hash = cur_spec.compute_spec_hash()
+        proj.updated_at = datetime.utcnow()
+        session.add(proj)
+        session.commit()
+        session.refresh(proj)
+        return {
+            "ok": True,
+            "voice": target_voice,
+            "updated_scenes": updated,
+            "project": serialize_project(proj, include_spec=True),
+        }
 
 
 @router.post("/api/remix/projects/{project_id:int}/ai-direct")
@@ -652,6 +735,7 @@ async def ai_direct_project_endpoint(project_id: int, body: AiDirectIn | None = 
                 duration_seconds=dur,
                 recipe_id=req.recipe_id or base_spec.recipe_id,
                 target_platform=eff_pf_prog,
+                voice_override=req.voice,
             )
             usage: dict[str, Any] = {"mode": "local_smart_cut", "fallback": False}
         except RemixDirectorError as exc:
@@ -701,6 +785,7 @@ async def ai_direct_project_endpoint(project_id: int, body: AiDirectIn | None = 
                 extra_instruction=req.instruction,
                 channel_id_override=req.channel_id,
                 model_override=req.model,
+                voice_override=req.voice,
                 duration_seconds=dur,
                 allow_local_fallback=True,
                 on_progress=_on_ai_prog,
@@ -866,9 +951,8 @@ async def vlm_assist_project_endpoint(project_id: int, body: VlmAssistIn):
             raise HTTPException(404, "二创工程不存在")
         src = _resolve_project_primary_source(proj, scene_id=body.scene_id)
 
+    from ..remix.director import RemixDirectorError, run_vlm_visual_assist
     try:
-        from ..remix.director import RemixDirectorError, run_vlm_visual_assist
-
         result = await run_vlm_visual_assist(src, action=body.action)
         return {"ok": True, **result}
     except RemixDirectorError as exc:
@@ -1246,9 +1330,8 @@ async def preview_scene_tts_endpoint(project_id: int, scene_id: str, body: Scene
     speed = req.speed if body is not None else (sc.narration.speed if sc else 1.0)
     lang = req.language or (sc.narration.language if sc else "zh")
 
+    from ..remix.tts import TtsSynthesisError, audio_file_to_data_uri, synthesize_scene_narration
     try:
-        from ..remix.tts import TtsSynthesisError, audio_file_to_data_uri, synthesize_scene_narration
-
         clip = await synthesize_scene_narration(
             text=text, voice=voice, speed=speed, language=lang, scene_id=scene_id
         )
@@ -1325,15 +1408,33 @@ async def list_remix_jobs_endpoint(
     project_id: int = Query(default=0, ge=0),
     job_kind: str = "",
     limit: int = Query(default=30, ge=1, le=100),
+    page: int | None = Query(default=None, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
 ):
     with get_session() as session:
-        stmt = select(RemixJob)
+        filters = []
         if project_id > 0:
-            stmt = stmt.where(RemixJob.project_id == project_id)
+            filters.append(RemixJob.project_id == project_id)
         if job_kind.strip():
-            stmt = stmt.where(RemixJob.job_kind == job_kind.strip())
-        rows = list(session.exec(stmt.order_by(RemixJob.id.desc()).limit(limit)).all())
-    return {"items": [serialize_job(r) for r in rows]}
+            filters.append(RemixJob.job_kind == job_kind.strip())
+        total = int(session.exec(select(func.count(RemixJob.id)).where(*filters)).one() or 0)
+        stmt = select(RemixJob).where(*filters).order_by(RemixJob.id.desc())
+        if page is not None:
+            safe_size = max(1, min(100, int(page_size or 20)))
+            pages = max(1, (total + safe_size - 1) // safe_size)
+            safe_page = min(max(1, int(page or 1)), pages)
+            rows = list(session.exec(stmt.offset((safe_page - 1) * safe_size).limit(safe_size)).all())
+            return {
+                "items": [serialize_job(r) for r in rows],
+                "page": safe_page,
+                "page_size": safe_size,
+                "total": total,
+                "pages": pages,
+                "has_prev": safe_page > 1,
+                "has_next": safe_page < pages,
+            }
+        rows = list(session.exec(stmt.limit(limit)).all())
+    return {"items": [serialize_job(r) for r in rows], "total": total}
 
 
 @router.get("/api/remix/jobs/{job_id:int}")
@@ -1661,6 +1762,13 @@ async def create_replicate_project_endpoint(body: ReplicateCreateIn):
 
 
 # ─────────────────── 通用视频创作工具箱接口（字幕读写 / 音色复刻 / 高光拆条 / 视觉解说 / 语义配画 / 钩子裂变） ───────────────────
+
+@router.get("/api/remix/voices")
+async def list_remix_voices_endpoint(response: Response):
+    """查询全部可用配音音色（自定义复刻音色列表 + 当前引擎预设音色 + 默认音色），便于二创按工程/分镜自由选用。"""
+    response.headers["Cache-Control"] = "no-store"
+    return {"ok": True, **list_available_voices()}
+
 
 @router.post("/api/remix/voices/enroll")
 async def enroll_custom_voice_endpoint(
@@ -2460,22 +2568,40 @@ async def list_mediagen_tasks_endpoint(
     node_id: str = "",
     kind: str = "",
     limit: int = Query(default=60, ge=1, le=200),
+    page: int | None = Query(default=None, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
 ):
     from ..remix.mediagen import serialize_gen_task
 
     with get_session() as session:
-        stmt = select(RemixGenTask)
+        filters = []
         if project_id > 0:
-            stmt = stmt.where(RemixGenTask.project_id == project_id)
+            filters.append(RemixGenTask.project_id == project_id)
         if scene_id.strip():
-            stmt = stmt.where(RemixGenTask.scene_id == scene_id.strip())
+            filters.append(RemixGenTask.scene_id == scene_id.strip())
         if node_id.strip():
-            stmt = stmt.where(RemixGenTask.node_id == node_id.strip())
+            filters.append(RemixGenTask.node_id == node_id.strip())
         if kind.strip() in {"video", "image"}:
-            stmt = stmt.where(RemixGenTask.kind == kind.strip())
-        rows = list(session.exec(stmt.order_by(RemixGenTask.id.desc()).limit(limit)).all())
+            filters.append(RemixGenTask.kind == kind.strip())
+        total = int(session.exec(select(func.count(RemixGenTask.id)).where(*filters)).one() or 0)
+        stmt = select(RemixGenTask).where(*filters).order_by(RemixGenTask.id.desc())
+        if page is not None:
+            safe_size = max(1, min(100, int(page_size or 20)))
+            pages = max(1, (total + safe_size - 1) // safe_size)
+            safe_page = min(max(1, int(page or 1)), pages)
+            rows = list(session.exec(stmt.offset((safe_page - 1) * safe_size).limit(safe_size)).all())
+            return {
+                "items": [serialize_gen_task(r) for r in rows],
+                "page": safe_page,
+                "page_size": safe_size,
+                "total": total,
+                "pages": pages,
+                "has_prev": safe_page > 1,
+                "has_next": safe_page < pages,
+            }
+        rows = list(session.exec(stmt.limit(limit)).all())
         items = [serialize_gen_task(r) for r in rows]
-    return {"items": items}
+    return {"items": items, "total": total}
 
 
 @router.get("/api/remix/mediagen/tasks/{task_id:int}")
@@ -2662,10 +2788,29 @@ async def sync_project_canvas_to_spec_endpoint(project_id: int, body: SaveCanvas
 async def list_remix_assets_endpoint(
     kind: str = Query(default=""),
     q: str = Query(default=""),
+    page: int | None = Query(default=None, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
 ):
     from ..remix.mediagen import list_remix_assets
 
-    return {"ok": True, "items": list_remix_assets(kind=kind, q=q)}
+    all_items = list_remix_assets(kind=kind, q=q)
+    total = len(all_items)
+    if page is not None:
+        safe_size = max(1, min(100, int(page_size or 20)))
+        pages = max(1, (total + safe_size - 1) // safe_size)
+        safe_page = min(max(1, int(page or 1)), pages)
+        start = (safe_page - 1) * safe_size
+        return {
+            "ok": True,
+            "items": all_items[start:start + safe_size],
+            "page": safe_page,
+            "page_size": safe_size,
+            "total": total,
+            "pages": pages,
+            "has_prev": safe_page > 1,
+            "has_next": safe_page < pages,
+        }
+    return {"ok": True, "items": all_items, "total": total}
 
 
 @router.post("/api/remix/assets")

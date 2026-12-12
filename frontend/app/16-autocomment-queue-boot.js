@@ -601,7 +601,16 @@ async function refreshCommentRules() {
     const tgt = r.mode === "auto_comment"
       ? (r.target_kind === "keyword" ? "#" + esc(r.keyword) : esc((r.sec_uid || "").slice(0, 14)))
       : (r.target_kind === "work" ? esc(r.aweme_id) : "");
-    const acc = (ACCOUNTS.find(a => a.id === r.account_id) || {}).nickname || ("#" + r.account_id);
+    const accObj = r.account_id ? ACCOUNTS.find(a => a.id === r.account_id) : null;
+    const acc = (accObj && accObj.nickname) || r.account_nickname || ("#" + r.account_id);
+    const accStatus = r.account_id ? (r.account_status || (accObj ? accObj.status : "missing")) : "";
+    const accInvalid = Boolean(r.account_id && accStatus && accStatus !== "active");
+    const accCell = accInvalid
+      ? `<div>${esc(acc)}</div><div class="ic-text" style="font-size:11.5px;margin-top:2px;color:var(--danger)" title="绑定账号登录态已失效或已删除，自动执行已拦截，请重新登录或编辑更换账号">${ic("i-info")}${accStatus === "missing" ? "账号已删除" : "登录失效"}</div>`
+      : esc(acc);
+    const rulePill = (r.enabled && accInvalid)
+      ? `<span class="pill invalid" title="绑定账号登录态已失效或已删除，已拦截自动执行">${accStatus === "missing" ? "账号已删" : "账号失效"}</span>`
+      : `<span class="pill ${r.enabled ? "done" : "paused"}">${r.enabled ? "运行中" : "已停用"}</span>`;
     const cm = r.compose_mode || (r.use_ai ? "ai_with_fallback" : "template_only");
     const presetName = r.ai_preset_id ? (presets.find(p => p.id === r.ai_preset_id)?.name || r.ai_preset_id) : "";
     const badges = [
@@ -620,10 +629,10 @@ async function refreshCommentRules() {
       <td><b>${esc(r.name)}</b><div class="ac-rule-meta">${badges}</div></td>
       <td>${AC_MODE_T[r.mode] || r.mode}</td>
       <td class="wrap" style="max-width:180px">${AC_KIND_T[r.target_kind] || r.target_kind}${tgt ? `<div class="mut">${tgt}</div>` : ""}</td>
-      <td>${esc(acc)}</td>
+      <td>${accCell}</td>
       <td class="mut num">${esc(capTxt)} · ${Math.round(r.interval_seconds / 60)}分<div class="mut">单轮≤${r.max_per_run} · ≥${r.min_gap_seconds}s</div></td>
-      <td class="mut num">${r.last_run_at ? new Date(r.last_run_at + "Z").toLocaleString() : "—"}${r.last_error ? ` <span class="warn-ic" title="${esc(r.last_error)}">${ic("i-info")}</span>` : ""}${autoRunHint(r.next_auto_run_at)}</td>
-      <td><span class="pill ${r.enabled ? "done" : "paused"}">${r.enabled ? "运行中" : "已停用"}</span></td>
+      <td class="mut num">${r.last_run_at ? new Date(r.last_run_at + "Z").toLocaleString() : "—"}${r.last_error ? ` <span class="warn-ic" title="${esc(r.last_error)}">${ic("i-info")}</span>` : ""}${accInvalid ? "" : autoRunHint(r.next_auto_run_at)}</td>
+      <td>${rulePill}</td>
       <td class="acttd">
         <button class="ghost sm" onclick="previewRule(${r.id})">试跑预览</button>
         <button class="ghost sm" onclick="editRule(${r.id})">编辑</button>
@@ -1750,6 +1759,104 @@ async function refreshTaskQueue(resetPage = false) {
   }
 }
 
+let NAV_BADGES_ENDPOINT_MISSING = false;
+function applyNavBadges(counts = {}) {
+  const map = {
+    accounts: "tb-acc",
+    feed: "tb-feed",
+    monitors: "tb-mon",
+    collections: "tb-col",
+    watches: "tb-watch",
+    danmaku: "tb-danmaku",
+    growth: "tb-growth",
+    publish: "tb-pub",
+    autocomment: "tb-ac",
+    queue: "tb-queue",
+    risk: "tb-risk",
+  };
+  for (const [key, id] of Object.entries(map)) {
+    if (!(key in counts)) continue;
+    const el = $(id);
+    if (!el) continue;
+    const n = Number(counts[key] || 0);
+    el.textContent = key === "queue" ? fmtNum(n) : String(n);
+  }
+}
+
+async function _fetchQuietJson(url) {
+  try {
+    const r = await apiFetch(url);
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (_) {
+    return null;
+  }
+}
+
+async function refreshNavBadges({ quiet = true } = {}) {
+  const scope = GLOBAL_MODE ? "all" : PLATFORM;
+  const isCurrent = beginViewRequest("nav-badges", () => String(GLOBAL_MODE));
+  if (!NAV_BADGES_ENDPOINT_MISSING) {
+    try {
+      const r = await apiFetch("/api/nav-badges?platform=" + encodeURIComponent(scope));
+      if (r.ok) {
+        const data = await r.json();
+        if (!isCurrent()) return;
+        applyNavBadges(data || {});
+        return;
+      }
+      if (r.status === 404) {
+        NAV_BADGES_ENDPOINT_MISSING = true;
+      } else {
+        return;
+      }
+    } catch (_) {
+      return;
+    }
+  }
+  // 兼容未重启旧后端时的降级汇总：静默并行拉取现有轻量接口，确保首屏与切平台角标即时显示。
+  const isGlobal = scope === "all";
+  const pfQs = isGlobal ? "" : ("?platform=" + encodeURIComponent(scope));
+  const [feedSum, growthRes, riskSum, queueSum, pubRows, monRows, colRows, watchRows, dmRows, acRows] =
+    await Promise.all([
+      _fetchQuietJson("/api/feed-tasks/summary" + pfQs),
+      _fetchQuietJson("/api/growth-watches" + pfQs),
+      _fetchQuietJson("/api/risk-control/summary" + pfQs),
+      _fetchQuietJson("/api/task-queue/summary?platform=" + encodeURIComponent(scope)),
+      _fetchQuietJson("/api/publish" + (isGlobal ? "" : ("?platform=" + encodeURIComponent(pfHasPublish(scope) ? scope : "xhs")))),
+      isGlobal ? Promise.resolve(null) : _fetchQuietJson("/api/monitors" + pfQs),
+      isGlobal ? Promise.resolve(null) : _fetchQuietJson("/api/collections" + pfQs),
+      isGlobal ? Promise.resolve(null) : _fetchQuietJson("/api/comment-watches" + pfQs),
+      (!isGlobal && ["douyin", "bilibili"].includes(scope)) ? _fetchQuietJson("/api/danmaku-watches" + pfQs) : Promise.resolve([]),
+      isGlobal ? Promise.resolve(null) : _fetchQuietJson("/api/comment-rules" + pfQs),
+    ]);
+  if (!isCurrent()) return;
+  const counts = {};
+  if (feedSum) counts.feed = Number(feedSum.task_active || feedSum.task_total || 0);
+  if (growthRes) counts.growth = Number(growthRes.kpi?.active_watches || growthRes.kpi?.total_watches || 0);
+  if (riskSum) counts.risk = Number(riskSum.abnormal || 0);
+  if (queueSum) counts.queue = Number(queueSum.summary?.active || 0);
+  if (Array.isArray(pubRows)) counts.publish = pubRows.length;
+  if (!isGlobal) {
+    if (Array.isArray(monRows)) counts.monitors = monRows.length;
+    if (Array.isArray(colRows)) {
+      const scopedCols = colRows.filter(j => j.platform === scope);
+      const activeCols = scopedCols.filter(j => ["pending", "running"].includes(j.status)).length;
+      counts.collections = activeCols || scopedCols.length;
+    }
+    if (Array.isArray(watchRows)) counts.watches = watchRows.length;
+    counts.danmaku = Array.isArray(dmRows) ? dmRows.length : 0;
+    if (Array.isArray(acRows)) counts.autocomment = acRows.length;
+  } else {
+    counts.monitors = 0;
+    counts.collections = 0;
+    counts.watches = 0;
+    counts.danmaku = 0;
+    counts.autocomment = 0;
+  }
+  applyNavBadges(counts);
+}
+
 async function refreshTaskQueueBadge({ quiet = true } = {}) {
   if (TASK_QUEUE_BADGE_LOADING || CURRENT_TAB === "queue") return;
   const isCurrent = beginViewRequest("task-queue-badge");
@@ -1829,6 +1936,7 @@ async function loop() {
   };
   const jobs = editing ? [] : [...(refreshers[tab] || [])];
   if (tab !== "queue") jobs.push(() => refreshTaskQueueBadge({ quiet: true }));
+  if (!NAV_BADGES_ENDPOINT_MISSING) jobs.push(() => refreshNavBadges({ quiet: true }));
   try {
     const results = await Promise.allSettled(jobs.map(fn => Promise.resolve().then(() => fn())));
     const failed = _apiFailures > failuresBefore || results.some(result => result.status === "rejected");
@@ -1863,7 +1971,7 @@ GLOBAL_MODE = (() => { try { const g = localStorage.getItem("dym-global"); retur
 if ($("queue-platform") && GLOBAL_MODE) $("queue-platform").value = "all";
 
 // restore last-selected section (default: 总览);旧版四个独立页已并入「账号管理」
-const VALID_TABS = ["overview", "media-hub", "remix-studio", "accounts", "risk-control", "queue", "collections", "monitors", "comments", "danmaku", "hub", "growth-monitor", "tiktok-tools", "youtube-tools", "publish", "autocomment", "share-download", "notifications", "settings"];
+const VALID_TABS = ["overview", "media-hub", "remix-studio", "accounts", "risk-control", "queue", "feed-collections", "collections", "monitors", "comments", "danmaku", "hub", "growth-monitor", "tiktok-tools", "youtube-tools", "publish", "autocomment", "share-download", "notifications", "settings"];
 const LEGACY_HUB_TABS = ["myworks", "following", "fans", "dm"];
 switchTab((() => {
   try {
@@ -1890,7 +1998,7 @@ updateTaskQueuePlatformLabel();
 setupMonitorInterval("t-interval", 300);
 setupMonitorInterval("w-interval", 600);
 setupMonitorInterval("d-w-interval", 0, true);
-onTypeChange(); bindPubFilePicker(); onPubType(); populateWatchAccount(); applyDanmakuForm(); resetAcReviewDefaultForPlatform(PLATFORM); onAcMode(); if (CURRENT_TAB !== "settings") loadSettings({ full: false, quiet: true }); refreshAccounts({ quiet: true }); window.CreatorHubProgress?.start?.(); if (CURRENT_TAB === "accounts") { refreshTaskQueueBadge({ quiet: true }); POLL_TIMER = setTimeout(loop, POLL_DELAY); } else { loop(); }
+onTypeChange(); bindPubFilePicker(); onPubType(); populateWatchAccount(); applyDanmakuForm(); resetAcReviewDefaultForPlatform(PLATFORM); onAcMode(); if (CURRENT_TAB !== "settings") loadSettings({ full: false, quiet: true }); refreshAccounts({ quiet: true }); refreshNavBadges({ quiet: true }); window.CreatorHubProgress?.start?.(); if (CURRENT_TAB === "accounts") { refreshTaskQueueBadge({ quiet: true }); POLL_TIMER = setTimeout(loop, POLL_DELAY); } else { loop(); }
 enhanceAllSelects();   // 把所有原生 <select> 升级为美化下拉
 if (typeof syncShareHistoryPlatformControl === "function") syncShareHistoryPlatformControl();
 enhanceAllMetaControls(); // 分组/标签：当前平台词库下拉，可搜索并新增
@@ -2020,6 +2128,7 @@ window.CreatorHubBridge = {
       notifications: [refreshChannels, refreshNotificationHistory, refreshWebhooks], settings: [loadSettings],
       "risk-control": [refreshRiskCenter], hub: [refreshHubSummary, refreshHubPanel, () => window.dispatchEvent(new Event("creatorhub:matrix:refresh"))],
       "growth-monitor": [() => window.dispatchEvent(new Event("creatorhub:growth:refresh"))],
+      "feed-collections": [() => window.dispatchEvent(new Event("creatorhub:feed:refresh"))],
       "share-download": [refreshShareHistory],
     };
     await Promise.allSettled((refreshers[CURRENT_TAB] || []).map(fn => Promise.resolve().then(() => fn())));

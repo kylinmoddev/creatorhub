@@ -171,7 +171,6 @@ def capture(*, check_only: bool = False, bundled_chromium: bool = False) -> None
                             page.goto(origin + "/creatorhub/", wait_until="networkidle")
                             page.get_by_role("button", name="关闭公告", exact=True).click()
                             page.locator(".mx-overview").wait_for()
-                            page.wait_for_function("document.querySelector('#stat-acc').textContent === '1'")
                             prepare(page, scene)
                             if check_only and scene == SCENES[0]:
                                 verify_demo_exports(page)

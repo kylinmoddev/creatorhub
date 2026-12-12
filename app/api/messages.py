@@ -72,9 +72,17 @@ async def sync_dm(account_id: int):
         acc = s.get(DouyinAccount, account_id)
         if not acc:
             raise HTTPException(404, "账号不存在")
+        if acc.status != "active":
+            raise HTTPException(400, "账号登录态已失效，请重新登录后再同步私信")
         platform = acc.platform
-        dm_transport = (resolve_transport(app_runtime.cfg, platform, "dm_sync", acc)
-                        if platform in {"douyin", "instagram", "twitter", "facebook", "youtube"} else None)
+        dm_transport = (
+            resolve_transport(app_runtime.cfg, platform, "dm_sync", acc)
+            if platform in {
+                "douyin", "rednote", "kuaishou", "shipinhao", "tiktok",
+                "instagram", "twitter", "facebook", "youtube",
+            }
+            else None
+        )
         if dm_transport and dm_transport["effective_mode"] == "unavailable":
             raise HTTPException(409, dm_transport["reason"] or "当前私信同步通道不可用")
         effective_mode = (dm_transport["effective_mode"]
@@ -117,8 +125,9 @@ async def sync_dm(account_id: int):
 
     async def _fetch_conversations():
         nonlocal source
+        mode = effective_mode
         api_error = ""
-        if platform == "douyin" and effective_mode in {"api", "hybrid"}:
+        if platform == "douyin" and mode in {"api", "hybrid"}:
             cookie = douyin_cookie_from_state(state)
             if not cookie:
                 api_error = "api_missing_cookie"
@@ -132,10 +141,10 @@ async def sync_dm(account_id: int):
                 if direct or not api_error:
                     source = "api"
                     return direct, ""
-            if effective_mode == "api":
+            if mode == "api":
                 source = "api"
                 return [], api_error or "empty_response"
-        elif platform == "instagram" and effective_mode in {"api", "hybrid"}:
+        elif platform == "instagram" and mode in {"api", "hybrid"}:
             if not state:
                 api_error = "logged_out:缺少 Instagram 登录态"
             else:
@@ -152,10 +161,10 @@ async def sync_dm(account_id: int):
                 if direct_ig or not api_error:
                     source = "api"
                     return direct_ig, ""
-            if effective_mode == "api" or api_error.startswith(("logged_out:", "verification_required:")):
+            if mode == "api" or api_error.startswith(("logged_out:", "verification_required:")):
                 source = "api"
                 return [], api_error or "empty_response"
-        elif platform == "twitter" and effective_mode in {"api", "hybrid"}:
+        elif platform == "twitter" and mode in {"api", "hybrid"}:
             tw_force_browser = (
                 identity is not None
                 and (
@@ -167,7 +176,7 @@ async def sync_dm(account_id: int):
                 )
             )
             if tw_force_browser:
-                effective_mode = "browser"
+                mode = "browser"
             elif not state:
                 api_error = "logged_out:缺少 Twitter 登录态"
             else:
@@ -183,12 +192,12 @@ async def sync_dm(account_id: int):
                 if direct_tw or not api_error:
                     source = "api"
                     return direct_tw, ""
-            if effective_mode == "api" or api_error.startswith(("logged_out:", "verification_required:")):
+            if mode == "api" or api_error.startswith(("logged_out:", "verification_required:")):
                 source = "api"
                 return [], api_error or "empty_response"
         if app_runtime.browser is None or identity is None:
             return [], api_error or "browser_unavailable"
-        source = "browser_fallback" if effective_mode == "hybrid" else "browser"
+        source = "browser_fallback" if mode == "hybrid" else "browser"
         conversations, browser_error = await fetch_dm_conversations(
             app_runtime.browser, identity, platform)
         return conversations, browser_error or api_error
@@ -371,7 +380,13 @@ async def fetch_dm_conversation_history(account_id: int, conv_id: str,
         acc = s.get(DouyinAccount, account_id)
         if not acc:
             raise HTTPException(404, "账号不存在")
+        if acc.status != "active":
+            raise HTTPException(400, "账号登录态已失效，请重新登录后再拉取私信记录")
         platform = acc.platform
+        if platform in {"rednote", "kuaishou", "shipinhao", "tiktok", "youtube"}:
+            dm_transport = resolve_transport(app_runtime.cfg, platform, "dm_sync", acc)
+            if dm_transport["effective_mode"] == "unavailable":
+                raise HTTPException(409, dm_transport["reason"] or "当前私信历史同步通道不可用")
         ig_mode = str(getattr(app_runtime.cfg.engine, "instagram_read_mode", "hybrid") or "hybrid").lower()
         tw_mode = str(getattr(app_runtime.cfg.engine, "twitter_read_mode", "hybrid") or "hybrid").lower()
         if app_runtime.browser is None and not (
@@ -633,6 +648,12 @@ async def delete_dm_auto_reply_rule(rule_id: int):
 async def poll_xhs_dm_automation_now(account_id: int):
     if app_runtime.engine is None:
         raise HTTPException(503, "引擎未就绪")
+    with get_session() as session:
+        acc = session.get(DouyinAccount, account_id)
+        if not acc or acc.platform != "xhs":
+            raise HTTPException(404, "小红书账号不存在")
+        if acc.status != "active":
+            raise HTTPException(400, "账号登录态已失效，请重新登录后再检查私信")
     result = await app_runtime.engine.poll_xhs_dm_now(account_id)
     if not result.get("ok"):
         raise HTTPException(400, result.get("error") or "私信检查失败")

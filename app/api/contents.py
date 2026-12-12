@@ -432,6 +432,8 @@ async def _repost_content(cid: int, body: RepostIn, target_platform: str, reques
             if not acc or acc.platform != target_platform:
                 raise HTTPException(400, "请选择与目标平台匹配的已登录账号")
             publish_action = _norm_publish_action(body.publish_action)
+            if not body.save_as_draft and acc.status != "active":
+                raise HTTPException(400, "所选账号登录态已失效，请先重新登录或更换账号（可先暂存本地草稿）")
             if target_platform == "douyin":
                 if not body.save_as_draft:
                     require_douyin_publish_access(acc)
