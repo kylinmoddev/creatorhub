@@ -326,41 +326,25 @@ def matrix_overview(platform: str = ""):
             if not pf_filter or pf == pf_filter:
                 comments_total_scope += int(cnt or 0)
 
-        for pf, ts in session.exec(
-            select(ContentRecord.platform, ContentRecord.created_at)
-            .where(ContentRecord.created_at >= recent_cutoff)
-        ).all():
-            if ts and ts >= today_start_utc:
-                today_contents_by_pf[pf] = today_contents_by_pf.get(pf, 0) + 1
-            if (not pf_filter or pf == pf_filter) and ts:
-                key = ts.date().isoformat() if hasattr(ts, "date") else str(ts)[:10]
-                idx = day_index.get(key)
-                if idx is not None:
-                    contents_7d[idx] += 1
-
-        for pf, ts in session.exec(
-            select(KeywordCollectionContent.platform, KeywordCollectionContent.created_at)
-            .where(KeywordCollectionContent.created_at >= recent_cutoff)
-        ).all():
-            if ts and ts >= today_start_utc:
-                today_contents_by_pf[pf] = today_contents_by_pf.get(pf, 0) + 1
-            if (not pf_filter or pf == pf_filter) and ts:
-                key = ts.date().isoformat() if hasattr(ts, "date") else str(ts)[:10]
-                idx = day_index.get(key)
-                if idx is not None:
-                    contents_7d[idx] += 1
-
-        for pf, ts in session.exec(
-            select(CommentRecord.platform, CommentRecord.created_at)
-            .where(CommentRecord.created_at >= recent_cutoff)
-        ).all():
-            if ts and ts >= today_start_utc:
-                today_comments_by_pf[pf] = today_comments_by_pf.get(pf, 0) + 1
-            if (not pf_filter or pf == pf_filter) and ts:
-                key = ts.date().isoformat() if hasattr(ts, "date") else str(ts)[:10]
-                idx = day_index.get(key)
-                if idx is not None:
-                    comments_7d[idx] += 1
+        for model, target_7d, today_by_pf in (
+            (ContentRecord, contents_7d, today_contents_by_pf),
+            (KeywordCollectionContent, contents_7d, today_contents_by_pf),
+            (CommentRecord, comments_7d, today_comments_by_pf),
+        ):
+            day_col = func.substr(model.created_at, 1, 10)
+            today_sum = func.sum(case((model.created_at >= today_start_utc, 1), else_=0))
+            win_sum = func.sum(case((model.created_at >= window_start_utc, 1), else_=0))
+            for pf, day_key, t_cnt, w_cnt in session.exec(
+                select(model.platform, day_col, today_sum, win_sum)
+                .where(model.created_at >= recent_cutoff)
+                .group_by(model.platform, day_col)
+            ).all():
+                if t_cnt:
+                    today_by_pf[pf] = today_by_pf.get(pf, 0) + int(t_cnt)
+                if w_cnt and (not pf_filter or pf == pf_filter):
+                    idx = day_index.get(str(day_key or "")[:10])
+                    if idx is not None:
+                        target_7d[idx] += int(w_cnt)
 
         pub_7d_stmt = select(func.substr(PublishTask.created_at, 1, 10), func.count(PublishTask.id)).where(
             PublishTask.created_at >= window_start_utc,

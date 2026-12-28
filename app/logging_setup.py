@@ -380,8 +380,54 @@ def resolve_log_dir(cfg: "Config | None" = None) -> Path:
     return Path(raw_dir).expanduser().resolve()
 
 
+def _stderr_is_redirected_file() -> bool:
+    """检测 stderr 是否被 nohup/后台服务重定向到普通磁盘文件（而非交互终端 TTY）。"""
+    import stat
+
+    if os.environ.get("CREATORHUB_STDIO_FULL_LOGS", "").strip() == "1":
+        return False
+    stream = sys.stderr
+    if stream is None:
+        return False
+    try:
+        if stream.isatty():
+            return False
+        fileno = stream.fileno()
+        return stat.S_ISREG(os.fstat(fileno).st_mode)
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _cap_unrotated_stdio_logs(log_dir: Path, *, max_bytes: int = 10 * 1024 * 1024, keep_bytes: int = 512 * 1024) -> int:
+    """对 nohup/外部重定向产生的非 RotatingFileHandler 日志执行原地截断限容，保持句柄不断。"""
+    managed_names = {"app.log", "error.log"}
+    trimmed = 0
+    if not log_dir.is_dir():
+        return 0
+    for p in log_dir.glob("*.log"):
+        if p.name in managed_names or p.is_symlink() or not p.is_file():
+            continue
+        try:
+            size = p.stat().st_size
+            if size <= max_bytes:
+                continue
+            with p.open("r+b") as fh:
+                fh.seek(max(0, size - keep_bytes))
+                tail = fh.read()
+                nl = tail.find(b"\n")
+                if 0 <= nl < len(tail) - 1:
+                    tail = tail[nl + 1 :]
+                fh.seek(0)
+                fh.write(tail)
+                fh.truncate()
+            trimmed += 1
+        except OSError:
+            continue
+    return trimmed
+
+
 def _prune_housekeeping_files(log_dir: Path, cfg: "Config | None" = None) -> None:
-    """清理历史无限累积的旧会话日志与调试快照，避免长期运行占满用户磁盘。"""
+    """清理历史无限累积的旧会话日志、超长重定向日志与调试快照，避免长期运行占满用户磁盘。"""
     for pattern, keep in (("desktop-*.log", 5), ("process-*.log", 5)):
         try:
             files = sorted(
@@ -396,6 +442,8 @@ def _prune_housekeeping_files(log_dir: Path, cfg: "Config | None" = None) -> Non
                     pass
         except OSError:
             pass
+
+    _cap_unrotated_stdio_logs(log_dir)
 
     # 发布失败落盘的调试截图/HTML 保留最新 20 个文件即可
     try:
@@ -503,13 +551,16 @@ def configure_logging(cfg: "Config | None" = None, *, persisted_level: str = "")
 
         handlers: list[logging.Handler] = []
 
-        # 1. 控制台输出（开发终端或桌面端 service-stdio 兜底）
+        # 1. 控制台输出（交互终端输出完整级别；nohup 重定向到普通文件时仅输出 WARNING+ 避免与 app.log 双写膨胀）
         if sys.stderr is not None:
             console_handler = logging.StreamHandler(sys.stderr)
-            console_handler.setLevel(numeric_level)
+            redirected_file = _stderr_is_redirected_file()
+            console_level = max(numeric_level, logging.WARNING) if redirected_file else numeric_level
+            console_handler.setLevel(console_level)
             console_handler.setFormatter(formatter)
             console_handler.addFilter(dedup)
             setattr(console_handler, _MANAGED_ATTR, True)
+            setattr(console_handler, "_creatorhub_redirected_stdio", redirected_file)
             handlers.append(console_handler)
 
         # 2. 常规运行日志 logs/app.log（按体积自动滚动）
@@ -600,6 +651,8 @@ def set_runtime_log_level(level: str) -> str:
                 continue
             if isinstance(handler, RotatingFileHandler) and handler.baseFilename.endswith("error.log"):
                 handler.setLevel(logging.WARNING)
+            elif getattr(handler, "_creatorhub_redirected_stdio", False):
+                handler.setLevel(max(numeric, logging.WARNING))
             else:
                 handler.setLevel(numeric)
     logging.getLogger("creatorhub.logging").info("运行日志级别已切换为 %s", normalized.upper())

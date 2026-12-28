@@ -209,6 +209,9 @@ export function FeedCollectionsCenter({ ctx }) {
   const [discLoading, setDiscLoading] = useState(false);
 
   const [previewMedia, setPreviewMedia] = useState(null);
+  const [deleteConfirmIds, setDeleteConfirmIds] = useState(null);
+  const [deleteWithFile, setDeleteWithFile] = useState(false);
+  const [deletingWorks, setDeletingWorks] = useState(false);
 
   const segRef = useRef(null);
   const panelRef = useRef(null);
@@ -723,21 +726,43 @@ export function FeedCollectionsCenter({ ctx }) {
     }
   };
 
-  const handleBatchDelete = async () => {
+  const handleBatchDelete = () => {
     const ids = [...selectedIds];
     if (!ids.length) return;
-    if (!window.confirm(`确认删除选中的 ${ids.length} 条推荐流作品记录及其发现流水吗？（保留本地已下载文件）`)) return;
+    setDeleteWithFile(false);
+    setDeleteConfirmIds(ids);
+  };
+
+  const executeBatchDelete = async () => {
+    const ids = deleteConfirmIds || [];
+    if (!ids.length || deletingWorks) return;
+    setDeletingWorks(true);
     try {
       const res = await matrixApi("/api/feed-works/batch-delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ work_ids: ids, with_file: false }),
+        body: JSON.stringify({ work_ids: ids, with_file: Boolean(deleteWithFile) }),
       });
-      matrixToast(`已删除 ${res.deleted || 0} 条记录`, "ok");
+      const removedFiles = Number(res?.files_removed || 0);
+      const retainedFiles = Number(res?.files_retained || 0);
+      const pendingFiles = Number(res?.files_pending || 0);
+      const parts = [`已删除 ${res?.deleted || 0} 条记录`];
+      if (deleteWithFile) {
+        if (removedFiles > 0) parts.push(`清理 ${removedFiles} 个本地文件`);
+        if (retainedFiles > 0) parts.push(`保留 ${retainedFiles} 个在用引用文件`);
+        if (pendingFiles > 0) parts.push(`${pendingFiles} 个文件待后台重试清理`);
+        if (!removedFiles && !retainedFiles && !pendingFiles) parts.push("无关联本地文件");
+      } else {
+        parts.push("本地文件已保留");
+      }
+      matrixToast(parts.join("，"), pendingFiles > 0 ? "info" : "ok");
+      setDeleteConfirmIds(null);
       setSelectedIds(new Set());
       await refreshAll();
     } catch (err) {
       matrixToast(err.message || "批量删除失败", "err");
+    } finally {
+      setDeletingWorks(false);
     }
   };
 
@@ -2284,6 +2309,39 @@ export function FeedCollectionsCenter({ ctx }) {
             </a>
           )}
           <button type="button" className="ghost" onClick={() => setDiscDrawerWork(null)}>关闭</button>
+        </div>
+      </Sheet>
+
+      {/* ── Batch Delete Confirmation Sheet ── */}
+      <Sheet
+        open={Boolean(deleteConfirmIds?.length)}
+        title="删除推荐流作品记录"
+        description={deleteConfirmIds?.length ? `确认删除选中的 ${deleteConfirmIds.length} 条推荐流作品记录及其多账号发现流水吗？` : ""}
+        onOpenChange={open => { if (!open && !deletingWorks) setDeleteConfirmIds(null); }}
+        busy={deletingWorks}
+      >
+        <div className="wb-sheet-scroll" style={{ padding: "14px 18px" }}>
+          <label className="mx-inline-check" style={{ alignItems: "flex-start", gap: "10px", lineHeight: 1.5 }}>
+            <input
+              type="checkbox"
+              checked={deleteWithFile}
+              disabled={deletingWorks}
+              onChange={e => setDeleteWithFile(e.target.checked)}
+              style={{ marginTop: "3px" }}
+            />
+            <span>
+              同时清理本地已下载的视频/图文、封面与旁路文案文件
+              <span className="mut" style={{ display: "block", fontSize: "12px", marginTop: "2px" }}>
+                待发布任务、草稿或智能体对话仍在引用的素材会自动保留
+              </span>
+            </span>
+          </label>
+        </div>
+        <div className="wb-sheet-footer">
+          <button type="button" className="ghost" disabled={deletingWorks} onClick={() => setDeleteConfirmIds(null)}>取消</button>
+          <button type="button" className="danger" disabled={deletingWorks} onClick={executeBatchDelete}>
+            <Icon name="trash" />{deletingWorks ? "删除中…" : `确认删除 (${deleteConfirmIds?.length || 0})`}
+          </button>
         </div>
       </Sheet>
 

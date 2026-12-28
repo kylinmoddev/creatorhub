@@ -49,6 +49,23 @@ def bump_db_change_seq() -> int:
         return _db_change_seq
 
 
+@event.listens_for(Session, "do_orm_execute")
+def _track_core_dml_changes(execute_state):
+    """捕获绕过 ORM unit-of-work 的 Core update/delete/insert 与 bulk 批量写入。"""
+    if not (execute_state.is_insert or execute_state.is_update or execute_state.is_delete):
+        return
+    tname = ""
+    mapper = getattr(execute_state, "bind_mapper", None)
+    if mapper is not None and getattr(mapper, "local_table", None) is not None:
+        tname = str(mapper.local_table.name or "")
+    if not tname:
+        tbl = getattr(execute_state.statement, "table", None)
+        if tbl is not None:
+            tname = str(getattr(tbl, "name", "") or "")
+    if tname:
+        execute_state.session.info.setdefault("changed_tables", set()).add(tname)
+
+
 @event.listens_for(Session, "after_flush")
 def _track_account_changes(session, _context):
     """记录本次事务涉及的模型变更与账号关键字段变化。"""
@@ -377,6 +394,19 @@ def init_db(db_path: str):
     return _engine
 
 
+class _TrackedSession(Session):
+    def _bulk_save_mappings(self, mapper, mappings, *args, **kwargs):
+        tname = getattr(mapper, "__tablename__", "")
+        if not tname:
+            try:
+                tname = str(inspect(mapper).local_table.name or "")
+            except Exception:
+                tname = ""
+        super()._bulk_save_mappings(mapper, mappings, *args, **kwargs)
+        if tname:
+            self.info.setdefault("changed_tables", set()).add(tname)
+
+
 def get_session() -> Session:
     assert _engine is not None, "init_db() 未调用"
-    return Session(_engine)
+    return _TrackedSession(_engine)

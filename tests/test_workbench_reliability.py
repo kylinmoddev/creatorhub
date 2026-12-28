@@ -919,6 +919,241 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
             self.assertEqual(await downloader._download_one(client, url, dest), "")
         self.assertEqual(dest.read_bytes(), b"abcdef")
 
+    async def test_feed_collection_and_agent_cleanup_respect_active_references(self):
+        from app.models import (
+            AgentRun,
+            AgentWorkflow,
+            FeedDiscovery,
+            FeedWork,
+            KeywordCollectionJob,
+        )
+
+        # 1) FeedWork: rollback safety + PublishTask reference retention + sidecar removal
+        feed_shared = self.root / "feed_shared.mp4"
+        feed_orphan = self.root / "feed_orphan.mp4"
+        feed_cover = self.root / "feed_orphan.cover.jpg"
+        for f in (feed_shared, feed_orphan, feed_cover):
+            f.write_bytes(b"feed-media")
+        w_shared = self.add(FeedWork(
+            platform="douyin", item_id="fw_shared", local_path=str(feed_shared), download_status="done",
+        ))
+        w_orphan = self.add(FeedWork(
+            platform="douyin", item_id="fw_orphan", local_path=str(feed_orphan), download_status="done",
+        ))
+        self.add(FeedDiscovery(work_id=w_orphan, platform="douyin", account_id=1))
+        self.add(PublishTask(status="draft", media_json=json.dumps([str(feed_shared)])))
+
+        with patch.object(Session, "commit", side_effect=RuntimeError("feed commit abort")):
+            with self.assertRaisesRegex(RuntimeError, "feed commit abort"):
+                await self.client.delete(f"/api/feed-works/{w_orphan}", params={"with_file": "true"})
+        self.assertTrue(feed_orphan.is_file())
+
+        res_feed = await self.client.post("/api/feed-works/batch-delete", json={
+            "work_ids": [w_shared, w_orphan],
+            "with_file": True,
+        })
+        self.assertEqual(res_feed.status_code, 200, res_feed.text)
+        self.assertEqual(res_feed.json()["deleted"], 2)
+        self.assertTrue(feed_shared.is_file())
+        self.assertFalse(feed_orphan.exists())
+        self.assertFalse(feed_cover.exists())
+
+        # 2) KeywordCollectionJob: with_files=true respects FeedWork reference & cleans unreferenced media
+        col_shared = self.root / "col_shared.mp4"
+        col_orphan = self.root / "col_orphan.mp4"
+        col_shared.write_bytes(b"col-shared")
+        col_orphan.write_bytes(b"col-orphan")
+        job_id = self.add(KeywordCollectionJob(
+            platform="douyin", account_id=1, keywords='["测试"]', status="done",
+        ))
+        c_shared = self.add(KeywordCollectionContent(
+            job_id=job_id, platform="douyin", aweme_id="col_s",
+            local_path=str(col_shared), download_status="done",
+        ))
+        self.add(KeywordCollectionContent(
+            job_id=job_id, platform="douyin", aweme_id="col_o",
+            local_path=str(col_orphan), download_status="done",
+        ))
+        tr_col = self.add(ContentTranscript(
+            source_kind="collection", source_id=c_shared, item_key="col_s", platform="douyin", status="done",
+        ))
+        self.add(FeedWork(
+            platform="douyin", item_id="fw_ref_col", local_path=str(col_shared), download_status="done",
+        ))
+        res_col = await self.client.delete(f"/api/collections/{job_id}", params={"with_files": "true"})
+        self.assertEqual(res_col.status_code, 200, res_col.text)
+        self.assertTrue(col_shared.is_file())
+        self.assertFalse(col_orphan.exists())
+        with db.get_session() as session:
+            self.assertIsNone(session.get(ContentTranscript, tr_col))
+
+        # 3) Agent conversation delete: cleans unreferenced AGENT_UPLOAD_DIR files, never external or referenced
+        agent_dir = self.root / "agent_uploads"
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        up_orphan = agent_dir / "up_orphan.mp4"
+        up_shared = agent_dir / "up_shared.mp4"
+        ext_user = self.root / "external_user_asset.mp4"
+        for f in (up_orphan, up_shared, ext_user):
+            f.write_bytes(b"agent-asset")
+        self.add(AgentWorkflow(
+            id="wf-keep",
+            run_id="run-keep",
+            status="draft",
+            plan_json=json.dumps({"steps": [{"media_paths": [str(up_shared)]}]}),
+        ))
+        self.add(AgentRun(
+            id="run-drop",
+            request_hash="hash-drop",
+            conversation_id="conv-drop",
+            status="done",
+            prompt="test",
+            attachments_json=json.dumps([
+                {"path": str(up_orphan), "source": "upload"},
+                {"path": str(up_shared), "source": "upload"},
+                {"path": str(ext_user), "source": "local"},
+            ]),
+        ))
+        with patch("app.agent.api.AGENT_UPLOAD_DIR", agent_dir):
+            res_conv = await self.client.delete("/api/agent/conversations/conv-drop")
+        self.assertEqual(res_conv.status_code, 200, res_conv.text)
+        self.assertFalse(up_orphan.exists())
+        self.assertTrue(up_shared.is_file())
+        self.assertTrue(ext_user.is_file())
+
+    async def test_core_dml_bumps_change_seq_and_matrix_overview_groups_7d_counts(self):
+        from sqlalchemy import delete as sa_delete, update as sa_update
+        from app.models import CommentRecord, FollowEdge
+
+        aid = self.account("douyin")
+        seq_before = db.get_db_change_seq()
+        with db.get_session() as session:
+            session.bulk_insert_mappings(FollowEdge, [
+                {"account_id": aid, "platform": "douyin", "direction": "fan", "uid": "u1", "nickname": "粉丝1"},
+                {"account_id": aid, "platform": "douyin", "direction": "fan", "uid": "u2", "nickname": "粉丝2"},
+            ])
+            session.commit()
+        seq_after_bulk = db.get_db_change_seq()
+        self.assertGreater(seq_after_bulk, seq_before)
+
+        with db.get_session() as session:
+            session.execute(
+                sa_update(FollowEdge).where(FollowEdge.account_id == aid).values(nickname="回滚测试")
+            )
+            session.rollback()
+        self.assertEqual(db.get_db_change_seq(), seq_after_bulk)
+
+        with db.get_session() as session:
+            session.execute(sa_delete(FollowEdge).where(FollowEdge.account_id == aid, FollowEdge.uid == "u2"))
+            session.commit()
+        self.assertGreater(db.get_db_change_seq(), seq_after_bulk)
+
+        now = datetime.utcnow()
+        three_days_ago = now - timedelta(days=3)
+        self.add(ContentRecord(target_id=1, platform="douyin", aweme_id="dy_now", created_at=now))
+        self.add(KeywordCollectionContent(job_id=1, platform="douyin", aweme_id="dy_col_3d", created_at=three_days_ago))
+        self.add(ContentRecord(target_id=1, platform="xhs", aweme_id="xhs_now", created_at=now))
+        self.add(CommentRecord(platform="douyin", aweme_id="dy_now", comment_id="c1", created_at=now))
+        self.add(CommentRecord(platform="xhs", aweme_id="xhs_now", comment_id="c2", created_at=three_days_ago))
+
+        all_ov = (await self.client.get("/api/matrix/overview")).json()
+        self.assertEqual(sum(all_ov["series_7d"]["contents"]), 3)
+        self.assertEqual(all_ov["series_7d"]["contents"][-1], 2)
+        self.assertEqual(all_ov["series_7d"]["contents"][-4], 1)
+        self.assertEqual(sum(all_ov["series_7d"]["comments"]), 2)
+        dy_strip = next(item for item in all_ov["platform_strip"] if item["platform"] == "douyin")
+        self.assertGreaterEqual(dy_strip["today_contents"], 1)
+        self.assertGreaterEqual(dy_strip["today_comments"], 1)
+
+        dy_ov = (await self.client.get("/api/matrix/overview", params={"platform": "douyin"})).json()
+        self.assertEqual(sum(dy_ov["series_7d"]["contents"]), 2)
+        self.assertEqual(sum(dy_ov["series_7d"]["comments"]), 1)
+
+    async def test_housekeeping_prunes_logs_archived_publishes_thumbs_and_stdio_log(self):
+        import time as time_mod
+        from app.logging_setup import _cap_unrotated_stdio_logs
+        from app.models import AccountOperationLog, CommentTask, NotificationDeliveryLog
+        from app.operations import prune_operation_logs
+        from app.services import thumb_cache
+
+        now = datetime(2026, 12, 28, 12, 0, 0)
+        old_op = self.add(AccountOperationLog(
+            platform="douyin", account_id=1, task_type="monitor", action="scan", status="ok",
+            created_at=now - timedelta(days=40),
+        ))
+        fresh_op = self.add(AccountOperationLog(
+            platform="douyin", account_id=1, task_type="monitor", action="scan", status="ok",
+            created_at=now - timedelta(days=2),
+        ))
+        old_notif = self.add(NotificationDeliveryLog(
+            channel_id=1, channel_type="webhook", event_type="test", status="ok",
+            created_at=now - timedelta(days=100),
+        ))
+        old_arch_pub = self.add(PublishTask(
+            platform="douyin", status="done", archived=True,
+            created_at=now - timedelta(days=100), done_at=now - timedelta(days=95),
+        ))
+        recent_arch_pub = self.add(PublishTask(
+            platform="douyin", status="done", archived=True,
+            created_at=now - timedelta(days=15), done_at=now - timedelta(days=14),
+        ))
+        old_active_pub = self.add(PublishTask(
+            platform="douyin", status="done", archived=False,
+            created_at=now - timedelta(days=120), done_at=now - timedelta(days=119),
+        ))
+        dedup_comment_task = self.add(CommentTask(
+            platform="douyin", account_id=1, aweme_id="aw1", target_comment_id="cmt_dedup",
+            status="done", archived=True, created_at=now - timedelta(days=180),
+        ))
+
+        res_prune = prune_operation_logs(
+            retention_days=30, max_rows=500, archived_publish_days=90, now=now,
+        )
+        self.assertEqual(res_prune["operation_logs_removed"], 1)
+        self.assertEqual(res_prune["notification_logs_removed"], 1)
+        self.assertEqual(res_prune["archived_publishes_removed"], 1)
+        with db.get_session() as session:
+            self.assertIsNone(session.get(AccountOperationLog, old_op))
+            self.assertIsNotNone(session.get(AccountOperationLog, fresh_op))
+            self.assertIsNone(session.get(NotificationDeliveryLog, old_notif))
+            self.assertIsNone(session.get(PublishTask, old_arch_pub))
+            self.assertIsNotNone(session.get(PublishTask, recent_arch_pub))
+            self.assertIsNotNone(session.get(PublishTask, old_active_pub))
+            # CommentTask(archived=True) MUST remain intact for permanent auto-comment deduplication
+            self.assertIsNotNone(session.get(CommentTask, dedup_comment_task))
+
+        thumbs_dir = self.root / "thumbs"
+        bucket = thumbs_dir / "ab"
+        bucket.mkdir(parents=True, exist_ok=True)
+        now_ts = time_mod.time()
+        stale_part = bucket / "stale.part"
+        expired_img = bucket / "expired.jpg"
+        older_big = bucket / "older.jpg"
+        newer_big = bucket / "newer.jpg"
+        stale_part.write_bytes(b"p" * 1024)
+        expired_img.write_bytes(b"e" * 1024)
+        older_big.write_bytes(b"o" * (700 * 1024))
+        newer_big.write_bytes(b"n" * (700 * 1024))
+        os.utime(stale_part, (now_ts - 7200, now_ts - 7200))
+        os.utime(expired_img, (now_ts - 50 * 86400, now_ts - 50 * 86400))
+        os.utime(older_big, (now_ts - 3 * 86400, now_ts - 3 * 86400))
+        os.utime(newer_big, (now_ts - 60, now_ts - 60))
+        with patch("app.services.thumb_cache._thumbs_root", return_value=thumbs_dir):
+            t_res = thumb_cache.prune_thumb_cache(max_age_days=45, max_total_mb=1, now_ts=now_ts)
+        self.assertEqual(t_res["files_removed"], 3)
+        self.assertFalse(stale_part.exists())
+        self.assertFalse(expired_img.exists())
+        self.assertFalse(older_big.exists())
+        self.assertTrue(newer_big.is_file())
+
+        log_dir = self.root / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stdio_log = log_dir / "local-service.log"
+        stdio_log.write_bytes((b"x" * (1200 * 1024)) + b"\nKEEP_LATEST_TAIL_LINE\n")
+        capped = _cap_unrotated_stdio_logs(log_dir, max_bytes=1024 * 1024, keep_bytes=64 * 1024)
+        self.assertEqual(capped, 1)
+        self.assertLessEqual(stdio_log.stat().st_size, 64 * 1024)
+        self.assertTrue(stdio_log.read_bytes().endswith(b"KEEP_LATEST_TAIL_LINE\n"))
+
 
 class LocalArtifactsTests(TestCase):
     def test_upload_transcode_progress_resets_stall_but_respects_hard_cap(self):

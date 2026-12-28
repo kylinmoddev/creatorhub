@@ -297,22 +297,47 @@ function updateCollectionSelBar() {
     btn.disabled = ids.length === 0;
   }
 }
+function confirmCollectionDelete({ title, message, okText = "删除" }) {
+  return new Promise(res => {
+    _uiResolve = res;
+    _uiCancelVal = null;
+    _uiGetVal = () => ({ withFiles: Boolean($("ui-col-del-files")?.checked) });
+    $("ui-body").innerHTML =
+      `<label class="switch-row" style="margin-top:4px">` +
+      `<input type="checkbox" id="ui-col-del-files">` +
+      `<span class="switch-copy"><b>同时清理本地已下载的媒体与文案附属文件</b>` +
+      `<span>待发布任务、草稿或智能体对话仍在引用的素材会自动保留</span></span></label>`;
+    _uiOpen(title, message, { okText, danger: true, icon: "i-info" });
+  });
+}
+function formatCollectionCleanupSuffix(res, withFiles) {
+  if (!withFiles) return "本地文件已保留";
+  const removed = Number(res?.files_removed || 0);
+  const retained = Number(res?.files_retained || 0);
+  const pending = Number(res?.files_pending || 0);
+  const bits = [];
+  if (removed > 0) bits.push(`清理 ${removed} 个本地文件`);
+  if (retained > 0) bits.push(`保留 ${retained} 个在用引用文件`);
+  if (pending > 0) bits.push(`${pending} 个文件待后台重试清理`);
+  return bits.length ? bits.join("，") : "无关联本地文件";
+}
 async function collectionBatchDelete() {
   if (!selCollection.size) return;
   const ids = [...selCollection];
   const btn = evtBtn();
-  if (!await uiConfirm({
+  const choice = await confirmCollectionDelete({
     title: "批量删除采集任务",
-    message: `确认删除选中的 ${ids.length} 个采集任务及其作品、评论记录吗？本地已下载文件不会被删除。`,
+    message: `确认删除选中的 ${ids.length} 个采集任务及其作品、评论与文案记录吗？`,
     okText: "删除",
-    danger: true,
-  })) return;
+  });
+  if (!choice) return;
+  const withFiles = Boolean(choice.withFiles);
   await withBusy(btn, "删除中", async () => {
     try {
       const r = await api("/api/collections/batch-delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids }),
+        body: JSON.stringify({ ids, with_files: withFiles }),
       });
       const deletedIds = new Set(Array.isArray(r.deleted_ids) ? r.deleted_ids.map(Number) : ids);
       const skipped = Array.isArray(r.skipped_running) ? r.skipped_running.length : 0;
@@ -325,12 +350,13 @@ async function collectionBatchDelete() {
       if (COLLECTION_JOB_ID && deletedIds.has(Number(COLLECTION_JOB_ID))) {
         closeCollectionResults();
       }
+      const suffix = formatCollectionCleanupSuffix(r, withFiles);
       if (deleted > 0 && skipped > 0) {
-        toast(`已删除 ${deleted} 个采集任务，另有 ${skipped} 个正在执行中已跳过（请先取消）`, "info", 6000);
+        toast(`已删除 ${deleted} 个采集任务（${suffix}），另有 ${skipped} 个正在执行中已跳过（请先取消）`, "info", 6000);
       } else if (deleted === 0 && skipped > 0) {
         toast(`所选 ${skipped} 个任务正在执行中，请先取消后再删除`, "err", 5000);
       } else {
-        toast(`已删除 ${deleted} 个采集任务，本地文件已保留`, "ok");
+        toast(`已删除 ${deleted} 个采集任务，${suffix}`, Number(r?.files_pending || 0) > 0 ? "info" : "ok");
       }
       await refreshCollections();
     } catch (e) {
@@ -1536,9 +1562,23 @@ async function retryCollection(jobId) {
 }
 async function deleteCollection(jobId) {
   const btn = evtBtn();
-  if (!await uiConfirm({ title: "删除采集任务", message: "将删除任务及其作品、评论记录；本地已下载文件不会被删除。", okText: "删除", danger: true })) return;
+  const choice = await confirmCollectionDelete({
+    title: "删除采集任务",
+    message: "将删除该采集任务及其作品、评论与文案记录。",
+    okText: "删除",
+  });
+  if (!choice) return;
+  const withFiles = Boolean(choice.withFiles);
   await withBusy(btn, "删除中", async () => {
-    try { await api(`/api/collections/${jobId}`, { method: "DELETE" }); selCollection.delete(Number(jobId)); if (COLLECTION_RENDERED_JOB_ID === Number(jobId)) { COLLECTION_RENDERED_JOB_ID = 0; COLLECTION_RENDERED_SIG = ""; } if (COLLECTION_JOB_ID === jobId) closeCollectionResults(); toast("任务记录已删除，本地文件已保留", "ok"); await refreshCollections(); }
+    try {
+      const qs = withFiles ? "?with_files=true" : "";
+      const r = await api(`/api/collections/${jobId}${qs}`, { method: "DELETE" });
+      selCollection.delete(Number(jobId));
+      if (COLLECTION_RENDERED_JOB_ID === Number(jobId)) { COLLECTION_RENDERED_JOB_ID = 0; COLLECTION_RENDERED_SIG = ""; }
+      if (COLLECTION_JOB_ID === jobId) closeCollectionResults();
+      toast(`任务记录已删除，${formatCollectionCleanupSuffix(r, withFiles)}`, Number(r?.files_pending || 0) > 0 ? "info" : "ok");
+      await refreshCollections();
+    }
     catch (e) { toast("删除失败：" + e.message, "err"); }
   });
 }

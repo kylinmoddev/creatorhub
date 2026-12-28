@@ -559,11 +559,63 @@ async def retry_keyword_collection(job_id: int, body: CollectionRetryIn | None =
 
 class CollectionBatchDeleteIn(BaseModel):
     ids: list[int] = PydanticField(default_factory=list)
+    with_files: bool = False
+
+
+def _schedule_collection_job_cleanup(session, job_id: int, *, with_files: bool) -> tuple[list[int], list[int]]:
+    from app.api.transcripts import transcript_cleanup_paths
+    from app.models import ContentTranscript
+    from app.services.content_cleanup import schedule_content_cleanup, schedule_media_cleanup
+    from app.transcript.pipeline import ACTIVE_TRANSCRIPT_STATUSES, cancel_transcript
+
+    removed_content_ids: list[int] = []
+    cleanup_ids: list[int] = []
+    for row in session.exec(
+        select(KeywordCollectionComment).where(KeywordCollectionComment.job_id == job_id)
+    ).all():
+        session.delete(row)
+    content_rows = session.exec(
+        select(KeywordCollectionContent).where(KeywordCollectionContent.job_id == job_id)
+    ).all()
+    cids = [int(r.id) for r in content_rows if r.id is not None]
+    if cids:
+        rel_trs = session.exec(
+            select(ContentTranscript).where(
+                ContentTranscript.source_kind == "collection",
+                ContentTranscript.source_id.in_(cids),
+            )
+        ).all()
+        for tr in rel_trs:
+            if tr.status in ACTIVE_TRANSCRIPT_STATUSES and tr.id:
+                try:
+                    cancel_transcript(int(tr.id))
+                except Exception:
+                    pass
+            if with_files:
+                cleanup_ids.extend(
+                    schedule_media_cleanup(
+                        session,
+                        transcript_cleanup_paths(tr, delete_uploaded_media=False),
+                        source_kind="collection",
+                        source_id=tr.source_id,
+                    )
+                )
+            session.delete(tr)
+    for row in content_rows:
+        if row.id is not None:
+            removed_content_ids.append(row.id)
+        if with_files:
+            cleanup_ids.extend(schedule_content_cleanup(session, row))
+        session.delete(row)
+    return removed_content_ids, cleanup_ids
 
 
 @router.delete("/api/collections/{job_id}")
-def delete_keyword_collection(job_id: int):
+def delete_keyword_collection(job_id: int, with_files: bool = False):
+    from app.services.content_cleanup import clean_content_media
+
     removed_content_ids: list[int] = []
+    cleanup_ids: list[int] = []
     with get_session() as session:
         job = session.get(KeywordCollectionJob, job_id)
         if not job:
@@ -571,30 +623,28 @@ def delete_keyword_collection(job_id: int):
             return {"ok": True, "deleted": 0}
         if job.status == "running":
             raise HTTPException(409, "请先取消正在执行的任务")
-        for row in session.exec(
-                select(KeywordCollectionComment)
-                .where(KeywordCollectionComment.job_id == job_id)).all():
-            session.delete(row)
-        for row in session.exec(
-                select(KeywordCollectionContent)
-                .where(KeywordCollectionContent.job_id == job_id)).all():
-            if row.id is not None:
-                removed_content_ids.append(row.id)
-            session.delete(row)
-        session.delete(job); session.commit()
+        removed_content_ids, cleanup_ids = _schedule_collection_job_cleanup(
+            session, job_id, with_files=bool(with_files)
+        )
+        session.delete(job)
+        session.commit()
     progress_hub.remove(f"collection:{job_id}")
     for cid in removed_content_ids:
         progress_hub.remove(f"download:collection:{cid}")
-    return {"ok": True, "deleted": 1}
+    cleanup_res = clean_content_media(list(dict.fromkeys(cleanup_ids))) if cleanup_ids else {}
+    return {"ok": True, "deleted": 1, **cleanup_res}
 
 
 @router.post("/api/collections/batch-delete")
 def batch_delete_keyword_collections(body: CollectionBatchDeleteIn):
+    from app.services.content_cleanup import clean_content_media
+
     job_ids = list(dict.fromkeys(int(i) for i in body.ids if int(i) > 0))
     deleted = 0
     deleted_ids: list[int] = []
     deleted_content_ids: list[int] = []
     skipped_running: list[int] = []
+    cleanup_ids: list[int] = []
     if job_ids:
         with get_session() as session:
             for job_id in job_ids:
@@ -604,16 +654,11 @@ def batch_delete_keyword_collections(body: CollectionBatchDeleteIn):
                 if job.status == "running":
                     skipped_running.append(job_id)
                     continue
-                for row in session.exec(
-                        select(KeywordCollectionComment)
-                        .where(KeywordCollectionComment.job_id == job_id)).all():
-                    session.delete(row)
-                for row in session.exec(
-                        select(KeywordCollectionContent)
-                        .where(KeywordCollectionContent.job_id == job_id)).all():
-                    if row.id is not None:
-                        deleted_content_ids.append(row.id)
-                    session.delete(row)
+                cids, c_cleanup = _schedule_collection_job_cleanup(
+                    session, job_id, with_files=bool(body.with_files)
+                )
+                deleted_content_ids.extend(cids)
+                cleanup_ids.extend(c_cleanup)
                 session.delete(job)
                 deleted += 1
                 deleted_ids.append(job_id)
@@ -622,11 +667,13 @@ def batch_delete_keyword_collections(body: CollectionBatchDeleteIn):
         progress_hub.remove(f"collection:{job_id}")
     for cid in deleted_content_ids:
         progress_hub.remove(f"download:collection:{cid}")
+    cleanup_res = clean_content_media(list(dict.fromkeys(cleanup_ids))) if cleanup_ids else {}
     return {
         "ok": True,
         "deleted": deleted,
         "deleted_ids": deleted_ids,
         "skipped_running": skipped_running,
+        **cleanup_res,
     }
 
 

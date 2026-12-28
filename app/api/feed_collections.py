@@ -1213,43 +1213,84 @@ async def batch_download_feed_works(body: FeedBatchDownloadIn):
     )
 
 
-def _delete_work_rows(session, work_ids: list[int], *, with_file: bool) -> int:
+def _delete_work_rows(session, work_ids: list[int], *, with_file: bool) -> tuple[int, list[int], list[int]]:
+    from app.api.transcripts import transcript_cleanup_paths
+    from app.models import ContentTranscript
+    from app.services.content_cleanup import schedule_content_cleanup, schedule_media_cleanup
+    from app.transcript.pipeline import ACTIVE_TRANSCRIPT_STATUSES, cancel_transcript
+
     deleted = 0
+    cleanup_ids: list[int] = []
+    removed_wids: list[int] = []
     for wid in work_ids:
         row = session.get(FeedWork, wid)
         if not row:
             continue
-        if with_file and row.local_path:
-            for p in _local_media_paths(row):
+        rel_trs = session.exec(
+            select(ContentTranscript).where(
+                ContentTranscript.source_kind == "feed",
+                ContentTranscript.source_id == wid,
+            )
+        ).all()
+        for tr in rel_trs:
+            if tr.status in ACTIVE_TRANSCRIPT_STATUSES and tr.id:
                 try:
-                    p.unlink(missing_ok=True)
-                except OSError:
+                    cancel_transcript(int(tr.id))
+                except Exception:
                     pass
+            if with_file:
+                cleanup_ids.extend(
+                    schedule_media_cleanup(
+                        session,
+                        transcript_cleanup_paths(tr, delete_uploaded_media=False),
+                        source_kind="feed",
+                        source_id=wid,
+                    )
+                )
+            session.delete(tr)
+        if with_file and row.local_path:
+            cleanup_ids.extend(schedule_content_cleanup(session, row))
+            extra_paths = _local_media_paths(row)
+            if extra_paths:
+                cleanup_ids.extend(
+                    schedule_media_cleanup(session, extra_paths, source_kind="feed", source_id=wid)
+                )
         for disc in session.exec(select(FeedDiscovery).where(FeedDiscovery.work_id == wid)).all():
             session.delete(disc)
         session.delete(row)
+        removed_wids.append(wid)
         deleted += 1
     session.commit()
-    return deleted
+    return deleted, list(dict.fromkeys(cleanup_ids)), removed_wids
 
 
 @router.delete("/api/feed-works/{work_id}")
 def delete_feed_work(work_id: int, with_file: bool = False):
+    from app.services.content_cleanup import clean_content_media
+
     with get_session() as s:
         if s.get(FeedWork, work_id) is None:
             raise HTTPException(404, "推荐流作品不存在")
-        _delete_work_rows(s, [work_id], with_file=with_file)
-    return {"ok": True}
+        deleted, cleanup_ids, removed_wids = _delete_work_rows(s, [work_id], with_file=with_file)
+    for wid in removed_wids:
+        progress_hub.remove(f"download:feed:{wid}")
+    cleanup_res = clean_content_media(cleanup_ids) if cleanup_ids else {}
+    return {"ok": True, "deleted": deleted, **cleanup_res}
 
 
 @router.post("/api/feed-works/batch-delete")
 def batch_delete_feed_works(body: FeedBatchDeleteIn):
+    from app.services.content_cleanup import clean_content_media
+
     ids = [int(x) for x in (body.work_ids or []) if int(x or 0) > 0]
     if not ids:
         raise HTTPException(400, "请先勾选要删除的记录")
     with get_session() as s:
-        deleted = _delete_work_rows(s, ids, with_file=bool(body.with_file))
-    return {"ok": True, "deleted": deleted}
+        deleted, cleanup_ids, removed_wids = _delete_work_rows(s, ids, with_file=bool(body.with_file))
+    for wid in removed_wids:
+        progress_hub.remove(f"download:feed:{wid}")
+    cleanup_res = clean_content_media(cleanup_ids) if cleanup_ids else {}
+    return {"ok": True, "deleted": deleted, **cleanup_res}
 
 
 @router.get("/api/feed-works/export.xlsx")

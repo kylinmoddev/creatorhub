@@ -335,10 +335,18 @@ def create_router(executors: dict, *, publish_check) -> APIRouter:
 
     @router.delete("/conversations/{conversation_id}")
     def delete_conversation(conversation_id: str):
-        """Delete a local conversation's runs and workflow drafts (never touches active runs or business tasks)."""
+        """Delete a local conversation's runs, workflow drafts, and unreferenced uploaded attachments."""
+        from ..services.content_cleanup import (
+            clean_content_media,
+            paths_from_json,
+            schedule_media_cleanup,
+        )
+
         cid = conversation_id.strip()
         if not cid or len(cid) > 80:
             raise HTTPException(422, "无效的对话 ID")
+        upload_root = AGENT_UPLOAD_DIR.expanduser().resolve()
+        cleanup_ids: list[int] = []
         with get_session() as s:
             rows = s.exec(
                 select(AgentRun).where((AgentRun.conversation_id == cid) | (AgentRun.id == cid))
@@ -351,12 +359,29 @@ def create_router(executors: dict, *, publish_check) -> APIRouter:
             plans = s.exec(select(AgentWorkflow).where(AgentWorkflow.run_id.in_(run_ids))).all()
             if any(plan.status == "applying" for plan in plans):
                 raise HTTPException(409, "该对话有正在提交的工作流，请等待提交结束")
+            upload_candidates: list[Path] = []
+            for r in rows:
+                for p in paths_from_json(getattr(r, "attachments_json", "[]") or "[]"):
+                    if p.is_symlink():
+                        continue
+                    try:
+                        resolved = p.resolve()
+                    except (OSError, RuntimeError):
+                        continue
+                    if upload_root in resolved.parents and resolved.is_file():
+                        upload_candidates.append(resolved)
             for plan in plans:
                 s.delete(plan)
             for r in rows:
                 s.delete(r)
+            s.flush()
+            if upload_candidates:
+                cleanup_ids = schedule_media_cleanup(
+                    s, upload_candidates, source_kind="agent_upload"
+                )
             s.commit()
-        return {"ok": True, "deleted_runs": len(run_ids)}
+        cleanup_res = clean_content_media(cleanup_ids) if cleanup_ids else {}
+        return {"ok": True, "deleted_runs": len(run_ids), **cleanup_res}
 
     @router.get("/context")
     def context(platform: Platform = "", account_id: int | None = Query(None, gt=0)):

@@ -507,6 +507,14 @@ async def ensure_cached_thumb(
 
 
 def file_thumb_response(path: Path) -> FileResponse:
+    import os
+    import time
+
+    try:
+        if (time.time() - path.stat().st_mtime) > 7 * 86400:
+            os.utime(path, None)
+    except OSError:
+        pass
     media_type = _EXT_TO_CTYPE.get(path.suffix.lower(), "image/jpeg")
     return FileResponse(
         path,
@@ -555,3 +563,81 @@ def schedule_thumb_prewarm(
             break
         _prewarm_inflight.add(u)
         loop.create_task(_prewarm_one(u, platform, proxy))
+
+
+def prune_thumb_cache(
+    *,
+    max_age_days: int = 45,
+    max_total_mb: int = 1024,
+    now_ts: float | None = None,
+) -> dict[str, int]:
+    """清理过期的本地缩略图缓存与残余 .part 临时文件，并按总容量上限执行近似 LRU 淘汰。"""
+    import time
+
+    ref_ts = float(time.time() if now_ts is None else now_ts)
+    age_cutoff = ref_ts - max(1, int(max_age_days)) * 86400.0
+    part_cutoff = ref_ts - 3600.0
+    max_bytes = max(1, int(max_total_mb)) * 1024 * 1024
+    target_bytes = int(max_bytes * 0.85)
+
+    root = _thumbs_root()
+    removed_files = 0
+    freed_bytes = 0
+    kept: list[tuple[float, int, Path]] = []
+    total_kept_bytes = 0
+
+    try:
+        buckets = [b for b in root.iterdir() if b.is_dir()]
+    except OSError:
+        return {"files_removed": 0, "bytes_freed": 0}
+
+    for bucket in buckets:
+        try:
+            entries = list(bucket.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            name_low = entry.name.lower()
+            if name_low.endswith(".part"):
+                if st.st_mtime < part_cutoff:
+                    try:
+                        entry.unlink()
+                        removed_files += 1
+                        freed_bytes += int(st.st_size)
+                    except OSError:
+                        pass
+                continue
+            if entry.suffix.lower() not in IMAGE_EXTS:
+                continue
+            if st.st_mtime < age_cutoff:
+                try:
+                    entry.unlink()
+                    removed_files += 1
+                    freed_bytes += int(st.st_size)
+                except OSError:
+                    pass
+                continue
+            size = int(st.st_size)
+            total_kept_bytes += size
+            kept.append((float(st.st_mtime), size, entry))
+
+    if total_kept_bytes > max_bytes:
+        kept.sort(key=lambda item: item[0])
+        for _mtime, size, entry in kept:
+            if total_kept_bytes <= target_bytes:
+                break
+            try:
+                entry.unlink()
+                total_kept_bytes -= size
+                removed_files += 1
+                freed_bytes += size
+            except OSError:
+                continue
+
+    return {"files_removed": removed_files, "bytes_freed": freed_bytes}

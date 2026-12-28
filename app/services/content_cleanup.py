@@ -9,25 +9,57 @@ from sqlmodel import select
 
 from app.db import get_session
 from app.engine.downloader import Downloader
-from app.models import (ContentMediaCleanup, ContentRecord, ContentTranscript,
-                        KeywordCollectionContent, PublishTask, ShareDownloadRecord)
+from app.models import (
+    AgentRun,
+    AgentWorkflow,
+    ContentMediaCleanup,
+    ContentRecord,
+    ContentTranscript,
+    FeedWork,
+    KeywordCollectionContent,
+    PublishTask,
+    ShareDownloadRecord,
+)
 from app.publish_assets import RETAIN_ASSET_STATUSES, file_version, publish_assets
 
 
-def schedule_content_cleanup(session, record: ContentRecord | KeywordCollectionContent) -> list[int]:
-    if not record.local_path or not record.aweme_id:
+def schedule_content_cleanup(
+    session,
+    record: ContentRecord | KeywordCollectionContent | FeedWork,
+) -> list[int]:
+    raw_item_id = getattr(record, "aweme_id", None) or getattr(record, "item_id", "")
+    if not record.local_path:
         return []
     local = Path(record.local_path).expanduser()
     directory = local if local.is_dir() else local.parent
-    prefix = Downloader._safe_id(record.aweme_id) + "_"
-    if not directory.is_dir():
+    safe_prefix = (Downloader._safe_id(str(raw_item_id)) + "_") if raw_item_id else ""
+    raw_prefix = f"{raw_item_id}_" if raw_item_id else ""
+    stem_prefix = f"{local.stem}." if local.is_file() else ""
+    paths: list[Path] = []
+    if directory.is_dir():
+        try:
+            for path in directory.iterdir():
+                if not path.is_file():
+                    continue
+                if (
+                    path == local
+                    or (safe_prefix and path.name.startswith(safe_prefix))
+                    or (raw_prefix and path.name.startswith(raw_prefix))
+                    or (stem_prefix and path.name.startswith(stem_prefix))
+                ):
+                    paths.append(path)
+        except OSError:
+            paths = []
+    elif local.is_file():
+        paths = [local]
+    if not paths:
         return []
-    try:
-        paths = [path for path in directory.iterdir()
-                 if path == local or path.name.startswith(prefix)]
-    except OSError:
-        return []
-    kind = "monitor" if isinstance(record, ContentRecord) else "collection"
+    if isinstance(record, ContentRecord):
+        kind = "monitor"
+    elif isinstance(record, FeedWork):
+        kind = "feed"
+    else:
+        kind = "collection"
     return schedule_media_cleanup(session, paths, source_kind=kind, source_id=record.id)
 
 
@@ -40,6 +72,26 @@ def paths_from_json(raw: str) -> list[Path]:
         return []
     values = [entry.get("path") if isinstance(entry, dict) else entry for entry in entries]
     return [Path(value).expanduser() for value in values if isinstance(value, str) and value]
+
+
+def _workflow_plan_paths(raw_plan: str) -> list[Path]:
+    try:
+        plan = json.loads(raw_plan or "{}")
+    except ValueError:
+        return []
+    if not isinstance(plan, dict):
+        return []
+    out: list[Path] = []
+    for step in (plan.get("steps") or []):
+        if not isinstance(step, dict):
+            continue
+        for raw in (step.get("media_paths") or []):
+            if isinstance(raw, str) and raw.strip():
+                out.append(Path(raw).expanduser())
+        cover = step.get("cover_path")
+        if isinstance(cover, str) and cover.strip():
+            out.append(Path(cover).expanduser())
+    return out
 
 
 def schedule_media_cleanup(
@@ -71,9 +123,20 @@ def _cleanup_references(session):
                                               .where(model.local_path != "")):
             path = Path(raw_path).expanduser().resolve()
             folder = path if path.is_dir() else path.parent
-            owners.setdefault(folder, set()).add(Downloader._safe_id(item_id) + "_")
+            if item_id:
+                owners.setdefault(folder, set()).add(Downloader._safe_id(item_id) + "_")
             if path.is_file():
                 references.add(path)
+    for raw_path, item_id in session.exec(
+        select(FeedWork.local_path, FeedWork.item_id).where(FeedWork.local_path != "")
+    ):
+        path = Path(raw_path).expanduser().resolve()
+        folder = path if path.is_dir() else path.parent
+        if item_id:
+            owners.setdefault(folder, set()).add(Downloader._safe_id(item_id) + "_")
+            owners.setdefault(folder, set()).add(f"{item_id}_")
+        if path.is_file():
+            references.add(path)
     tasks = select(PublishTask).where(
         PublishTask.archived == False, PublishTask.status.in_(RETAIN_ASSET_STATUSES))
     for task in session.exec(tasks):
@@ -88,6 +151,14 @@ def _cleanup_references(session):
             ContentTranscript.sidecar_md_path, ContentTranscript.sidecar_srt_path)):
         references.update(path.resolve() for path in paths_from_json(media))
         references.update(Path(path).expanduser().resolve() for path in (raw_path, md, srt) if path)
+    for att_json in session.exec(
+        select(AgentRun.attachments_json).where(AgentRun.attachments_json != "[]")
+    ):
+        references.update(path.resolve() for path in paths_from_json(att_json))
+    for plan_json in session.exec(
+        select(AgentWorkflow.plan_json).where(AgentWorkflow.status.in_(("draft", "applying")))
+    ):
+        references.update(path.resolve() for path in _workflow_plan_paths(plan_json))
     return references, owners
 
 

@@ -822,6 +822,34 @@ class MonitorEngine(
             log.exception("risk event pruning failed for %s", prune_day.isoformat())
             return 0
 
+    async def _prune_housekeeping_if_due(self, now: datetime | None = None) -> dict:
+        """每日在后台线程执行一次操作流水裁剪、缩略图缓存限容与重定向日志瘦身。"""
+        now = now or datetime.utcnow()
+        prune_day = now.date()
+        last_day = getattr(self, "_last_housekeeping_prune_day", None)
+        if last_day is not None and prune_day <= last_day:
+            return {}
+        self._last_housekeeping_prune_day = prune_day
+
+        def _run_housekeeping() -> dict:
+            from app.logging_setup import _prune_housekeeping_files, resolve_log_dir
+            from app.operations import prune_operation_logs
+            from app.services import thumb_cache
+
+            op_stats = prune_operation_logs(now=now)
+            thumb_stats = thumb_cache.prune_thumb_cache()
+            _prune_housekeeping_files(resolve_log_dir(self.cfg), self.cfg)
+            return {**op_stats, "thumbs_removed": thumb_stats.get("files_removed", 0)}
+
+        try:
+            stats = await asyncio.to_thread(_run_housekeeping)
+            if any(int(v or 0) > 0 for v in stats.values()):
+                log.info("每日自动瘦身完成: %s", stats)
+            return stats
+        except Exception:
+            log.exception("daily housekeeping failed for %s", prune_day.isoformat())
+            return {}
+
     async def _collect_idle_browser_sessions(self, now: float | None = None) -> int:
         """Reuse the main scheduler to close idle resident browser sessions."""
         collector = getattr(self.browser, "collect_idle_sessions", None)
@@ -892,11 +920,16 @@ class MonitorEngine(
                 except Exception:
                     log.exception("中断任务巡检失败")
             if maintenance_due:
+                maint_now = datetime.utcnow()
                 for prune in (self._prune_risk_events_if_due, self._prune_growth_data_if_due):
                     try:
-                        prune(datetime.utcnow())
+                        prune(maint_now)
                     except Exception:
                         log.exception("维护步骤 %s 失败", prune.__name__)
+                try:
+                    await self._prune_housekeeping_if_due(maint_now)
+                except Exception:
+                    log.exception("每日磁盘与流水瘦身失败")
                 try:
                     await self._collect_idle_browser_sessions(time.time())
                 except Exception:
