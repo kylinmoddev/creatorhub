@@ -1,6 +1,7 @@
 """TikTok/Twitter/Facebook/YouTube 专有协议探测、实体搜索/互动及小红书/B站创作辅助元数据接口。"""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from typing import Literal
 
@@ -29,11 +30,13 @@ from app.browser import (
     fetch_youtube_managed_channels,
     fetch_youtube_search,
     post_youtube_comment,
+    switch_youtube_active_channel,
 )
 from app.browser.tiktok_fetcher import fetch_tiktok_users, probe_tiktok_protocol
 from app.db import get_session
 from app.models import CommentTask, DouyinAccount
 from app.operations import record_account_operation
+from app.progress_hub import progress_hub
 from app.platforms.bilibili import CREATION_STATEMENT_OPTIONS as BILI_CREATION_STATEMENT_OPTIONS, FALLBACK_PARTITIONS as BILI_FALLBACK_PARTITIONS, BilibiliClient
 from app.platforms.channels.options import (
     CHANNELS_LINK_TYPES,
@@ -45,6 +48,8 @@ from app.platforms.tiktok import TikTokNativeClient, native_protocol_summary
 from app.platforms.tiktok.urls import parse_video_reference
 from app.platforms.twitter import resolve_twitter_tweet_ref
 from app.services import account_profiles as account_profiles_service
+from app.services import login_sessions as login_sessions_service
+from app.services.session_keepalive import persist_refreshed_session
 from app.platforms.youtube import YouTubeClient, normalize_youtube_url, resolve_youtube_video_ref
 from app.risk import OperationKind
 from app.services import metadata as metadata_service
@@ -585,6 +590,14 @@ class YouTubeChannelsSyncIn(BaseModel):
     force_browser: bool = False
 
 
+class YouTubeChannelSwitchIn(BaseModel):
+    account_id: int
+    channel_name: str = ""
+    handle: str = ""
+    page_id: str = ""
+    is_brand: bool | None = None
+
+
 class YouTubeSearchIn(BaseModel):
     account_id: int
     keyword: str
@@ -683,6 +696,112 @@ async def sync_youtube_channels(body: YouTubeChannelsSyncIn):
         async with app_runtime.browser.lock_for(body.account_id):
             items, error = await fetch_youtube_managed_channels(app_runtime.browser, identity)
     return {"items": items, "source": "browser", "error": "" if error == "empty" else (error or api_err)}
+
+
+@router.post("/api/youtube/channels/switch")
+async def switch_youtube_channel(body: YouTubeChannelSwitchIn):
+    """在账号隔离浏览器中切换活动 YouTube 频道（个人号 ↔ 品牌频道），持久化最新登录态并刷新资料。"""
+    target_name = body.channel_name.strip()
+    target_handle = body.handle.strip()
+    target_page_id = body.page_id.strip()
+    if not (target_name or target_handle or target_page_id):
+        raise HTTPException(422, "请指定要切换的目标 YouTube 频道")
+    if app_runtime.browser is None:
+        raise HTTPException(503, "浏览器未就绪")
+    if await login_sessions_service.has_active_open_browser(body.account_id):
+        raise HTTPException(409, "该账号浏览器窗口仍开着，请先关闭窗口再切换频道")
+
+    with get_session() as session:
+        account = _require_youtube_account(session, body.account_id)
+        expected_revision = account.login_revision
+        prev_state = account.storage_state or account.creator_storage_state or ""
+        identity = app_runtime.browser.identity_for(account)
+
+    if app_runtime.engine is not None:
+        async with app_runtime.engine.operation_guard(
+            body.account_id, OperationKind.READ_HEAVY,
+            fallback_key=f"yt-channel-switch:{body.account_id}",
+            operation_target=identity,
+        ):
+            ok, live_state, active_info, err = await switch_youtube_active_channel(
+                app_runtime.browser,
+                identity,
+                channel_name=target_name,
+                handle=target_handle,
+                page_id=target_page_id,
+                is_brand=body.is_brand,
+                existing_state=prev_state,
+            )
+    else:
+        async with app_runtime.browser.lock_for(body.account_id):
+            ok, live_state, active_info, err = await switch_youtube_active_channel(
+                app_runtime.browser,
+                identity,
+                channel_name=target_name,
+                handle=target_handle,
+                page_id=target_page_id,
+                is_brand=body.is_brand,
+                existing_state=prev_state,
+            )
+
+    if not ok or not live_state:
+        raise HTTPException(400, err or "切换 YouTube 频道失败")
+
+    target_label = target_name or target_handle or target_page_id
+    saved = persist_refreshed_session(
+        body.account_id,
+        "youtube",
+        live_state,
+        expected_revision=expected_revision,
+        scope="read",
+        sync_cookie_str=True,
+        keepalive_note=f"已切换 YouTube 频道：{target_label}",
+    )
+    if not saved:
+        raise HTTPException(409, "账号登录态已变更或缺少核心凭据，未能保存切换后的频道状态")
+
+    with get_session() as session:
+        refreshed_row = session.get(DouyinAccount, body.account_id)
+        if not refreshed_row:
+            raise HTTPException(404, "账号不存在")
+        updated_state = refreshed_row.storage_state or refreshed_row.creator_storage_state or ""
+        latest_revision = refreshed_row.login_revision
+
+    async def _refresh_after_switch():
+        return await account_profiles_service._enrich_account_profile(
+            body.account_id,
+            updated_state,
+            detailed=True,
+            expected_revision=latest_revision,
+        )
+
+    prof_res, prof_outcome = await account_profiles_service._run_account_read(
+        body.account_id,
+        OperationKind.READ_LIGHT,
+        f"yt-switch-refresh:{body.account_id}",
+        _refresh_after_switch,
+        empty_result={"ok": True},
+        allow_invalid_probe=True,
+    )
+
+    with get_session() as session:
+        acc_row = session.get(DouyinAccount, body.account_id)
+        if not acc_row:
+            raise HTTPException(404, "账号不存在")
+        return {
+            "ok": True,
+            "account_id": acc_row.id,
+            "nickname": acc_row.nickname,
+            "douyin_id": acc_row.douyin_id,
+            "sec_uid": acc_row.sec_uid,
+            "uid": acc_row.uid,
+            "avatar": acc_row.avatar,
+            "follower_count": acc_row.follower_count,
+            "aweme_count": acc_row.aweme_count,
+            "delegated_session_id": str((active_info or {}).get("delegated_session_id") or ""),
+            "profile_status": prof_res if isinstance(prof_res, str) else "ok",
+            "profile_error": "" if prof_res == "ok" else str(prof_outcome or ""),
+        }
 
 
 @router.post("/api/youtube/search")
@@ -854,8 +973,11 @@ async def youtube_interact(body: YouTubeInteractIn):
     return {"ok": True, "action": body.action, "target": target_url, "result": res_info}
 
 
+_BG_YT_TASKS: set[str] = set()
+
+
 @router.post("/api/youtube/watch")
-async def youtube_watch_video(body: YouTubeWatchIn):
+async def youtube_watch_video(body: YouTubeWatchIn, async_mode: bool = False):
     """YouTube 视频真实观看（支持按时长或观看百分比控制、自动跳过广告、看完后联动点赞/订阅/评论）。"""
     if app_runtime.browser is None or app_runtime.engine is None:
         raise HTTPException(503, "浏览器或调度引擎未就绪")
@@ -867,55 +989,173 @@ async def youtube_watch_video(body: YouTubeWatchIn):
         gate_err = app_runtime.engine._action_gate_error(body.account_id, 20, "watch")
         if gate_err:
             raise HTTPException(429, gate_err)
+        acc_label = str(account.nickname or account.douyin_id or f"账号 #{body.account_id}")
         identity = app_runtime.browser.identity_for(account)
 
-    async with app_runtime.engine.operation_guard(
-        body.account_id, OperationKind.SOCIAL,
-        fallback_key=f"yt-watch:{body.account_id}",
-        operation_target=identity,
-    ):
-        ok, stats, err = await do_youtube_watch_video(
-            app_runtime.browser,
-            identity,
-            vref.watch_url,
-            duration_seconds=body.duration_seconds,
-            use_percentage=body.use_percentage,
-            percentage=body.percentage,
-            percentage_limit=body.percentage_limit,
-            like_video=body.like_video,
-            subscribe_channel=body.subscribe_channel,
-            comment_text=body.comment_text.strip(),
-            skip_ads=body.skip_ads,
-            channel_name=body.channel_name.strip(),
-            headed=True,
+    async def _execute_watch() -> dict:
+        async with app_runtime.engine.operation_guard(
+            body.account_id, OperationKind.SOCIAL,
+            fallback_key=f"yt-watch:{body.account_id}",
+            operation_target=identity,
+        ):
+            ok, stats, err = await do_youtube_watch_video(
+                app_runtime.browser,
+                identity,
+                vref.watch_url,
+                duration_seconds=body.duration_seconds,
+                use_percentage=body.use_percentage,
+                percentage=body.percentage,
+                percentage_limit=body.percentage_limit,
+                like_video=body.like_video,
+                subscribe_channel=body.subscribe_channel,
+                comment_text=body.comment_text.strip(),
+                skip_ads=body.skip_ads,
+                channel_name=body.channel_name.strip(),
+                headed=True,
+            )
+
+        if ok:
+            app_runtime.engine.risk.record_success(body.account_id, OperationKind.SOCIAL)
+        elif not str(err or "").startswith("write_uncertain:"):
+            app_runtime.engine.risk.record_failure(body.account_id, OperationKind.SOCIAL, err)
+
+        record_account_operation(
+            platform="youtube",
+            account_id=body.account_id,
+            task_type="actions",
+            task_id=vref.video_id,
+            action="watch",
+            status="done" if ok else "failed",
+            target=vref.watch_url,
+            channel="browser",
+            detail=(
+                f"view_time={stats.get('view_time', 0)}s ({stats.get('view_percentage', 0)}%)"
+                if ok else str(err or "")[:200]
+            ),
         )
+        if not ok:
+            raise HTTPException(400, err or "YouTube 观看执行失败")
+        return {"ok": True, "video_id": vref.video_id, "stats": stats}
 
-    if ok:
-        app_runtime.engine.risk.record_success(body.account_id, OperationKind.SOCIAL)
-    elif not str(err or "").startswith("write_uncertain:"):
-        app_runtime.engine.risk.record_failure(body.account_id, OperationKind.SOCIAL, err)
+    if not async_mode:
+        return await _execute_watch()
 
-    record_account_operation(
+    task_key = f"yt_watch:{body.account_id}"
+    if task_key in _BG_YT_TASKS:
+        return {
+            "ok": True,
+            "queued": True,
+            "async": True,
+            "already_running": True,
+            "task_key": task_key,
+        }
+    _BG_YT_TASKS.add(task_key)
+    title = f"YouTube 真实观看 · {acc_label} ({vref.video_id})"[:120]
+    mode_desc = f"观看 {body.percentage}%（上限 {body.percentage_limit}s）" if body.use_percentage else f"观看 {body.duration_seconds} 秒"
+    progress_hub.upsert(
+        task_key,
+        immediate=True,
+        category="youtube_warmup",
+        title=title,
         platform="youtube",
         account_id=body.account_id,
-        task_type="actions",
-        task_id=vref.video_id,
-        action="watch",
-        status="done" if ok else "failed",
-        target=vref.watch_url,
-        channel="browser",
-        detail=(
-            f"view_time={stats.get('view_time', 0)}s ({stats.get('view_percentage', 0)}%)"
-            if ok else str(err or "")[:200]
-        ),
+        source_tab="youtube-tools",
+        status="running",
+        phase="watching",
+        phase_label=f"正在隔离浏览器中播放视频（{mode_desc}）…",
+        determinate=False,
+        percent=None,
+        cancelable=False,
+        extra={"account_id": body.account_id, "video_id": vref.video_id, "kind": "yt_watch"},
     )
-    if not ok:
-        raise HTTPException(400, err or "YouTube 观看执行失败")
-    return {"ok": True, "video_id": vref.video_id, "stats": stats}
+
+    async def _runner():
+        try:
+            res = await _execute_watch()
+            st = res.get("stats") or {}
+            pct_txt = f"{st.get('view_percentage')}%" if st.get("view_percentage") is not None else "—"
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="youtube_warmup",
+                title=title,
+                platform="youtube",
+                account_id=body.account_id,
+                source_tab="youtube-tools",
+                status="completed",
+                phase="done",
+                phase_label=f"观看完成 · 已看 {st.get('view_time', 0)} 秒（约 {pct_txt}）",
+                error="",
+                determinate=True,
+                percent=100.0,
+                cancelable=False,
+                extra={"account_id": body.account_id, "video_id": vref.video_id, "kind": "yt_watch", "result": res},
+            )
+        except asyncio.CancelledError:
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="youtube_warmup",
+                title=title,
+                platform="youtube",
+                account_id=body.account_id,
+                source_tab="youtube-tools",
+                status="canceled",
+                phase="canceled",
+                phase_label="已取消",
+                determinate=False,
+                percent=None,
+                cancelable=False,
+                extra={"account_id": body.account_id, "kind": "yt_watch"},
+            )
+            raise
+        except HTTPException as exc:
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="youtube_warmup",
+                title=title,
+                platform="youtube",
+                account_id=body.account_id,
+                source_tab="youtube-tools",
+                status="failed",
+                phase="failed",
+                phase_label="YouTube 观看失败",
+                error=str(exc.detail or "观看执行失败")[:400],
+                determinate=False,
+                percent=None,
+                cancelable=False,
+                extra={"account_id": body.account_id, "kind": "yt_watch"},
+            )
+        except Exception as exc:
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="youtube_warmup",
+                title=title,
+                platform="youtube",
+                account_id=body.account_id,
+                source_tab="youtube-tools",
+                status="failed",
+                phase="failed",
+                phase_label="YouTube 观看失败",
+                error=str(exc)[:400],
+                determinate=False,
+                percent=None,
+                cancelable=False,
+                extra={"account_id": body.account_id, "kind": "yt_watch"},
+            )
+        finally:
+            _BG_YT_TASKS.discard(task_key)
+
+    bg_task = asyncio.create_task(_runner())
+    app_runtime._background_tasks.add(bg_task)
+    bg_task.add_done_callback(lambda t: app_runtime._background_tasks.discard(t))
+    return {"ok": True, "queued": True, "async": True, "task_key": task_key}
 
 
 @router.post("/api/youtube/warmup")
-async def youtube_warmup(body: YouTubeWarmupIn):
+async def youtube_warmup(body: YouTubeWarmupIn, async_mode: bool = False):
     """YouTube 账号关键词搜索、浏览视频、模拟观看与概率点赞养号流程。"""
     if app_runtime.browser is None or app_runtime.engine is None:
         raise HTTPException(503, "浏览器或调度引擎未就绪")
@@ -927,45 +1167,163 @@ async def youtube_warmup(body: YouTubeWarmupIn):
         gate_err = app_runtime.engine._action_gate_error(body.account_id, 60, "warmup")
         if gate_err:
             raise HTTPException(429, gate_err)
+        acc_label = str(account.nickname or account.douyin_id or f"账号 #{body.account_id}")
         identity = app_runtime.browser.identity_for(account)
 
-    async with app_runtime.engine.operation_guard(
-        body.account_id, OperationKind.SOCIAL,
-        fallback_key=f"yt-warmup:{body.account_id}",
-        operation_target=identity,
-    ):
-        ok, summary, err = await do_youtube_warmup(
-            app_runtime.browser,
-            identity,
-            kw,
-            max_videos=body.max_videos,
-            watch_seconds=body.watch_seconds,
-            like_probability=body.like_probability,
-            headed=True,
+    async def _execute_warmup() -> dict:
+        async with app_runtime.engine.operation_guard(
+            body.account_id, OperationKind.SOCIAL,
+            fallback_key=f"yt-warmup:{body.account_id}",
+            operation_target=identity,
+        ):
+            ok, summary, err = await do_youtube_warmup(
+                app_runtime.browser,
+                identity,
+                kw,
+                max_videos=body.max_videos,
+                watch_seconds=body.watch_seconds,
+                like_probability=body.like_probability,
+                headed=True,
+            )
+
+        if ok:
+            app_runtime.engine.risk.record_success(body.account_id, OperationKind.SOCIAL)
+        else:
+            app_runtime.engine.risk.record_failure(body.account_id, OperationKind.SOCIAL, err)
+
+        record_account_operation(
+            platform="youtube",
+            account_id=body.account_id,
+            task_type="actions",
+            task_id=kw[:64],
+            action="warmup",
+            status="done" if ok else "failed",
+            target=kw,
+            channel="browser",
+            detail=(
+                f"watched={summary.get('watched_count', 0)}, liked={summary.get('liked_count', 0)}"
+                if ok else str(err or "")[:200]
+            ),
         )
+        if not ok:
+            raise HTTPException(400, err or "YouTube 养号执行失败")
+        return {"ok": True, "keyword": kw, "summary": summary}
 
-    if ok:
-        app_runtime.engine.risk.record_success(body.account_id, OperationKind.SOCIAL)
-    else:
-        app_runtime.engine.risk.record_failure(body.account_id, OperationKind.SOCIAL, err)
+    if not async_mode:
+        return await _execute_warmup()
 
-    record_account_operation(
+    task_key = f"yt_warmup:{body.account_id}"
+    if task_key in _BG_YT_TASKS:
+        return {
+            "ok": True,
+            "queued": True,
+            "async": True,
+            "already_running": True,
+            "task_key": task_key,
+        }
+    _BG_YT_TASKS.add(task_key)
+    title = f"YouTube 养号浏览 · {acc_label} ({kw[:24]})"[:120]
+    progress_hub.upsert(
+        task_key,
+        immediate=True,
+        category="youtube_warmup",
+        title=title,
         platform="youtube",
         account_id=body.account_id,
-        task_type="actions",
-        task_id=kw[:64],
-        action="warmup",
-        status="done" if ok else "failed",
-        target=kw,
-        channel="browser",
-        detail=(
-            f"watched={summary.get('watched_count', 0)}, liked={summary.get('liked_count', 0)}"
-            if ok else str(err or "")[:200]
-        ),
+        source_tab="youtube-tools",
+        status="running",
+        phase="warming_up",
+        phase_label=f"正在搜索「{kw[:24]}」并模拟浏览观看（共 {body.max_videos} 条）…",
+        determinate=False,
+        percent=None,
+        cancelable=False,
+        extra={"account_id": body.account_id, "keyword": kw, "kind": "yt_warmup"},
     )
-    if not ok:
-        raise HTTPException(400, err or "YouTube 养号执行失败")
-    return {"ok": True, "keyword": kw, "summary": summary}
+
+    async def _runner():
+        try:
+            res = await _execute_warmup()
+            sum_obj = res.get("summary") or {}
+            watched_n = int(sum_obj.get("watched_count") or 0)
+            liked_n = int(sum_obj.get("liked_count") or 0)
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="youtube_warmup",
+                title=title,
+                platform="youtube",
+                account_id=body.account_id,
+                source_tab="youtube-tools",
+                status="completed",
+                phase="done",
+                phase_label=f"养号完成 · 观看 {watched_n} 条，随机点赞 {liked_n} 条",
+                error="",
+                determinate=True,
+                percent=100.0,
+                cancelable=False,
+                extra={"account_id": body.account_id, "keyword": kw, "kind": "yt_warmup", "result": res},
+            )
+        except asyncio.CancelledError:
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="youtube_warmup",
+                title=title,
+                platform="youtube",
+                account_id=body.account_id,
+                source_tab="youtube-tools",
+                status="canceled",
+                phase="canceled",
+                phase_label="已取消",
+                determinate=False,
+                percent=None,
+                cancelable=False,
+                extra={"account_id": body.account_id, "kind": "yt_warmup"},
+            )
+            raise
+        except HTTPException as exc:
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="youtube_warmup",
+                title=title,
+                platform="youtube",
+                account_id=body.account_id,
+                source_tab="youtube-tools",
+                status="failed",
+                phase="failed",
+                phase_label="YouTube 养号失败",
+                error=str(exc.detail or "养号执行失败")[:400],
+                determinate=False,
+                percent=None,
+                cancelable=False,
+                extra={"account_id": body.account_id, "kind": "yt_warmup"},
+            )
+        except Exception as exc:
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="youtube_warmup",
+                title=title,
+                platform="youtube",
+                account_id=body.account_id,
+                source_tab="youtube-tools",
+                status="failed",
+                phase="failed",
+                phase_label="YouTube 养号失败",
+                error=str(exc)[:400],
+                determinate=False,
+                percent=None,
+                cancelable=False,
+                extra={"account_id": body.account_id, "kind": "yt_warmup"},
+            )
+        finally:
+            _BG_YT_TASKS.discard(task_key)
+
+    bg_task = asyncio.create_task(_runner())
+    app_runtime._background_tasks.add(bg_task)
+    bg_task.add_done_callback(lambda t: app_runtime._background_tasks.discard(t))
+    return {"ok": True, "queued": True, "async": True, "task_key": task_key}
 
 
 @router.get("/api/accounts/{account_id}/bili/partitions")

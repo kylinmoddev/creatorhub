@@ -25,8 +25,6 @@ from app.db import get_session
 from app.logging_setup import sanitize_log_text
 from app.models import AccountRiskState, AccountWork, DouyinAccount, FollowEdge, MonitorTarget
 from app.platforms.douyin.open_cli import cleanup_account_cli_auth, read_account_cli_meta
-from app.platforms.rednote import has_web_session as rednote_has_web_session
-from app.platforms.xhs import has_creator_cookies
 from app.progress_hub import progress_hub
 from app.risk import OperationKind, RiskController
 from app.services import account_profiles as account_profiles_service
@@ -35,6 +33,7 @@ from app.services import login_flows as login_flows_service
 from app.services import login_sessions as login_sessions_service
 from app.services import proxies as proxies_service
 from app.services.session_keepalive import inspect_session_expiry
+from app.services.task_rules import has_collection_session, has_monitor_session, has_publish_session
 from app.transport_matrix import resolve_transport
 
 router = APIRouter()
@@ -194,21 +193,11 @@ async def list_accounts(platform: str | None = None):
                 except Exception:
                     environment = None
                     environment_check = None
-            has_creator = (
-                bool(a.creator_storage_state)
-                or (a.platform in ("kuaishou", "douyin", "shipinhao", "tiktok", "bilibili", "rednote", "instagram", "twitter", "facebook", "youtube")
-                    and bool(a.storage_state))
-                or (a.platform == "xhs" and has_creator_cookies(a.storage_state))
-            )
-            has_read_login = (
-                account_profiles_service._xhs_has_read_login_state(a.storage_state)
-                if a.platform == "xhs"
-                else rednote_has_web_session(a.storage_state)
-                if a.platform == "rednote"
-                else bool(a.storage_state)
-            )
+            has_creator = has_publish_session(a)
+            has_read_login = has_collection_session(a)
             out.append({
                 "id": a.id, "platform": a.platform, "nickname": a.nickname, "status": a.status,
+                "login_revision": a.login_revision,
                 "alias": a.alias or "",
                 "group_name": a.group_name or "",
                 "tags": _parse_account_tags(a.tags),
@@ -223,6 +212,8 @@ async def list_accounts(platform: str | None = None):
                 "gender": a.gender,
                 "has_creator": has_creator,
                 "has_read_login": has_read_login,
+                "has_publish_session": has_creator,
+                "has_monitor_session": has_monitor_session(a),
                 "open_cli_authorized": bool(cli_meta.get("logged_in")),
                 "open_cli_open_id": str(cli_meta.get("open_id") or ""),
                 "open_cli_capabilities": dict(cli_meta.get("capabilities") or {}),
@@ -698,13 +689,18 @@ async def del_account(account_id: int):
     }
 
 
+_BG_ACCOUNT_REFRESHES: set[int] = set()
+
+
 @router.post("/api/accounts/{account_id}/refresh-profile")
-async def refresh_account_profile(account_id: int):
+async def refresh_account_profile(account_id: int, async_mode: bool = False):
     with get_session() as s:
         acc = s.get(DouyinAccount, account_id)
         if not acc:
             raise HTTPException(404, "账号不存在")
+        acc_label = str(acc.nickname or acc.douyin_id or f"账号 #{account_id}")
         state = acc.storage_state or acc.creator_storage_state
+        login_revision = acc.login_revision
         platform = acc.platform
         creator_state = acc.creator_storage_state or ""
         profile_transport = (resolve_transport(
@@ -721,57 +717,188 @@ async def refresh_account_profile(account_id: int):
     if not state:
         raise HTTPException(400, "该账号无浏览器登录态(Cookie 粘贴账号可能不含完整态),无法拉取资料")
 
-    async def _refresh_profile():
-        return await account_profiles_service._enrich_account_profile(
-            account_id, state, detailed=True)
+    async def _execute_refresh() -> dict:
+        async def _refresh_profile():
+            return await account_profiles_service._enrich_account_profile(
+                account_id, state, detailed=True, expected_revision=login_revision)
 
-    res, outcome = await account_profiles_service._run_account_read(
-        account_id, OperationKind.READ_LIGHT,
-        f"refresh-profile:{account_id}", _refresh_profile,
-        empty_result={"ok": True}, allow_invalid_probe=True)
-    if isinstance(outcome, dict):
-        return outcome
-    if res == "invalid":
-        raise HTTPException(400, "登录态已失效,请点「重新登录」")
-    if res != "ok":
-        raw_detail = sanitize_log_text(str(outcome or "")).strip()
-        _log.warning(
-            "刷新账号资料失败 account=%s platform=%s res=%s err=%s",
-            account_id, platform, res, raw_detail or "unknown",
-        )
-        short_detail = raw_detail[:240] if raw_detail else "未返回有效账号资料"
-        raise HTTPException(
-            400,
-            f"未能获取账号资料：{short_detail}（详细诊断日志见 logs/app.log）",
-        )
-    with get_session() as s:
-        acc = s.get(DouyinAccount, account_id)
-        has_read_login = (
-            account_profiles_service._xhs_has_read_login_state(acc.storage_state)
-            if acc and acc.platform == "xhs"
-            else rednote_has_web_session(acc.storage_state)
-            if acc and acc.platform == "rednote"
-            else bool(acc and acc.storage_state)
-        )
-        has_creator_login = bool(acc and (
-            acc.creator_storage_state
-            or (acc.platform in ("kuaishou", "douyin", "shipinhao", "tiktok", "bilibili", "rednote", "instagram", "twitter", "facebook", "youtube")
-                and acc.storage_state)
-            or (acc.platform == "xhs" and has_creator_cookies(acc.storage_state))
-        ))
-        return {"ok": True, "nickname": acc.nickname, "platform": acc.platform,
-                "douyin_id": acc.douyin_id, "sec_uid": acc.sec_uid,
-                "status": acc.status,
-                "login_scope": ("creator" if platform in ("xhs", "rednote", "kuaishou") and creator_state and not has_read_login
-                                  else "read"),
-                "has_read_login": has_read_login,
-                "has_creator": has_creator_login,
-                "last_keepalive_at": (acc.last_keepalive_at.isoformat() if acc.last_keepalive_at else None),
-                "last_cookie_refresh_at": (
-                    acc.last_cookie_refresh_at.isoformat() if acc.last_cookie_refresh_at else None),
-                "keepalive_note": acc.keepalive_note or "",
-                "session_health": inspect_session_expiry(
-                    acc.platform, acc.storage_state, acc.creator_storage_state)}
+        res, outcome = await account_profiles_service._run_account_read(
+            account_id, OperationKind.READ_LIGHT,
+            f"refresh-profile:{account_id}", _refresh_profile,
+            empty_result={"ok": True}, allow_invalid_probe=True)
+        if isinstance(outcome, dict):
+            return outcome
+        if res == "invalid":
+            raise HTTPException(400, "登录态已失效,请点「重新登录」")
+        if res != "ok":
+            raw_detail = sanitize_log_text(str(outcome or "")).strip()
+            _log.warning(
+                "刷新账号资料失败 account=%s platform=%s res=%s err=%s",
+                account_id, platform, res, raw_detail or "unknown",
+            )
+            short_detail = raw_detail[:240] if raw_detail else "未返回有效账号资料"
+            raise HTTPException(
+                400,
+                f"未能获取账号资料：{short_detail}（详细诊断日志见 logs/app.log）",
+            )
+        with get_session() as s:
+            acc_row = s.get(DouyinAccount, account_id)
+            if not acc_row:
+                raise HTTPException(404, "账号不存在")
+            has_read_login = bool(acc_row and has_collection_session(acc_row))
+            has_creator_login = bool(acc_row and has_publish_session(acc_row))
+            return {"ok": True, "nickname": acc_row.nickname, "platform": acc_row.platform,
+                    "douyin_id": acc_row.douyin_id, "sec_uid": acc_row.sec_uid,
+                    "status": acc_row.status,
+                    "login_scope": ("creator" if platform in ("xhs", "rednote", "kuaishou") and creator_state and not has_read_login
+                                      else "read"),
+                    "has_read_login": has_read_login,
+                    "has_creator": has_creator_login,
+                    "has_publish_session": has_creator_login,
+                    "has_monitor_session": has_monitor_session(acc_row),
+                    "last_keepalive_at": (acc_row.last_keepalive_at.isoformat() if acc_row.last_keepalive_at else None),
+                    "last_cookie_refresh_at": (
+                        acc_row.last_cookie_refresh_at.isoformat() if acc_row.last_cookie_refresh_at else None),
+                    "keepalive_note": acc_row.keepalive_note or "",
+                    "session_health": inspect_session_expiry(
+                        acc_row.platform, acc_row.storage_state, acc_row.creator_storage_state)}
+
+    if not async_mode:
+        return await _execute_refresh()
+
+    task_key = f"account_refresh:{account_id}"
+    if account_id in _BG_ACCOUNT_REFRESHES:
+        return {
+            "ok": True,
+            "queued": True,
+            "async": True,
+            "already_running": True,
+            "task_key": task_key,
+        }
+    _BG_ACCOUNT_REFRESHES.add(account_id)
+    title = f"刷新账号资料 · {acc_label}"[:120]
+    progress_hub.upsert(
+        task_key,
+        immediate=True,
+        category="account_probe",
+        title=title,
+        platform=str(platform or ""),
+        account_id=account_id,
+        source_tab="accounts",
+        status="running",
+        phase="probing",
+        phase_label="正在后台校验登录态并拉取账号资料…",
+        determinate=False,
+        percent=None,
+        cancelable=False,
+        extra={"account_id": account_id, "kind": "account_refresh"},
+    )
+
+    async def _runner():
+        try:
+            res = await _execute_refresh()
+            if res.get("skipped"):
+                reason = str(res.get("reason") or "账号当前不可探测")
+                progress_hub.upsert(
+                    task_key,
+                    immediate=True,
+                    category="account_probe",
+                    title=title,
+                    platform=str(platform or ""),
+                    account_id=account_id,
+                    source_tab="accounts",
+                    status="skipped",
+                    phase="deferred",
+                    phase_label="刷新已暂缓",
+                    error=reason[:400],
+                    determinate=False,
+                    percent=None,
+                    cancelable=False,
+                    extra={"account_id": account_id, "kind": "account_refresh", "result": res},
+                )
+            else:
+                nick = str(res.get("nickname") or acc_label)
+                progress_hub.upsert(
+                    task_key,
+                    immediate=True,
+                    category="account_probe",
+                    title=title,
+                    platform=str(platform or ""),
+                    account_id=account_id,
+                    source_tab="accounts",
+                    status="completed",
+                    phase="done",
+                    phase_label=f"资料已更新 · {nick}",
+                    error="",
+                    determinate=True,
+                    percent=100.0,
+                    cancelable=False,
+                    extra={"account_id": account_id, "kind": "account_refresh", "result": res},
+                )
+            progress_hub.emit_event("matrix.account_updated", {"account_id": account_id})
+        except asyncio.CancelledError:
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="account_probe",
+                title=title,
+                platform=str(platform or ""),
+                account_id=account_id,
+                source_tab="accounts",
+                status="canceled",
+                phase="canceled",
+                phase_label="已取消",
+                determinate=False,
+                percent=None,
+                cancelable=False,
+                extra={"account_id": account_id, "kind": "account_refresh"},
+            )
+            raise
+        except HTTPException as exc:
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="account_probe",
+                title=title,
+                platform=str(platform or ""),
+                account_id=account_id,
+                source_tab="accounts",
+                status="failed",
+                phase="failed",
+                phase_label="资料刷新失败",
+                error=str(exc.detail or "资料刷新失败")[:400],
+                determinate=False,
+                percent=None,
+                cancelable=False,
+                extra={"account_id": account_id, "kind": "account_refresh"},
+            )
+            progress_hub.emit_event("matrix.account_updated", {"account_id": account_id})
+        except Exception as exc:
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="account_probe",
+                title=title,
+                platform=str(platform or ""),
+                account_id=account_id,
+                source_tab="accounts",
+                status="failed",
+                phase="failed",
+                phase_label="资料刷新失败",
+                error=str(exc)[:400],
+                determinate=False,
+                percent=None,
+                cancelable=False,
+                extra={"account_id": account_id, "kind": "account_refresh"},
+            )
+            progress_hub.emit_event("matrix.account_updated", {"account_id": account_id})
+        finally:
+            _BG_ACCOUNT_REFRESHES.discard(account_id)
+
+    bg_task = asyncio.create_task(_runner())
+    app_runtime._background_tasks.add(bg_task)
+    bg_task.add_done_callback(lambda t: app_runtime._background_tasks.discard(t))
+    return {"ok": True, "queued": True, "async": True, "task_key": task_key}
 
 
 class KeepaliveBatchIn(BaseModel):
@@ -851,9 +978,11 @@ async def relogin_start(account_id: int, scope: str = "auto"):
         if platform in ("xhs", "rednote", "kuaishou", "douyin"):
             if requested_scope != "auto":
                 is_creator = requested_scope == "creator"
-            elif platform in ("rednote", "kuaishou"):
-                # 快手与海外小红书主站扫码即可同时支持读取与发布，仅在账号完全没有主站态
-                # （纯创作者登录账号）时，auto 才回落到创作者中心登录。
+            elif platform == "xhs" and acc.xhs_read_expired != acc.xhs_creator_expired:
+                is_creator = acc.xhs_creator_expired
+            elif platform in ("xhs", "rednote", "kuaishou"):
+                # 小红书、海外小红书与快手主站扫码均可同时支持读取与创作者中心发布，
+                # 仅在账号完全没有主站态（纯创作者登录账号）时，auto 才回落到创作者中心登录。
                 is_creator = bool(acc.creator_storage_state) and not bool(acc.storage_state)
             else:
                 is_creator = bool(acc.creator_storage_state)
@@ -872,14 +1001,20 @@ async def relogin_start(account_id: int, scope: str = "auto"):
         if not acc:
             raise HTTPException(404, "账号不存在")
         # 重登会清空旧认证 Cookie；完成扫码校验前账号不应继续显示“正常”。
+        # 小红书仅补创作者登录时保留主站 Cookie，若主站仍有效则无需将整个账号置为 invalid；
+        # 走主站重登时会清空整个 Context 的 Cookie，因此主站与创作者态一并置为待重登。
         other_scope_available = (
-            platform == "xhs" and (
-                (not is_creator and bool(acc.creator_storage_state))
-                or (is_creator and account_profiles_service._xhs_has_read_login_state(acc.storage_state))
-            )
+            platform == "xhs" and is_creator and has_collection_session(acc)
         )
         if not other_scope_available:
             acc.status = "invalid"
+        if platform == "xhs":
+            if is_creator:
+                acc.xhs_creator_expired = True
+            else:
+                acc.xhs_read_expired = True
+                acc.xhs_creator_expired = True
+        acc.login_revision += 1
         s.add(acc)
         s.commit()
     task_id = uuid.uuid4().hex

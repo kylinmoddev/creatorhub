@@ -1,21 +1,57 @@
 """数据库初始化与会话。含 SQLite 轻量自动迁移(为已有表补缺失列)。"""
 from __future__ import annotations
 
-from pathlib import Path
+from itertools import chain
+import logging
 
 from sqlalchemy import event, func, inspect, select, text
 from sqlmodel import SQLModel, Session, create_engine
 
 from .models import (AccountIdReservation, DouyinAccount, ContentRecord,
                      MonitorIdReservation, MonitorTarget, CommentWatch,
-                     CommentRecord, CommentWatchIdReservation, DanmakuWatch,
+                     CommentRecord, CommentWatchIdReservation,
+                     CommentWatchWorkCursor, DanmakuWatch,
                      DanmakuRecord, DanmakuWatchIdReservation,
                      GrowthWatchIdReservation, WorkGrowthWatch,
                      WorkMetricSnapshot, FeedTaskIdReservation,
                      FeedCollectionTask, FeedDiscovery)
-from .processes import private_file_opener
 
 _engine = None
+
+
+@event.listens_for(Session, "after_flush")
+def _track_account_changes(session, _context):
+    """只记录影响选择器的变化；不在刷新统计数字时反复通知所有窗口。"""
+    for account in chain(session.new, session.dirty, session.deleted):
+        if not isinstance(account, DouyinAccount):
+            continue
+        fields = inspect(account).attrs
+        if (account in session.new or account in session.deleted or
+                any(fields[name].history.has_changes() for name in (
+                    "status", "account_role", "login_revision", "alias", "nickname",
+                    "xhs_read_expired", "xhs_creator_expired",
+                    "group_name", "storage_state", "creator_storage_state", "cookie"))):
+            session.info.setdefault("changed_accounts", set()).add(account.id)
+
+
+@event.listens_for(Session, "after_commit")
+def _broadcast_account_changes(session):
+    if session.in_nested_transaction():
+        return
+    ids = session.info.pop("changed_accounts", None)
+    if ids:
+        # 仅发送失效通知，客户端重新读取已提交的权限与状态，不广播凭据。
+        try:
+            from app.progress_hub import progress_hub
+            progress_hub.emit_event("matrix.account_updated", {"action": "sync", "account_ids": list(ids)})
+        except Exception:
+            logging.getLogger(__name__).exception("账号已提交，刷新通知发送失败")
+
+
+@event.listens_for(Session, "after_rollback")
+def _discard_account_changes(session):
+    if not session.in_nested_transaction():
+        session.info.pop("changed_accounts", None)
 
 
 @event.listens_for(DouyinAccount, "before_insert")
@@ -138,9 +174,9 @@ def _seed_monitor_id_watermark(engine):
                                .prefix_with("OR IGNORE").values(id=highest))
 
 
-def _auto_migrate(connection):
+def _auto_migrate(engine):
     """为已存在的表补上模型里新增的列和索引(SQLite 友好)。"""
-    insp = inspect(connection)
+    insp = inspect(engine)
     for table in SQLModel.metadata.tables.values():
         if not insp.has_table(table.name):
             continue
@@ -148,7 +184,7 @@ def _auto_migrate(connection):
         for col in table.columns:
             if col.name in existing:
                 continue
-            coltype = col.type.compile(connection.dialect)
+            coltype = col.type.compile(engine.dialect)
             ddl = f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {coltype}'
             # 模型若给了标量默认值,作为 SQL DEFAULT 写入 —— SQLite 会用它回填已有行,
             # 避免新列在旧数据上为 NULL(例如 platform 列需回填为 'douyin')。
@@ -167,30 +203,23 @@ def _auto_migrate(connection):
                 ddl += f" DEFAULT {scalar}"
             elif not col.nullable:
                 ddl += " DEFAULT ''"
-            connection.execute(text(ddl))
+            with engine.begin() as conn:
+                conn.execute(text(ddl))
         # create_all() skips an existing table together with indexes added in a
         # later release. Create named model indexes explicitly so upgraded
         # installations receive the same query plan as fresh installations.
         existing_indexes = {
-            item["name"] for item in inspect(connection).get_indexes(table.name)
+            item["name"] for item in inspect(engine).get_indexes(table.name)
             if item.get("name")
         }
         for index in table.indexes:
             if index.name and index.name not in existing_indexes:
-                index.create(bind=connection, checkfirst=True)
+                index.create(bind=engine, checkfirst=True)
                 existing_indexes.add(index.name)
 
 
 def init_db(db_path: str):
     global _engine
-    if db_path != ":memory:":
-        path = Path(db_path).expanduser()
-        try:
-            with open(path, "xb", opener=private_file_opener):
-                pass
-        except FileExistsError:
-            pass
-        db_path = str(path)
     _engine = create_engine(
         f"sqlite:///{db_path}",
         connect_args={"check_same_thread": False, "timeout": 15.0},
@@ -198,12 +227,6 @@ def init_db(db_path: str):
 
     @event.listens_for(_engine, "connect")
     def _configure_sqlite(dbapi_connection, _connection_record):
-        dbapi_connection.create_function(
-            "gallery_matches", -1,
-            lambda query, *fields: query in " ".join(str(field) for field in fields).lower(),
-            deterministic=True,
-        )
-        dbapi_connection.create_function("gallery_strip", 1, lambda value: (value or "").strip(), deterministic=True)
         cursor = dbapi_connection.cursor()
         try:
             cursor.execute("PRAGMA busy_timeout=10000")
@@ -215,16 +238,13 @@ def init_db(db_path: str):
             pass
         finally:
             cursor.close()
+    inspector = inspect(_engine)
+    legacy_schedules = inspector.has_table("publishtask") and (
+        "scheduled_at_is_utc" not in {
+            column["name"] for column in inspector.get_columns("publishtask")})
+    SQLModel.metadata.create_all(_engine)
+    _auto_migrate(_engine)
     with _engine.begin() as connection:
-        # sqlite3's legacy transaction mode does not start a real transaction
-        # for DDL. Keep schema additions and any dependent backfill atomic.
-        connection.exec_driver_sql("BEGIN IMMEDIATE")
-        inspector = inspect(connection)
-        legacy_schedules = inspector.has_table("publishtask") and (
-            "scheduled_at_is_utc" not in {
-                column["name"] for column in inspector.get_columns("publishtask")})
-        SQLModel.metadata.create_all(connection)
-        _auto_migrate(connection)
         connection.execute(text("""
             UPDATE publishtask SET scheduled_at_is_utc = 1
             WHERE scheduled_at IS NULL AND COALESCE(scheduled_at_is_utc, 0) = 0
@@ -239,7 +259,8 @@ def init_db(db_path: str):
                    OR COALESCE(blocked_reason, '') != ''
                    OR COALESCE(error, '') LIKE '服务重启%'
             """))
-        # Keep unclassified dates safe, including from older interrupted upgrades.
+        # Repeat the conservative hold on startup so a previously interrupted
+        # migration completes before any scheduler can consume legacy dates.
         connection.execute(text("""
             UPDATE publishtask SET status = 'draft',
                 error = '旧预约未记录时区，请编辑并确认发布时间后再入队'

@@ -16,7 +16,7 @@ from app.platforms.douyin.extract import Aweme
 from app.platforms.rednote import RednoteApiError, parse_rednote_brief, parse_rednote_detail, parse_rednote_self_user, cookie_str_from_state as rednote_cookie_str_from_state
 from app.platforms.xhs import XhsApiClient, XhsApiError, cookie_str_from_state, has_a1, parse_note_brief, parse_note_detail, parse_self_user as parse_xhs_self_user
 from app.progress_hub import progress_hub
-from app.risk import RiskCategory, classify_platform_error
+from app.risk import RiskCategory, classify_platform_error, is_xhs_family_hard_risk
 from app.services import thumb_cache
 from app.settings import get_setting
 
@@ -74,9 +74,9 @@ class NoteTargetScanMixin:
         if detail_budget > 4 and not configured_max_items:
             detail_budget = random.randint(4, min(8, detail_budget))
 
-        # 小红书签名直连需要登录态里的 a1 / web_session 等 Cookie
+        rmode = self._xhs_effective_read_mode(identity)
         cookie_str = cookie_str_from_state(state)
-        if not state or not has_a1(cookie_str):
+        if not state or (rmode == "api" and not has_a1(cookie_str)):
             msg = "小红书监控需要绑定一个已登录的小红书账号(登录态缺少 a1,请重新扫码登录)"
             with get_session() as s:
                 t = s.get(MonitorTarget, target_id)
@@ -87,7 +87,7 @@ class NoteTargetScanMixin:
             return {"ok": False, "new": 0, "error": msg}
 
         client = None
-        browser_reads = self._xhs_browser_reads_enabled(identity)
+        browser_reads = rmode == "browser" or not has_a1(cookie_str)
         if not browser_reads:
             client = XhsApiClient(
                 cookie_str,
@@ -95,6 +95,12 @@ class NoteTargetScanMixin:
                 timeout=self.cfg.engine.request_timeout_seconds,
                 proxy=proxy,
                 storage_state=state,
+                account_seed=(
+                    (getattr(identity, "fp_seed", "") or getattr(identity, "profile_dir", ""))
+                    if identity is not None else ""
+                ),
+                locale=(getattr(identity, "locale", "zh-CN") if identity is not None else "zh-CN"),
+                timezone=(getattr(identity, "timezone_id", "Asia/Shanghai") if identity is not None else "Asia/Shanghai"),
             )
         error = ""
         author = None
@@ -106,6 +112,7 @@ class NoteTargetScanMixin:
                     xsec_token=xsec_token, xsec_source="pc_feed",
                     max_scrolls=strategy["max_scrolls"],
                     block_media=self.cfg.engine.block_media_resources,
+                    ssr_fallback=True,
                     keep_context=True)
                 if browser_error:
                     error = browser_error
@@ -172,8 +179,45 @@ class NoteTargetScanMixin:
                             RiskCategory.NETWORK}:
                         raise
                     author = None
+                if (
+                    rmode == "hybrid"
+                    and self._xhs_effective_read_mode(identity) != "api"
+                    and not briefs_raw
+                    and not (error and (classify_platform_error(error)[0] == RiskCategory.AUTH or is_xhs_family_hard_risk(error)))
+                    and identity is not None
+                ):
+                    browser_reads = True
+                    briefs_raw, b_author, browser_error = await fetch_xhs_notes(
+                        self.browser, identity, user_id, known,
+                        xsec_token=xsec_token, xsec_source="pc_feed",
+                        max_scrolls=strategy["max_scrolls"],
+                        block_media=self.cfg.engine.block_media_resources,
+                        ssr_fallback=True,
+                        keep_context=True)
+                    if b_author:
+                        author = b_author
+                    if browser_error and not briefs_raw:
+                        error = browser_error
         except XhsApiError as e:
-            error = e
+            if (
+                rmode == "hybrid"
+                and self._xhs_effective_read_mode(identity) != "api"
+                and e.category != "auth"
+                and not is_xhs_family_hard_risk(e)
+                and identity is not None
+            ):
+                browser_reads = True
+                briefs_raw, author, browser_error = await fetch_xhs_notes(
+                    self.browser, identity, user_id, known,
+                    xsec_token=xsec_token, xsec_source="pc_feed",
+                    max_scrolls=strategy["max_scrolls"],
+                    block_media=self.cfg.engine.block_media_resources,
+                    ssr_fallback=True,
+                    keep_context=True)
+                if browser_error:
+                    error = browser_error
+            else:
+                error = e
         except Exception as e:
             category, _signal = classify_platform_error(e)
             error = (e if category in {
@@ -233,11 +277,13 @@ class NoteTargetScanMixin:
                         block_media=self.cfg.engine.block_media_resources,
                         keep_context=True)
                     card = card or {}
-                    if derr and classify_platform_error(derr)[0] in {
-                            RiskCategory.RISK, RiskCategory.AUTH,
-                            RiskCategory.NETWORK}:
-                        error = derr
-                        break
+                    if derr:
+                        d_cat, d_sig = classify_platform_error(derr)
+                        if d_cat in {
+                                RiskCategory.RISK, RiskCategory.AUTH,
+                                RiskCategory.NETWORK} or d_sig == "browser_closed":
+                            error = derr
+                            break
                 else:
                     card = await client.note_detail(
                         brief["note_id"], xsec_token=note_tok,
@@ -379,7 +425,14 @@ class NoteTargetScanMixin:
 
         captured = [aw for _, aw, _ in new_records if aw.medias]
         if captured and not first_scan:
-            await self._notify_new(target_name, captured)
+            tokens_by_id = {
+                str(rec.aweme_id): (str(rec.xsec_token or ""), str(rec.xsec_source or "pc_user"))
+                for rec, aw, _ in new_records
+                if aw.medias and rec.aweme_id
+            }
+            await self._notify_new(
+                target_name, captured, target_id=target_id, platform="xhs", tokens_by_id=tokens_by_id
+            )
 
         await self._run_monitor_downloads(
             target_id,
@@ -448,7 +501,7 @@ class NoteTargetScanMixin:
         if detail_budget > 4 and not configured_max_items:
             detail_budget = random.randint(4, min(8, detail_budget))
 
-        rmode = self._rednote_read_mode()
+        rmode = self._rednote_effective_read_mode(identity)
         cookie_str = rednote_cookie_str_from_state(state)
         if not state:
             msg = "海外小红书监控需要绑定一个已登录的海外小红书账号"
@@ -532,7 +585,11 @@ class NoteTargetScanMixin:
                         author = await client.user_info(user_id)
                     except Exception:
                         author = None
-            if use_browser or (rmode == "hybrid" and not briefs_raw):
+            if use_browser or (
+                rmode == "hybrid"
+                and self._rednote_read_mode(identity) != "api"
+                and not briefs_raw
+            ):
                 use_browser = True
                 briefs_raw, author, browser_error = await fetch_rednote_notes(
                     self.browser, identity, user_id, known,
@@ -544,7 +601,12 @@ class NoteTargetScanMixin:
                 if browser_error:
                     error = browser_error
         except RednoteApiError as e:
-            if rmode == "hybrid" and e.category != "auth":
+            if (
+                rmode == "hybrid"
+                and self._rednote_read_mode(identity) != "api"
+                and e.category != "auth"
+                and not is_xhs_family_hard_risk(e)
+            ):
                 use_browser = True
                 briefs_raw, author, browser_error = await fetch_rednote_notes(
                     self.browser, identity, user_id, known,
@@ -614,7 +676,12 @@ class NoteTargetScanMixin:
                                 brief["note_id"], xsec_token=note_tok,
                                 xsec_source=note_source)
                     except RednoteApiError as api_det_err:
-                        if rmode == "api" or api_det_err.category == "auth":
+                        if (
+                            rmode == "api"
+                            or self._rednote_read_mode(identity) == "api"
+                            or api_det_err.category == "auth"
+                            or is_xhs_family_hard_risk(api_det_err)
+                        ):
                             raise
                         if api_det_err.category == "business" and (
                             api_det_err.code == -510000
@@ -622,7 +689,7 @@ class NoteTargetScanMixin:
                         ):
                             raise
                         card = {}
-                if not card and rmode in {"browser", "hybrid"}:
+                if not card and rmode in {"browser", "hybrid"} and self._rednote_read_mode(identity) != "api":
                     card, derr = await fetch_rednote_note_detail(
                         self.browser, identity, brief["note_id"],
                         xsec_token=note_tok,
@@ -630,10 +697,13 @@ class NoteTargetScanMixin:
                         block_media=self.cfg.engine.block_media_resources,
                         keep_context=True)
                     card = card or {}
-                    if derr and classify_platform_error(derr)[0] in {
-                            RiskCategory.RISK, RiskCategory.AUTH, RiskCategory.NETWORK}:
-                        error = derr
-                        break
+                    if derr:
+                        d_cat, d_sig = classify_platform_error(derr)
+                        if d_cat in {
+                                RiskCategory.RISK, RiskCategory.AUTH,
+                                RiskCategory.NETWORK} or d_sig == "browser_closed":
+                            error = derr
+                            break
             except RednoteApiError as e:
                 if e.category != "business" or not (
                         e.code == -510000 or e.signal in {"note_unavailable", "api_code_-510000"}):
@@ -753,7 +823,14 @@ class NoteTargetScanMixin:
 
         captured = [aw for _, aw, _ in new_records if aw.medias]
         if captured and not first_scan:
-            await self._notify_new(target_name, captured)
+            tokens_by_id = {
+                str(rec.aweme_id): (str(rec.xsec_token or ""), str(rec.xsec_source or "pc_user"))
+                for rec, aw, _ in new_records
+                if aw.medias and rec.aweme_id
+            }
+            await self._notify_new(
+                target_name, captured, target_id=target_id, platform="rednote", tokens_by_id=tokens_by_id
+            )
 
         await self._run_monitor_downloads(
             target_id,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
 from typing import Optional
 
 from sqlalchemy import Index
@@ -24,6 +25,7 @@ class AgentRun(SQLModel, table=True):
     account_id: Optional[int] = None
     mode: str = "chat"
     prompt: str = ""
+    attachments_json: str = "[]"
     provider: str = ""
     model_name: str = ""
     status: str = Field(default="queued", index=True)
@@ -85,6 +87,10 @@ class DouyinAccount(SQLModel, table=True):
     storage_state: str = ""        # Patchright storage_state JSON(浏览器登录态)
     creator_storage_state: str = ""  # 创作中心登录态(用于自有账号评论模式)
     status: str = "active"         # active | invalid
+    login_revision: int = 0        # 人工重登、替换或合并账号时递增，后台保活不更改
+    # 小红书两端可能独立过期。保留原快照供重新校验，未知/网络错误不算失效。
+    xhs_read_expired: bool = False
+    xhs_creator_expired: bool = False
     # ── 设备/网络画像(防多账号关联风控:登录时生成一次,之后永久固定)──
     profile_dir: str = ""          # 独立持久化用户目录(Chromium user-data-dir)
     proxy_id: Optional[int] = Field(default=None, index=True)  # 关联 ProxyPool.id(支持停用/改址同步)
@@ -209,6 +215,9 @@ class MonitorTarget(SQLModel, table=True):
     recent_days: int = 0                    # 0=不限发布时间
     include_keywords: str = "[]"            # JSON 字符串数组，任一命中
     exclude_keywords: str = "[]"            # JSON 字符串数组，任一命中即排除
+    notify_enabled: bool = True             # 有新作品时是否推送通知
+    notify_channel_ids_json: str = "[]"     # 空=所有订阅 new_work 的已启用渠道；非空=指定渠道 ID 列表
+    notify_payload_json: str = "{}"         # JSON 通知内容数据配置（标题前缀、条数、截断与字段）
     account_id: Optional[int] = None       # 用哪个登录账号的 Cookie 抓取
     last_scan_at: Optional[datetime] = None
     last_error: str = ""
@@ -276,6 +285,7 @@ class AccountRiskState(SQLModel, table=True):
     last_recovery_at: Optional[datetime] = None
     manual_review_required: bool = False
     manual_review_reason: str = ""
+    verification_url: str = ""
     retry_not_before: Optional[datetime] = None
     operation_not_before: Optional[datetime] = None
     session_operation_count: int = 0
@@ -337,6 +347,9 @@ class NotificationDeliveryLog(SQLModel, table=True):
 
 class ContentRecord(SQLModel, table=True):
     """抓到的一条作品/笔记。"""
+    __table_args__ = (
+        Index("ix_content_retry_due", "download_status", "next_retry_at", "retry_count"),
+    )
     id: Optional[int] = Field(default=None, primary_key=True)
     platform: str = Field(default="douyin", index=True)  # douyin | xhs
     target_id: int = Field(index=True)
@@ -402,11 +415,38 @@ class CommentWatch(SQLModel, table=True):
     recent_works: int = 0          # 账号型监控检查最近 N 个作品；0=全局默认
     recent_days: int = 0           # 账号型监控只检查最近 N 天；0=全局默认
     max_scrolls: int = 0           # 单个评论区抓取深度；0=全局默认
+    baseline_only: bool = False             # 首扫仅建立基线（不入库历史旧评论，只收后续新增）
+    max_comment_age_minutes: int = 0        # 仅保留最近 N 分钟内的评论；0=不限
+    comment_scope: str = "all"              # all | top_only(仅主评论) | reply_only(仅二级回复)
+    exclude_author_self: bool = False       # 是否排除作品作者本人的评论
+    include_keywords: str = "[]"            # JSON 字符串数组，任一命中保留
+    exclude_keywords: str = "[]"            # JSON 字符串数组，任一命中排除
+    notify_enabled: bool = True             # 有新评论时是否推送通知
+    notify_channel_ids_json: str = "[]"     # 空=所有订阅 new_comment 的已启用渠道；非空=指定渠道 ID 列表
+    notify_payload_json: str = "{}"         # JSON 通知内容数据配置（标题前缀、条数、截断与字段）
     enabled: bool = True
     last_scan_at: Optional[datetime] = None
     last_error: str = ""
     comment_count: int = 0
     created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class CommentWatchWorkCursor(SQLModel, table=True):
+    """评论监控作品级去重游标与水位线（与评论记录解耦，删记录不破坏去重且支持评论数增量跳过）。"""
+    __table_args__ = (
+        Index("ux_comment_watch_work_cursor", "watch_id", "aweme_id", unique=True),
+    )
+    id: Optional[int] = Field(default=None, primary_key=True)
+    watch_id: int = Field(index=True)
+    platform: str = Field(default="douyin", index=True)
+    aweme_id: str = Field(default="", index=True)
+    max_comment_time: int = 0               # 已处理评论的最大发表时间戳(unix 秒)
+    seen_ids_json: str = "[]"               # 最近已见 comment_id 滑动窗口(JSON 列表)
+    last_comment_count: Optional[int] = None  # 上次作品列表读取到的精确评论总数(None=未知/非精确)
+    scans_since_full: int = 0               # 连续按评论数无变化跳过的轮次(用于周期性兜底全检)
+    baseline_established: bool = False      # 是否已完成首轮基线建立
+    last_checked_at: Optional[datetime] = None
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
 
 
 class PublishTask(SQLModel, table=True):
@@ -515,10 +555,16 @@ class KeywordCollectionJob(SQLModel, table=True):
 
 class KeywordCollectionContent(SQLModel, table=True):
     """关键词任务发现的一条作品/笔记。"""
+    __table_args__ = (
+        Index("ix_collection_job_work", "job_id", "platform", "aweme_id"),
+    )
     id: Optional[int] = Field(default=None, primary_key=True)
     job_id: int = Field(index=True)
     platform: str = Field(default="douyin", index=True)
     keyword: str = Field(default="", index=True)
+    # 首个关键词仍用于原文件夹和旧记录；其余命中仅保留来源，不复制作品。
+    matched_keywords: str = "[]"
+    comments_complete: bool = False
     aweme_id: str = Field(index=True)       # 抖音 aweme_id / 小红书 note_id / 快手 photo_id / 视频号 object_id
     desc: str = ""
     author_name: str = ""
@@ -533,14 +579,26 @@ class KeywordCollectionContent(SQLModel, table=True):
     media_json: str = "[]"
     xsec_token: str = ""
     xsec_source: str = ""               # 与搜索结果令牌配套的来源
-    download_status: str = "skipped"       # skipped | pending | downloading | done | failed
+    download_status: str = Field(default="skipped", index=True)
     local_path: str = ""
     error: str = ""
     created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
 
+    @property
+    def source_keywords(self) -> list[str]:
+        try:
+            extra = json.loads(self.matched_keywords or "[]")
+        except (TypeError, ValueError):
+            extra = []
+        values = [self.keyword, *(extra if isinstance(extra, list) else [])]
+        return list(dict.fromkeys(k for k in values if isinstance(k, str) and k))
+
 
 class KeywordCollectionComment(SQLModel, table=True):
     """关键词任务抓到的评论；按任务与作品单独保存，便于删除和导出。"""
+    __table_args__ = (
+        Index("ix_collection_work_comment", "job_id", "content_id", "comment_id"),
+    )
     id: Optional[int] = Field(default=None, primary_key=True)
     job_id: int = Field(index=True)
     content_id: int = Field(index=True)
@@ -720,6 +778,9 @@ class DanmakuWatch(SQLModel, table=True):
     min_like_count: int = 0
     max_records_per_scan: int = 0   # 0=跟随全局
     max_records_total: int = 0      # 0=跟随全局
+    notify_enabled: bool = True             # 有新弹幕时是否推送通知
+    notify_channel_ids_json: str = "[]"     # 空=所有订阅 new_danmaku 的已启用渠道；非空=指定渠道 ID 列表
+    notify_payload_json: str = "{}"         # JSON 通知内容数据配置（标题前缀、条数、截断与字段）
     enabled: bool = True
     last_scan_at: Optional[datetime] = None
     last_error: str = ""
@@ -1082,114 +1143,6 @@ class TranscriptBatchJob(SQLModel, table=True):
     finished_at: Optional[datetime] = None
 
 
-class RemixProject(SQLModel, table=True):
-    """视频二创蓝图工程表（保存可反复微调的 RemixSpec v1 草稿与最新产物快照）。"""
-    __table_args__ = (
-        Index("ix_remixproject_source_lookup", "source_kind", "source_id", "id"),
-    )
-
-    id: Optional[int] = Field(default=None, primary_key=True)
-    title: str = Field(default="", index=True)
-    source_kind: str = Field(default="monitor", index=True)  # monitor | collection | own | share | local | multi
-    source_id: Optional[int] = Field(default=None, index=True)
-    transcript_id: Optional[int] = Field(default=None, index=True)
-    platform: str = Field(default="douyin", index=True)
-    target_platform: str = Field(default="douyin", index=True)
-    recipe_id: str = "vertical_title_frame"
-    brand_kit_id: str = "default"
-    spec_json: str = "{}"
-    spec_hash: str = Field(default="", index=True)
-    canvas_graph_json: str = "{}"
-    cover_preview_path: str = ""
-    last_output_path: str = ""
-    last_output_kind: str = ""                               # video | carousel | jianying_draft
-    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
-
-
-class RemixJob(SQLModel, table=True):
-    """视频二创渲染、剪映导出、矩阵多号变体与 AI 导演异步任务表。"""
-    id: Optional[int] = Field(default=None, primary_key=True)
-    project_id: int = Field(default=0, index=True)
-    job_kind: str = Field(default="render_video", index=True)  # render_video | render_preview | render_carousel | export_jianying | render_variants | ai_direct
-    status: str = Field(default="queued", index=True)          # queued | preparing | synthesizing | rendering | completed | failed | canceled
-    progress_pct: float = 0.0
-    stage_label: str = ""
-    spec_snapshot_json: str = "{}"
-    output_paths_json: str = "[]"
-    cover_path: str = ""
-    duration_seconds: float = 0.0
-    file_size_bytes: int = 0
-    encoder_used: str = ""
-    usage_json: str = "{}"
-    error: str = ""
-    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
-    started_at: Optional[datetime] = None
-    finished_at: Optional[datetime] = None
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
-
-
-class RemixGenTask(SQLModel, table=True):
-    """AI 生图 / 生视频（即梦 / 可灵 / MiniMax H3 / 聚合中转）异步任务与抽卡版本表。"""
-    __table_args__ = (
-        Index("ix_remixgentask_proj_scene", "project_id", "scene_id", "id"),
-        Index("ix_remixgentask_proj_node", "project_id", "node_id", "id"),
-    )
-
-    id: Optional[int] = Field(default=None, primary_key=True)
-    project_id: int = Field(default=0, index=True)
-    scene_id: str = Field(default="", index=True)
-    node_id: str = Field(default="", index=True)
-    kind: str = Field(default="video", index=True)             # video | image
-    provider_id: str = Field(default="", index=True)
-    provider_type: str = Field(default="minimax_h3", index=True)  # volcengine_ark | kling | minimax_h3 | openai_compatible
-    model: str = ""
-    mode: str = "t2v"                                          # t2v | i2v | first_last_frame | multimodal_ref | t2i | i2i
-    prompt: str = ""
-    negative_prompt: str = ""
-    aspect_ratio: str = "9:16"
-    duration_sec: int = 5
-    resolution: str = ""
-    generate_audio: bool = False
-    ref_inputs_json: str = "[]"
-    cache_key: str = Field(default="", index=True)
-    upstream_task_id: str = Field(default="", index=True)
-    upstream_poll_url: str = ""
-    status: str = Field(default="queued", index=True)          # queued | submitting | running | downloading | completed | failed | canceled
-    progress_pct: float = 0.0
-    stage_label: str = ""
-    output_path: str = ""
-    thumb_path: str = ""
-    tail_frame_path: str = ""
-    remote_url: str = ""
-    has_audio: bool = False
-    actual_duration_sec: float = 0.0
-    width: int = 0
-    height: int = 0
-    cached: bool = False
-    error: str = ""
-    usage_json: str = "{}"
-    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
-    started_at: Optional[datetime] = None
-    finished_at: Optional[datetime] = None
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
-
-
-class RemixAsset(SQLModel, table=True):
-    """跨工程复用的角色定妆、产品主体、固定场景与画风资产库（图 + 锁定提示词 + 绑定音色）。"""
-    id: Optional[int] = Field(default=None, primary_key=True)
-    name: str = Field(default="", index=True)
-    kind: str = Field(default="character", index=True)          # character | product | scene | style
-    image_path: str = ""
-    extra_images_json: str = "[]"
-    prompt_dna: str = ""
-    voice_uri: str = ""
-    provider_model: str = ""
-    notes: str = ""
-    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
-
-
 class GrowthWatchIdReservation(SQLModel, table=True):
     """作品增长监控独立 ID 水位表，避免删除后复用旧任务 ID。"""
     __table_args__ = {"sqlite_autoincrement": True}
@@ -1226,6 +1179,7 @@ class WorkGrowthWatch(SQLModel, table=True):
     # 通知策略
     notify_enabled: bool = True
     notify_channel_ids_json: str = "[]"                       # 空=所有订阅 work_growth 的已启用渠道；非空=指定渠道 ID 列表
+    notify_payload_json: str = "{}"                           # JSON 通知内容数据配置（标题前缀、条数、截断与字段）
     repeat_interval_seconds: int = 3600                       # 重复通知冷却秒数(0=不冷却)
     alert_on_baseline: bool = False                           # 首采建基线时累计值超阈是否立刻通知
     merge_notifications: bool = True                          # 单轮多条命中合并为一条摘要推送

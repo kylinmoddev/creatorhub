@@ -279,9 +279,11 @@ function riskAccountWait(account, now = Date.now()) {
       until: null, waiting: false, manual: false, title: "执行一次受风控闸门约束的轻量账号探测" };
 }
 
-function renderRiskAccounts() {
+let RISK_ACCOUNT_PAGE = 1, RISK_ACCOUNT_PAGE_SIZE = 10;
+function renderRiskAccounts(resetPage = false) {
   const tbody = $("risk-account-table");
   if (!tbody) return;
+  if (resetPage) RISK_ACCOUNT_PAGE = 1;
   const query = ($("risk-account-search")?.value || "").trim().toLowerCase();
   const status = $("risk-status-filter")?.value || "";
   const rows = RISK_ACCOUNTS.filter(account => {
@@ -290,8 +292,12 @@ function renderRiskAccounts() {
     return [account.nickname, account.reason, account.proxy, account.status_label]
       .some(value => String(value || "").toLowerCase().includes(query));
   });
+  const pages = Math.max(1, Math.ceil(rows.length / RISK_ACCOUNT_PAGE_SIZE));
+  if (RISK_ACCOUNT_PAGE > pages) RISK_ACCOUNT_PAGE = pages;
+  const start = (RISK_ACCOUNT_PAGE - 1) * RISK_ACCOUNT_PAGE_SIZE;
+  const pageRows = rows.slice(start, start + RISK_ACCOUNT_PAGE_SIZE);
   if ($("risk-filter-count")) $("risk-filter-count").textContent = `显示 ${rows.length} / ${RISK_ACCOUNTS.length}`;
-  tbody.innerHTML = rows.map(account => {
+  tbody.innerHTML = pageRows.map(account => {
     const progress = account.risk_level > 0
       ? Math.min(100, Math.round((account.recovery_successes || 0) * 100 / Math.max(1, account.recovery_target || 1)))
       : 100;
@@ -300,10 +306,13 @@ function renderRiskAccounts() {
       ? `<b>${esc(wait.label)} · ${esc(riskRemaining(wait.until))}</b><small>最早 ${esc(riskTime(wait.until))}</small>`
       : `<span class="mut">${esc(wait.label)}</span>${wait.manual ? "<small>浏览器处理后人工解除</small>" : ""}`;
     const queue = account.queued_tasks || { total: 0 };
-    const reason = account.reason || "未检测到风险信号";
+    const reason = cleanLogText(account.reason || "未检测到风险信号");
     const actualAccountId = account.platform_account_id
       ? `${account.platform_account_id_label || "账号 ID"} ${account.platform_account_id}`
       : "尚未获取平台账号 ID";
+    const liveProbe = window.CreatorHubProgress?.getTask?.("risk_probe:" + account.account_id);
+    const probeRunning = _WATCHED_RISK_PROBES.has("risk_probe:" + account.account_id)
+      || Boolean(liveProbe && ["queued", "running"].includes(liveProbe.status));
     return `<tr>
       <td><div class="risk-account"><b>${esc(account.nickname || "未命名账号")}</b><small title="${esc(actualAccountId)}">${esc(riskPlatformLabel(account.platform))} · ${esc(actualAccountId)}</small></div></td>
       <td><div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap"><span class="risk-status ${esc(account.status_tone)}">${esc(account.status_label)}</span><span class="pill bare num">L${Number(account.risk_level) || 0}</span></div></td>
@@ -312,13 +321,28 @@ function renderRiskAccounts() {
       <td><b class="num">${account.blocked_tasks || 0} / ${queue.total || 0}</b><div class="mut" style="font-size:11px" title="${esc(account.latest_block_reason || "")}">受阻 / 待执行${account.task_next_allowed_at ? ` · ${esc(riskRemaining(account.task_next_allowed_at))}` : ""}</div></td>
       <td><div class="risk-account"><span>${account.proxy ? `<code>${esc(account.proxy)}</code>` : '<span style="color:var(--warn)">⚠️ 本机直连</span>'}</span><small>${esc(account.proxy_status || "unknown")} · ${esc(account.network_key || "—")}</small>${account.proxy_warning ? `<small style="color:var(--warn)" title="${esc(account.proxy_warning)}">⚠️ ${esc(account.proxy_warning)}</small>` : ""}</div></td>
       <td class="acttd">
-        <button class="ghost sm" onclick="probeRiskAccount(${account.account_id})" ${wait.waiting ? "disabled" : ""} title="${esc(wait.title)}">${wait.manual ? "待验证" : wait.waiting ? "等待探测" : "探测"}</button>
+        <button class="ghost sm" onclick="probeRiskAccount(${account.account_id})" ${(wait.waiting || probeRunning) ? "disabled" : ""} title="${esc(probeRunning ? "正在后台执行轻量风控探测…" : wait.title)}">${probeRunning ? '<span class="spin"></span>后台探测中' : (wait.manual ? "待验证" : wait.waiting ? "等待探测" : "探测")}</button>
         <button class="ghost sm" onclick="showRiskEvents(${account.account_id})">记录</button>
-        <button class="ghost sm" onclick="openAccountBrowser(${account.account_id})">浏览器</button>
+        ${(wait.manual || account.verification_url)
+          ? `<button class="ghost sm" onclick="openRiskVerificationBrowser(${account.account_id})" title="${esc(account.verification_url ? "直接打开触发风控的验证页面，完成安全验证并关窗后再点「解除」" : "打开该账号浏览器处理平台安全验证")}">去验证</button>`
+          : `<button class="ghost sm" onclick="openAccountBrowser(${account.account_id})">浏览器</button>`}
         ${account.status !== "normal" ? `<button class="ghost sm danger" onclick="clearRiskAccount(${account.account_id})">解除</button>` : ""}
       </td>
     </tr>`;
   }).join("") || empty(7, "没有匹配的账号状态", "i-shield", "调整筛选条件或先添加平台账号");
+  if (typeof renderRichPager === "function") {
+    renderRichPager($("risk-account-pager"), {
+      page: RISK_ACCOUNT_PAGE,
+      pages,
+      total: rows.length,
+      pageSize: RISK_ACCOUNT_PAGE_SIZE,
+      pageSizes: [10, 20, 50],
+      unitLabel: "个账号",
+      ariaLabel: "账号风险状态分页导航",
+      onPage: p => { RISK_ACCOUNT_PAGE = p; renderRiskAccounts(); },
+      onPageSize: sz => { RISK_ACCOUNT_PAGE_SIZE = sz; RISK_ACCOUNT_PAGE = 1; renderRiskAccounts(); },
+    });
+  }
 }
 
 function _riskValNum(id, fallback = 0) {
@@ -798,27 +822,79 @@ async function saveRiskConfig() {
   finally { INFLIGHT--; restore(); _barSync(); }
 }
 
+const _WATCHED_RISK_PROBES = new Set();
+window.addEventListener("creatorhub:progress:update", e => {
+  const task = e?.detail?.task;
+  if (!task || task.category !== "account_probe" || task.extra?.kind !== "risk_probe") return;
+  if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "risk-control" && RISK_ACCOUNTS.length) {
+    renderRiskAccounts();
+  }
+  if (!["completed", "failed", "canceled", "skipped"].includes(task.status)) return;
+  if (_WATCHED_RISK_PROBES.has(task.task_key)) {
+    _WATCHED_RISK_PROBES.delete(task.task_key);
+    const payload = task.extra?.result;
+    const resInner = payload?.result || {};
+    if (task.status === "failed") {
+      toast("探测失败：" + (task.error || "未知错误"), "err", 7000);
+    } else if (task.status === "skipped" || resInner.skipped) {
+      toast("当前尚未放行探测：" + (resInner.reason || task.error || "仍处于冷却期"), "info", 7000);
+    } else {
+      const woken = Number(payload?.woken_tasks || 0);
+      toast(`轻量探测成功，恢复进度已更新${woken ? `，已唤醒 ${woken} 条任务` : ""}`, "ok");
+    }
+  }
+  if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "risk-control") {
+    refreshRiskCenter();
+  }
+});
+
 async function probeRiskAccount(accountId) {
   const button = evtBtn();
-  await withBusy(button, "探测中", async () => {
-    try {
-      const response = await api(`/api/risk-control/accounts/${accountId}/probe`, { method: "POST" });
-      const result = response.result || {};
-      if (result.skipped) toast("当前尚未放行探测：" + (result.reason || "仍处于冷却期"), "info", 7000);
-      else toast(`轻量探测成功，恢复进度已更新${response.woken_tasks ? `，已唤醒 ${response.woken_tasks} 条任务` : ""}`, "ok");
-    } catch (e) { toast("探测失败：" + e.message, "err", 7000); }
+  const restore = btnLoading(button, "提交中");
+  try {
+    const response = await api(`/api/risk-control/accounts/${accountId}/probe?async_mode=true`, { method: "POST", quiet: true });
+    if (response && response.async && response.queued) {
+      if (response.task_key) _WATCHED_RISK_PROBES.add(response.task_key);
+      renderRiskAccounts();
+      toast(
+        response.already_running
+          ? "该账号正在后台执行风控探测，可在顶栏「活动中心」查看进度"
+          : "已开始后台风控恢复探测，可在顶栏「活动中心」查看实时进度",
+        "info",
+        4200,
+      );
+      return;
+    }
+    const result = response.result || {};
+    if (result.skipped) toast("当前尚未放行探测：" + (result.reason || "仍处于冷却期"), "info", 7000);
+    else toast(`轻量探测成功，恢复进度已更新${response.woken_tasks ? `，已唤醒 ${response.woken_tasks} 条任务` : ""}`, "ok");
     await refreshRiskCenter();
-  });
+  } catch (e) {
+    toast("探测失败：" + e.message, "err", 7000);
+    await refreshRiskCenter();
+  } finally {
+    restore();
+  }
+}
+
+async function openRiskVerificationBrowser(accountId) {
+  const account = RISK_ACCOUNTS.find(item => item.account_id === accountId);
+  const url = String(account?.verification_url || "").trim();
+  await openAccountBrowser(accountId, url);
 }
 
 async function clearRiskAccount(accountId) {
-  const nickname = RISK_ACCOUNTS.find(account => account.account_id === accountId)?.nickname
-    || ACCOUNTS.find(account => account.id === accountId)?.nickname
+  const account = RISK_ACCOUNTS.find(item => item.account_id === accountId);
+  const nickname = account?.nickname
+    || ACCOUNTS.find(item => item.id === accountId)?.nickname
     || `账号 ${accountId}`;
+  const verifyTip = account?.verification_url
+    ? "若尚未完成页面验证，请先点操作栏「去验证」在对应风控页完成验证并关窗。"
+    : "";
   const reason = await uiPrompt({
     title: "填写解除原因",
-    hint: `请说明已对「${nickname}」完成的人工检查。该内容会进入审计记录。`,
-    placeholder: "例如：已完成验证码并确认代理出口正常", multiline: true, rows: 4,
+    hint: `请说明已对「${nickname}」完成的人工检查。${verifyTip}该内容会进入审计记录。`,
+    placeholder: "例如：已在验证页完成滑块验证并确认代理出口正常", multiline: true, rows: 4,
   });
   if (reason === null) return;
   if (reason.trim().length < 3) { toast("请填写至少 3 个字符的解除原因", "err"); return; }

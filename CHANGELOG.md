@@ -2,6 +2,89 @@
 
 此处记录各版本的用户可见变化；是否已经发布，以 GitHub Releases 中的正式安装包为准。
 
+## [0.14.1]
+
+### 小红书 / 海外小红书评论采集与防弹窗修复、HTTP 461 人机验证识别与分域冷却
+
+- **HTTP 461 / 471 人机验证精准识别与分域冷却隔离（`app/platforms/xhs/responses.py`、`app/platforms/xhs/client.py`、`app/platforms/rednote/client.py`、`app/engine/comment_watches_ext.py`、`app/api/risk_control.py`、`app/api/settings.py`）**：精准解析 HTTP 461 / 471 响应头中的 `verifytype` / `verifyuuid` 并标记为 `verification_required` 风险异常，避免按普通接口错误盲目重试或误回退弹出浏览器；小红书与海外小红书 API 兼容冷却按业务域（`scope`）隔离，风控人工解除或切换读取模式（`PUT /api/settings/engine`）时立即清理残留冷却，切至纯 API 直连时自动回收闲置后台常驻有头浏览器（不干扰手动打开的登录/查看窗口）。
+- **Windows 后台常驻浏览器置底防抢焦与关窗识别（`app/windowing.py`、`app/browser/manager.py`、`app/risk.py`、`app/diagnostics.py`、`app/browser/proxy.py`）**：新增 `restore_windows_to_back` 与按浏览器 PID 精准匹配置底逻辑，避免后台恢复或评论采集时浏览器窗口弹出抢夺桌面焦点；新增 `is_browser_closed_error` 识别手动关闭浏览器窗口（`browser_closed`），诊断摘要新增常驻后台浏览器数量与平台分布统计并细化 SOCKS5 上游代理错误日志。
+
+### 全平台风控早停、主页监控同账号熔断与人机验证页面一键直达闭环
+
+- **人机验证页面自动记录与风控中心「去验证」一键直达（`app/models.py` `AccountRiskState.verification_url`、`app/risk.py`、`app/api/risk_control.py`、`app/api/account_browser.py`、`frontend/app/06-risk-center.js`、`frontend/app/07-account-hub.js`）**：持久化记录触发平台风控/验证码的原始业务页或小红书/海外小红书官方验证码页地址（严格校验平台域名白名单，YouTube 同步放行 `accounts.google.com`）；风控中心账号操作栏自动展示「去验证」按钮，一键拉起对应账号独立浏览器直达验证页，完成人机验证并关窗同步 Cookie 后再点「解除」清空验证记录并恢复调度。
+- **全平台风控早停与主页 / 评论监控同账号熔断（`app/engine/target_scans.py`、`app/engine/target_scans_notes.py`、`app/engine/comment_watches.py`、`app/engine/monitor.py`、`app/engine/collection_discover.py`、`app/engine/work_sync.py`、`app/browser/xhs_fetcher.py`、`app/browser/rednote_fetcher.py`）**：主页监控重构为同账号执行通道（`_run_target_lane`）并与评论监控、关键词采集、作品同步统一接入风控/登录失效早停熔断（`_raise_if_fatal_work_error`）；即便关闭全局风控开关，单账号命中安全验证、硬风控、登录失效或手动关窗时仍自动熔断本轮同账号其余任务，避免反复撞风控加重限流或连续弹窗。
+
+### 小红书主站扫码自动同步创作者登录态、统计拉取及关窗误报超时修复
+
+- **小红书主站扫码自动同步创作者会话与登录态细化（`app/browser/login_xhs.py`、`app/services/login_flows.py`、`app/services/login_sessions.py`、`app/api/accounts.py`、`app/platforms/xhs/cookies.py`、`app/api/browser_runtimes.py`、`app/services/task_rules.py`、`frontend/matrix/account-matrix.jsx`）**：小红书主站扫码完成后自动经创作中心 SSO 同步 `creator.xiaohongshu.com` 登录态（`xhs_creator_sso_synced`），手动开浏览器进入创作中心页亦自动同步回写并清除创作者过期标记；补齐 `x-user-id-creator.xiaohongshu.com` Cookie 识别，调整重登 `scope=auto` 策略（仅补创作者登录时保留有效主站态），并优化缺创作者登录时的角色与补登提示。
+- **小红书粉丝 / 获赞 / 发布笔记总数统计与关窗状态修复（`app/platforms/xhs/creator_api.py`、`app/browser/xhs_fetcher.py`、`app/services/account_profiles.py`、`app/browser/identity.py`、`app/browser/login_platforms.py`、`app/browser/login_rednote.py`、`frontend/app/04-auth-login.js`）**：新增 `XhsCreatorApi.personal_info` 与 `XhsCreatorApi.note_count` 接口并完善 `parse_creator_user` 字段映射，修复小红书账号粉丝数、关注数、获赞与收藏及已发布作品数拉取不全的问题；通过 `login_abort_reason` 区分手动关闭登录窗口（`cancelled`）与真实扫码超时（`expired`），前端扫码与批量补登队列不再误报超时，并细化经代理访问海外平台连接重置时的中文排查引导。
+
+### 品牌图标、内置公告、客户端健康检查与静态预览兼容
+
+- **全站 CreatorHub 品牌 favicon 与根路径图标路由（`app/api/pages.py`、`frontend/favicon.svg`、`frontend/favicon.ico`、`frontend/html/01-shell-header.html`、`frontend/build.mjs`、`guide/index.html`、`preview/build_preview.py`）**：补齐 Web 工作台、使用指南与 GitHub Pages 在线预览的 SVG / ICO 双格式 CreatorHub 品牌 favicon 及后端 `/favicon.ico`、`/favicon.svg` 根路径路由。
+- **内置系统公告、客户端健康检查与静态在线预览兼容**：同步更新内置系统公告至 `v0.14.1`（`seq=7`）并重新构建前端与桌面端资源；补齐桌面增量更新健康检查对 HTTP 461 验证页解析、人机验证地址持久化与风控直达、同账号风控早停熔断、后台置底防抢焦、小红书创作者统计与 SSO 同步及品牌 favicon 路由的校验，并更新静态在线预览的风控验证地址字段、账号浏览器验证直达与版本号兼容；v0.2.0 及以上 Windows 客户端可在启动中心检查更新，请先完成正在运行的任务，安装后手动启动服务。
+
+## [0.14.0]
+
+### 全平台监控多账号并行采集、任务级通知渠道与多渠道消息模板
+
+- **多账号并行采集与锁序重构（`app/engine/monitor.py`、`app/engine/target_scans.py`、`app/engine/target_scans_notes.py`、`app/engine/target_scans_social.py`、`app/engine/comment_watches.py`、`app/engine/danmaku_watches.py`）**：升级 `_operation_guard` 并发锁序为「单账号 Profile 锁 → 出口网络闸门 → 扫描并发槽位 → 全局活跃并发上限」，避免共用直连或同一代理的账号排队时占用独立代理账号的扫描名额，显著提升多账号并行监控采集吞吐；每次成功读取自动刷新账号活跃时间戳以减少重复保活。
+- **全监控任务级通知渠道绑定与自定义通知内容模板（`app/monitor_notify.py`、`app/notifier/__init__.py`、`app/api/monitors.py`、`app/api/comments.py`、`app/api/danmaku.py`、`app/api/growth_watches.py`、`app/api/notifications.py`、`frontend/app/12b-monitor-notify.js`、`frontend/matrix/growth-monitor.jsx`）**：为主页作品监控、评论监控、弹幕监控与作品增长监控统一新增任务级通知开关（`notify_enabled`）、指定通知渠道绑定（`notify_channel_ids`，留空则按全局规则分发）以及可视化通知内容配置（自定义标题前缀、单次展示条数、正文截断长度与字段勾选，`/api/notifications/meta` 同步导出全套字段 Schema）；同步升级飞书交互卡片、钉钉 Markdown、Telegram HTML 与 Bark 渠道渲染，按平台原生格式排版并附带直达链接按钮。
+
+### 评论监控去重游标、省流跳过、精准过滤、批量运维与评论人主页链接通知
+
+- **作品级评论去重游标与省流跳过策略（`app/models.py` `CommentWatchWorkCursor`、`app/engine/comment_watches.py`、`app/engine/comment_watches_ext.py`）**：新增持久化作品级评论去重游标表，持续维护各监控作品已处理的最大发表时间戳、滑动窗口 `seen_ids` 与上次列表精确评论总数；删除或清空已采集评论时自动保留游标（`preserve_comment_cursors`），彻底避免历史评论反复重复入库和重复推送；对评论总数未发生变化的作品自动省流跳过并周期性全检兜底。
+- **评论过滤规则、首扫基线模式与评论人主页链接通知（`app/api/comments.py`、`app/monitor_notify.py`、`app/browser/xhs_fetcher.py`、`app/browser/rednote_fetcher.py`）**：新增「首扫仅建立基线（`baseline_only`）」「仅保留最近 N 分钟评论（`max_comment_age_minutes`）」「仅主评论 / 仅二级回复（`comment_scope`）」「排除作品作者本人（`exclude_author_self`）」及包含/排除关键词过滤；评论通知与 Webhook 载荷支持按需附带评论人公开主页直达链接（`user_url` / `build_user_profile_url`），并支持按监控或平台清空评论记录。
+- **主页监控与评论监控批量新建及批量运维（`POST /api/monitors/batch`、`POST /api/monitors/batch-update`、`POST /api/comment-watches/batch`、`POST /api/comment-watches/batch-update`、`frontend/app/13-monitors-contents.js`、`frontend/app/14-watches-lightbox.js`）**：支持一次粘贴多条主页/作品链接批量创建监控（自动去重并汇总跳过与失败明细），以及批量勾选一键启用、停用、统一换绑账号或解绑账号。
+
+### 小红书 ↔ 海外小红书双向链接转化与全站原地自动转化
+
+- **独立链接转化工作台与 API（`app/services/link_convert.py`、`app/api/share_downloads.py` `POST /api/links/convert`、`frontend/matrix/link-converter.jsx`）**：新增「链接转化」工具页，支持国内小红书（`xiaohongshu.com` / `xhslink.com`）与海外小红书（`rednote.com` / `rednote.link`）笔记及主页链接双向互转，自动补全海外版 `/zh/` 或 `/en/` 语言前缀防止 CDN 回跳并保留 `xsec_token` / `xsec_source`；支持整段分享文案批量提取、逐跳安全短链展开（防 SSRF 与代理泄露）、24 位裸 ID 生成笔记与主页双套链接、粘贴即转、本地历史记录及一键转入监控或分享下载。
+- **全站原地自动转化与短链去重修复（`app/api/share_downloads.py`、`app/api/growth_watches.py`、`app/platforms/xhs/resolve.py`、`app/platforms/rednote/resolve.py`）**：在主页监控、评论监控、增长监控与分享下载输入小红书/海外小红书互通链接或短链时原地自动转化为目标平台规范链接，并修复 URL 编码差异导致的短链重复解析问题。
+
+### 抖音 / 小红书自动发布稳态加固、拟人交互升级与 UI 交互修复
+
+- **抖音自动发布防漏点与拟人交互加固（`app/platforms/douyin/publish.py`、`app/browser/human_interaction.py`）**：补齐图文/视频上传进度、取消上传与就绪稳态校验，防止上传中或转码间隙抢点发布；底栏提交按钮改用精确文案绑定并校验可点状态，修复动态挂载「继续添加」导致的索引漂移漏点问题；收敛正文 1000 字 / 图文标题 20 字上限，补齐 `beforePost` 拦截识别、`/publish-result` 跳转判定与无提交请求时的安全单次补点；加固 `HumanInteractionEngine`，新增多段惯性滚轮 `scroll_to_locator`、点击前坐标重测与 `elementFromPoint` 遮挡命中校验。
+- **小红书 / 海外小红书文本校验、引导浮层与草稿确认修复（`app/browser/xhs_interaction.py`、`app/platforms/xhs/browser_writes.py`、`app/platforms/rednote/publish.py`）**：修复 TipTap/ProseMirror 正文框换行及 `#话题` 联想弹窗劫持回车引起的文本校验异常，改用按行显式换行、话题行预建空段与拟人点击切段；新增 UTF-16 与字素边界安全截断保护含 Emoji 标题与正文；自动关闭上传后功能引导浮层并加固控件遮挡命中校验；完善小红书与海外小红书暂存离开草稿确认链路与二次弹窗处理。
+- **弹窗分段控件交互修复（`frontend/ui/motion.js`、`app/web/workbench.css`）**：修复弹窗进场缩放导致的分段控件选中滑块（`.wb-selection-marker`）偏移缩窄以及悬停选中项时文字色被覆盖的问题。
+
+### 登录态体检持久化节律、可观测性诊断增强与架构聚焦
+
+- **跨重启持久化体检节律与 B 站保活精简（`app/engine/health_probes.py`、`app/config.py`、`app/platforms/bilibili/client.py`、`app/services/session_keepalive.py`）**：默认全局账号登录态体检间隔调整为 2 小时（`7200s`）、视频号独立保活调整为 1 小时（`3600s`），采用跨重启持久化节律并自动跳过近期已有活跃读取的账号；B 站轻量保活仅请求 `/x/web-interface/nav` 精简请求量，Cookie 落库变更阈值提升至 1 小时以降低无谓写库与风控风险。
+- **小红书评论日志、手动抓取优先响应与诊断包增强（`app/diagnostics.py`、`app/logging_setup.py`、`app/engine/comment_watches_ext.py`、`app/risk.py`、`app/services/login_flows.py`）**：补齐小红书/海外小红书 API 失败告警、406/461 切换混合读取引导与 `hybrid` 降级日志；手动触发评论/弹幕立即抓取与本账号评论同步支持 `interactive_read` 跳过后台轮询间隔（保留人工验证/冷却硬锁）；诊断包 `accounts_health` 补全 `AccountRiskState`、`recent-issues` 覆盖评论/弹幕/增长/推荐流监控异常、HTTP 4xx/5xx 日志附带脱敏错误详情；风控解锁同步重置残留操作节奏，账号重登后若仍处风控冷却或待验证状态主动提示前往解锁。
+- **聚焦监控采集与矩阵运营主线（移除视频二创、爆款复刻与 AI 无限画布）**：正式移除视频二创工坊、爆款复刻与 AI 生图/生视频无限画布模块，保留独立的视频/图文文案提取与 AI 拆解能力，同步精简前端包体并更新中英文 README、使用指南、首页深浅色架构 Banner 与社交预览图，让 CreatorHub 专注做好 11 平台监控采集、推荐流选题、作品增长预警与矩阵发布运营。
+- **内置系统公告、客户端健康检查与静态在线预览兼容**：同步更新内置系统公告至 `v0.14.0`（`seq=6`）并重新构建前端与桌面端资源；补齐桌面增量更新健康检查对全监控任务级通知配置与消息渲染（`app/monitor_notify.py`）、小红书/海外小红书双向链接转化服务（`app/services/link_convert.py`）、评论去重游标与批量接口、抖音/小红书发布与拟人交互加固、跨重启保活节律及诊断包增强的校验，并完善静态在线预览的链接转化工具、任务级通知字段 Schema、监控批量操作、评论过滤字段与新保活默认参数的演示兼容；v0.2.0 及以上 Windows 客户端可在启动中心检查更新，请先完成正在运行的任务，安装后手动启动服务。
+
+## [0.13.0]
+
+### 全站耗时任务后台异步化与活动任务中心联动
+
+- **全站阻塞操作统一升级为后台异步执行（`app/api/comments.py`、`app/api/danmaku.py`、`app/api/feed_collections.py`、`app/api/growth_watches.py`、`app/api/account_works.py`、`app/api/accounts.py`、`app/api/collections.py`、`app/api/contents.py`、`app/api/messages.py`、`app/api/comment_rules.py`、`app/api/risk_control.py`、`app/api/platform_tools.py`、`frontend/app/01b-progress-center.js`）**：将评论/弹幕监控立即扫描、首页推荐流采集、作品增长监控扫描、单条媒体下载/重试、私信同步、本账号作品同步及评论/弹幕抓取、账号资料刷新、风控探测、自动评论规则/任务执行与 YouTube 真实观看/养号全面接入 `async_mode` 后台异步调度与顶栏「活动任务中心」（`progress_hub`）实时进度推送，切换页面不再阻塞前端响应，并内置同任务并发防重跑保护。
+
+### 小红书 / 海外小红书评论采集升级与 AdsPower / 全平台交互登录加固
+
+- **小红书 & 海外小红书 `hybrid` 评论采集与稳定签名指纹（`app/platforms/xhs/comments.py`、`app/platforms/xhs/creator_sign.py`、`app/platforms/rednote/`、`app/browser/xhs_fetcher.py`、`app/browser/rednote_fetcher.py`、`app/engine/comment_watches_ext.py`）**：小红书读取默认升级为 `hybrid`（常驻签名协议优先、失败或软降级空列表时自动回退浏览器），与海外小红书一致支持多页主评论与二级子评论递归拉取；新增按账号确定性派生的 `b1` 指纹（`deterministic_b1_fields`）、单调递增签名计数 `sc`（`next_account_sign_count`）与会话级 `loadts`（`account_session_loadts`），动态注入真实 Cookie / UA；同步优化置顶笔记时间筛选、无评论/缺 `xsec_token` 快速判定与浏览器右侧评论区容器滚动聚焦。
+- **AdsPower 与全平台交互登录风控修复（`app/browser/login_platforms.py`、`app/browser/login_xhs.py`、`app/browser/login_rednote.py`、`app/engine/health_probes.py`）**：自动识别激活登录弹窗、快手未登录弹窗与第三方 OAuth 弹窗，避免轮询刷新刷掉登录窗口或残留旧失效 Cookie 误判提前关窗；登录后保留 AdsPower 常驻浏览器会话并保护原有标签页，未配代理的 AdsPower 账号强制走指纹浏览器通道，避免宿主机直连 IP 泄露。
+
+### 全局与单任务下载目录升级、原生文件夹选择与全链路校验
+
+- **跨平台原生文件夹选择与外部目录全链路校验（`app/services/download_paths.py`、`app/api/settings.py`、`app/api/monitors.py`、`app/api/feed_collections.py`、`app/api/share_downloads.py`、`frontend/app/09-proxies-settings.js`）**：新增全局下载目录预检（`/api/settings/download-dir/inspect`）、系统原生文件夹选择器（`/api/settings/download-dir/pick`）与一键打开目录（`/api/settings/download-dir/open`）；自动清洗粘贴路径中的不可见字符、引号、全角符号与 `file://` 路径，保存前实测磁盘剩余空间、UNC 共享路径提示及真实写入权限，并全面贯通主页监控、关键词采集、推荐流采集、通用链接下载与视频二创的外部目录配置。
+
+### AI 助手独立工作台、多平台发布预检与素材复用、任务恢复与账号实时同步
+
+- **AI 助手双态一体工作台、本地素材多模态与 10 类确认式工作流（`app/agent/media.py`、`app/agent/workflows.py`、`app/agent/tools.py`、`app/agent/api.py`、`app/agent/mcp_server.py`、`frontend/agent.jsx`、`frontend/agent-media-picker.jsx`）**：升级为左侧一级独立工作台（`#agent`）+ 全局右下角快捷浮窗双态一体，共享实例切换不丢流式输出与草稿；支持本地上传、拖拽、粘贴路径及从汇总预览库选取图片/视频附件，新增草稿模型连通直测（`/api/agent/test-draft`）、会话删除及 `mcp_visual_enabled` / `mcp_write_enabled` / `local_media_dirs` 精细权限控制；预览确认式工作流扩展至单号发布、矩阵群发、关键词采集、主页/评论/弹幕/增长监控、推荐流采集、分享下载与文案提取全 10 类动作并支持确认前预检微调。
+- **发布预检中心、本地素材库复用、任务恢复与账号状态实时同步（`app/services/media_library.py`、`app/services/publish_rules.py`、`app/services/task_liveness.py`、`app/services/task_rules.py`、`app/api/publishing.py`、`app/api/matrix.py`、`app/api/task_queue.py`、`app/db.py`、`frontend/matrix/publish-*.jsx`）**：新增统一只读本地素材库（`/api/media-library`）与单号/矩阵发布预检接口（`/api/publish/preflight`、`/api/matrix/publish-preflight`），统一校验 11 平台可见范围、素材规格与排期时区，并自动提示同账号已发布或队列中重复素材风险；引入进程内在途协程所有权校验（`is_task_live`）与失败原因智能排查引导（`_failure_help`），完善关键词采集重试与监控任务恢复；基于数据库事务提交事件自动广播 `matrix.account_updated`，实现跨视图账号角色、登录态与分组实时同步。
+
+### 视频二创一键语音识别、多音色选择与千问音频直出兼容
+
+- **二创工坊一键语音识别、千问音频直出兼容与多音色切换（`app/api/remix.py`、`app/remix/pipeline.py`、`app/remix/director.py`、`app/remix/subtitle.py`、`app/transcript/asr.py`、`frontend/matrix/remix-studio.jsx`）**：修复无逐字稿时 AI 导演盲编口播字幕的问题，新增工坊内一键语音识别接口（`POST /api/remix/projects/{id}/transcribe`）直接回填真实台词与精确分镜时间轴；兼容阿里百炼千问（Qwen-Omni 等）多模态音频直出流式协议并新增 0.5 秒静音 WAV 音频连通实测（`test_multimodal_audio_connection`）；新增 `/api/remix/voices` 统一可用音色清单与 `POST /api/remix/projects/{id}/voice` 支持全工程或指定分镜一键切换自定义复刻音色与预设音色。
+
+### 视频号剧集挂载修复、私信同步边界拦截与社区 / 客户端升级说明
+
+- **视频号剧集挂载弹窗搜索与选剧修复（`app/platforms/channels/publish.py`）**：重构视频号剧集挂载弹窗内部 iframe 探测与搜索框定位（自动排除 AntD 下拉筛选、隐藏副本与翻页跳转框），同时兼容搜索式短剧表格与无搜索框分页列表并按逻辑行精准匹配完整剧名；挂载失败时自动降级暂存草稿并明确标注待人工核对提示。
+- **私信同步修复、未开放平台拦截与社区二维码更新（`app/api/messages.py`、`app/browser/hub_dm.py`、`app/transport_matrix.py`、`assets/community/wechat-group.png`）**：修复私信同步 `UnboundLocalError`，在传输矩阵、API 与前端统一拦截快手、视频号、TikTok 等未开放网页私信同步的平台并给出清晰引导；同步更新 CreatorHub 交流群 9 二维码。
+- **内置系统公告、客户端健康检查与静态在线预览兼容**：同步更新内置系统公告至 `v0.13.0`（`seq=5`）并重新构建前端与桌面端资源；补齐桌面增量更新健康检查对全链路下载目录校验与原生选择器、本地素材库与发布预检规则、任务在途所有权与规则校验、AI 助手多模态附件与 10 类工作流、小红书稳定指纹/签名计数、视频二创一键转写与多音色接口及千问音频直出探测的校验，并完善静态在线预览的下载目录预检、本地素材库、发布预检、二创音色清单、AI 助手新配置与传输矩阵演示兼容；v0.2.0 及以上 Windows 客户端可在启动中心检查更新，请先完成正在运行的任务，安装后手动启动服务。
+
 ## [0.12.0]
 
 ### 全 11 平台首页个性化推荐流采集与选题洞察

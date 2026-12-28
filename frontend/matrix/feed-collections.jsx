@@ -213,6 +213,7 @@ export function FeedCollectionsCenter({ ctx }) {
   const segRef = useRef(null);
   const panelRef = useRef(null);
   const prevSubTab = useRef(subTab);
+  const watchedRunsRef = useRef(new Set());
 
   const effectivePf = globalMode ? filterPf : activePf;
 
@@ -404,17 +405,84 @@ export function FeedCollectionsCenter({ ctx }) {
     setEditorOpen(true);
   }, [activePf, specByPlatform, accounts]);
 
-  // Listen to global workbench refresh & create button events
+  // Listen to global workbench refresh, create & background progress events
   useEffect(() => {
+    const syncLiveRunningTasks = () => {
+      const list = window.CreatorHubProgress?.getTasks?.() || [];
+      const activeIds = list
+        .filter(t => t?.category === "feed_scan" && ["queued", "running"].includes(t.status))
+        .map(t => Number(t.extra?.task_id || String(t.task_key || "").split(":")[1] || 0))
+        .filter(Boolean);
+      if (activeIds.length) {
+        setRunningTaskIds(prev => {
+          const next = new Set(prev);
+          let changed = false;
+          activeIds.forEach(id => {
+            if (!next.has(id)) {
+              next.add(id);
+              changed = true;
+            }
+          });
+          return changed ? next : prev;
+        });
+      }
+    };
+    syncLiveRunningTasks();
+
     const onRefresh = () => {
       if (isActive) refreshAll();
     };
     const onCreate = () => openCreateDrawer();
+    const onProgress = (e) => {
+      if (e?.detail?.kind === "snapshot") {
+        syncLiveRunningTasks();
+        return;
+      }
+      const t = e?.detail?.task;
+      if (!t || t.category !== "feed_scan") return;
+      const tid = Number(t.extra?.task_id || String(t.task_key || "").split(":")[1] || 0);
+      if (["queued", "running"].includes(t.status)) {
+        if (tid) {
+          setRunningTaskIds(prev => (prev.has(tid) ? prev : new Set(prev).add(tid)));
+        }
+        return;
+      }
+      if (["completed", "failed", "canceled", "skipped"].includes(t.status)) {
+        if (tid) {
+          setRunningTaskIds(prev => {
+            if (!prev.has(tid)) return prev;
+            const next = new Set(prev);
+            next.delete(tid);
+            return next;
+          });
+        }
+        if (watchedRunsRef.current.has(t.task_key)) {
+          watchedRunsRef.current.delete(t.task_key);
+          const res = t.extra?.result;
+          const pfLbl = (PF_MAP[t.platform]?.name) || t.platform || "";
+          if (t.status === "failed") {
+            matrixToast(t.error || res?.error || "推荐流采集未完成", "err", 5200);
+          } else if (t.status === "skipped") {
+            matrixToast(res?.hint || t.error || "推荐流采集已暂缓", "info", 5200);
+          } else if (res?.hint && !res?.fetched) {
+            matrixToast(res.hint, "info", 5200);
+          } else {
+            matrixToast(
+              `${pfLbl}推荐流采集完成：获取 ${res?.fetched || 0} 条（新增 ${res?.new_works || 0}，去重 ${res?.dedup_works || 0}）`,
+              "ok",
+              4500
+            );
+          }
+        }
+      }
+    };
     window.addEventListener("creatorhub:feed:refresh", onRefresh);
     window.addEventListener("creatorhub:feed:create", onCreate);
+    window.addEventListener("creatorhub:progress:update", onProgress);
     return () => {
       window.removeEventListener("creatorhub:feed:refresh", onRefresh);
       window.removeEventListener("creatorhub:feed:create", onCreate);
+      window.removeEventListener("creatorhub:progress:update", onProgress);
     };
   }, [isActive, refreshAll, openCreateDrawer]);
 
@@ -501,8 +569,21 @@ export function FeedCollectionsCenter({ ctx }) {
   const handleRunTask = async (task) => {
     if (runningTaskIds.has(task.id)) return;
     setRunningTaskIds(prev => new Set(prev).add(task.id));
+    let queuedInBg = false;
     try {
-      const res = await matrixApi(`/api/feed-tasks/${task.id}/run`, { method: "POST" });
+      const res = await matrixApi(`/api/feed-tasks/${task.id}/run?async_mode=true`, { method: "POST", quiet: true });
+      if (res?.async && res?.queued) {
+        queuedInBg = true;
+        if (res.task_key) watchedRunsRef.current.add(res.task_key);
+        matrixToast(
+          res.already_running
+            ? `「${task.name || task.platform_label}」正在后台采集中，可在顶栏「活动中心」查看进度`
+            : `已开始后台采集「${task.name || task.platform_label}」，可在顶栏「活动中心」查看进度`,
+          "info",
+          4200
+        );
+        return;
+      }
       if (res?.hint && !res?.fetched) {
         matrixToast(res.hint, "info", 5200);
       } else if (res?.ok) {
@@ -518,11 +599,13 @@ export function FeedCollectionsCenter({ ctx }) {
     } catch (err) {
       matrixToast(err.message || "触发采集失败", "err", 4800);
     } finally {
-      setRunningTaskIds(prev => {
-        const next = new Set(prev);
-        next.delete(task.id);
-        return next;
-      });
+      if (!queuedInBg) {
+        setRunningTaskIds(prev => {
+          const next = new Set(prev);
+          next.delete(task.id);
+          return next;
+        });
+      }
     }
   };
 
@@ -767,6 +850,8 @@ export function FeedCollectionsCenter({ ctx }) {
     return out;
   }, [accounts, insights]);
 
+  const selectedHere = (worksData.items || []).filter(w => selectedIds.has(w.id));
+  const canReuseSelected = selectedHere.length < selectedIds.size || selectedHere.some(w => w.has_local_media);
   const hasActiveFilters = Boolean(
     filterQuery.trim()
     || (globalMode && filterPf)
@@ -1103,6 +1188,9 @@ export function FeedCollectionsCenter({ ctx }) {
                   <span className="mut">批量下载将按账号串行错峰执行，命中风控自动止损</span>
                 </div>
                 <div className="fc-bulk-actions">
+                  {canReuseSelected && <button type="button" className="ghost sm" onClick={() => window.openMediaLibrary("feed", [...selectedIds])}>
+                    <Icon name="library" />复用所选
+                  </button>}
                   <button type="button" className="sm" onClick={handleBatchDownload}>
                     <Icon name="download" />批量下载所选
                   </button>
@@ -1230,6 +1318,8 @@ export function FeedCollectionsCenter({ ctx }) {
                         )}
 
                         <div className="fc-card-foot">
+                          {w.has_local_media && <button type="button" className="mx-gcard-foot-act"
+                            onClick={() => window.openMediaLibrary("feed", w.id)}><Icon name="library" />复用素材</button>}
                           {w.has_local_media ? (
                             <button type="button" className="mx-gcard-foot-act" onClick={() => handleRevealLocal(w)}>
                               <Icon name="folder" />定位文件
@@ -2096,12 +2186,33 @@ export function FeedCollectionsCenter({ ctx }) {
                 </div>
                 <div className="fc-form-row">
                   <label>自定义下载目录（留空用全局默认）</label>
-                  <input
-                    type="text"
-                    value={formState.download_dir}
-                    onChange={e => setFormState(prev => ({ ...prev, download_dir: e.target.value }))}
-                    placeholder="例如 D:\Videos\FeedWorks"
-                  />
+                  <div className="dir-picker-row is-compact">
+                    <input
+                      type="text"
+                      value={formState.download_dir}
+                      onChange={e => setFormState(prev => ({ ...prev, download_dir: e.target.value }))}
+                      placeholder="例如 D:\Videos\FeedWorks"
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="button"
+                      className="ghost sm dir-pick-btn"
+                      title="选择外部文件夹"
+                      onClick={async e => {
+                        const res = await window.pickDownloadDirValue?.(formState.download_dir, {
+                          title: "选择推荐流下载目录",
+                          btn: e.currentTarget,
+                        });
+                        if (res && res.path) {
+                          setFormState(prev => ({ ...prev, download_dir: res.path }));
+                        }
+                      }}
+                    >
+                      <svg aria-hidden="true"><use href="#i-folder" /></svg>
+                      <span>选择</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             </details>

@@ -9,15 +9,19 @@
     monitor_download: { label: "监控下载", tab: "monitors" },
     collection_download: { label: "采集下载", tab: "collections" },
     monitor_scan: { label: "主页作品监控", tab: "monitors" },
+    comment_watch_scan: { label: "评论监控", tab: "comments" },
+    danmaku_watch_scan: { label: "弹幕监控", tab: "danmaku" },
+    feed_scan: { label: "推荐流采集", tab: "feed-collections" },
+    growth_scan: { label: "增长监控", tab: "growth-monitor" },
+    dm_sync: { label: "私信同步", tab: "hub" },
+    account_probe: { label: "资料/风控探测", tab: "accounts" },
+    youtube_warmup: { label: "YouTube 养号", tab: "youtube-tools" },
     follow_sync: { label: "关注/粉丝", tab: "hub" },
     matrix_batch: { label: "矩阵批处理", tab: "accounts" },
     works_sync: { label: "作品同步", tab: "hub" },
     comment_rule: { label: "自动评论", tab: "autocomment" },
     transcript: { label: "文案提取", tab: "media-hub" },
     transcript_batch: { label: "批量提文案", tab: "media-hub" },
-    remix: { label: "视频二创", tab: "remix-studio" },
-    remix_gen: { label: "AI 生成画面", tab: "remix-studio" },
-    remix_variant: { label: "多号变体", tab: "publish" },
     runtime: { label: "系统组件", tab: "accounts" },
     task: { label: "后台任务", tab: "queue" },
   };
@@ -205,10 +209,52 @@
         if (typeof refreshMonitors === "function") refreshMonitors();
         if (typeof refreshContents === "function") refreshContents();
       }
+    } else if (task.category === "comment_watch_scan") {
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "comments") {
+        if (typeof refreshWatches === "function") refreshWatches();
+        if (typeof refreshComments === "function") refreshComments();
+      }
+    } else if (task.category === "danmaku_watch_scan") {
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "danmaku") {
+        if (typeof refreshDanmakuWatches === "function") refreshDanmakuWatches();
+        if (typeof refreshDanmaku === "function") refreshDanmaku();
+      }
+    } else if (task.category === "collection_download") {
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "collections") {
+        if (typeof COLLECTION_JOB_ID !== "undefined" && COLLECTION_JOB_ID > 0 && typeof loadCollectionContents === "function") {
+          if (typeof COLLECTION_RENDERED_SIG !== "undefined") COLLECTION_RENDERED_SIG = "";
+          loadCollectionContents(typeof COLLECTION_PAGE !== "undefined" ? COLLECTION_PAGE : 1, true);
+        }
+      }
+    } else if (task.category === "feed_scan") {
+      window.dispatchEvent(new Event("creatorhub:feed:refresh"));
+    } else if (task.category === "growth_scan") {
+      window.dispatchEvent(new Event("creatorhub:growth:refresh"));
+    } else if (task.category === "dm_sync") {
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "hub") {
+        if (typeof refreshDmConvs === "function") refreshDmConvs();
+        if (typeof refreshDmAutomation === "function") refreshDmAutomation();
+      }
+    } else if (task.category === "account_probe") {
+      if (typeof refreshAccounts === "function") refreshAccounts({ quiet: true });
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "risk-control" && typeof refreshRiskCenter === "function") {
+        refreshRiskCenter();
+      }
+    } else if (task.category === "comment_rule") {
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "autocomment") {
+        if (typeof refreshCommentRules === "function") refreshCommentRules();
+        if (typeof refreshCommentTasks === "function") refreshCommentTasks();
+      }
     } else if (task.category === "works_sync" && task.status === "completed") {
       if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "hub") {
-        if (typeof refreshMyWorks === "function") refreshMyWorks();
-        if (typeof refreshHubSummary === "function") refreshHubSummary();
+        if (task.extra?.kind === "work_comments") {
+          if (typeof WC_WORK !== "undefined" && WC_WORK && Number(WC_WORK.id) === Number(task.extra?.work_id) && typeof loadWorkComments === "function") {
+            loadWorkComments(1);
+          }
+        } else {
+          if (typeof refreshMyWorks === "function") refreshMyWorks();
+          if (typeof refreshHubSummary === "function") refreshHubSummary();
+        }
       }
     }
   }
@@ -426,16 +472,14 @@
     if (!task) return;
     const cat = CATEGORY_META[task.category] || CATEGORY_META.task;
     const targetTab = task.source_tab || cat.tab || "queue";
-    if (task.platform && typeof PLATFORM !== "undefined" && task.platform !== PLATFORM && !["share-download", "accounts", "queue", "media-hub", "remix-studio"].includes(targetTab)) {
+    const globalCapableTabs = ["share-download", "accounts", "queue", "media-hub", "feed-collections", "growth-monitor", "risk-control"];
+    if (task.platform && typeof PLATFORM !== "undefined" && task.platform !== PLATFORM && !globalCapableTabs.includes(targetTab)) {
       if (typeof switchPlatform === "function") switchPlatform(task.platform);
     }
-    if ((task.category === "remix" || task.category === "remix_gen") && task.extra?.project_id) {
-      const pid = Number(task.extra.project_id);
-      window.__chRemixProjectId = pid;
-      if (typeof switchTab === "function") switchTab("remix-studio", true);
-      setTimeout(() => {
-        window.dispatchEvent(new CustomEvent("creatorhub:remix:open-project", { detail: { project_id: pid } }));
-      }, 60);
+    if (targetTab === "dm") {
+      if (task.account_id && typeof HUB_ACC !== "undefined") HUB_ACC = String(task.account_id);
+      if (typeof switchTab === "function") switchTab("hub", true);
+      if (typeof switchHub === "function") setTimeout(() => switchHub("dm"), 40);
       toggleDrawer(false);
       return;
     }

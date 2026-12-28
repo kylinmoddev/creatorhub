@@ -1,7 +1,9 @@
 """弹幕监控目标管理与已采集弹幕查询清理接口。"""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
+from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field as PydanticField
@@ -11,9 +13,18 @@ from sqlmodel import select
 from app import runtime as app_runtime
 from app.db import get_session
 from app.engine.cadence import row_deadline
-from app.models import DanmakuRecord, DanmakuWatch, DouyinAccount
+from app.models import DanmakuRecord, DanmakuWatch, DouyinAccount, NotificationChannel
+from app.monitor_notify import (
+    bound_channel_summaries,
+    dump_channel_ids,
+    dump_notify_payload,
+    load_channels_map,
+    parse_channel_ids_json,
+    parse_notify_payload_json,
+)
 from app.platforms.bilibili import looks_like_bili_work, resolve_bili_mid, resolve_bili_work
 from app.platforms.douyin import resolve_aweme_id, resolve_sec_uid
+from app.progress_hub import progress_hub
 from app.scheduling import utc_iso
 from app.services import contents as contents_service
 from app.services import metadata as metadata_service
@@ -42,6 +53,9 @@ class DanmakuWatchIn(BaseModel):
     min_like_count: int = 0
     max_records_per_scan: int = 0  # 0=跟随全局
     max_records_total: int = 0     # 0=跟随全局
+    notify_enabled: bool = True
+    notify_channel_ids: list[int] = PydanticField(default_factory=list)
+    notify_payload: dict[str, Any] | None = None
     alias: str = ""
     group_name: str = ""
     tags: list[str] = PydanticField(default_factory=list)
@@ -65,6 +79,9 @@ class DanmakuWatchUpdate(BaseModel):
     min_like_count: int | None = None
     max_records_per_scan: int | None = None
     max_records_total: int | None = None
+    notify_enabled: bool | None = None
+    notify_channel_ids: list[int] | None = None
+    notify_payload: dict[str, Any] | None = None
     alias: str | None = None
     group_name: str | None = None
     tags: list[str] | None = None
@@ -81,7 +98,11 @@ def _ensure_danmaku_account_active(s, watch: DanmakuWatch, *, account_id: int | 
             )
 
 
-def _danmaku_watch_dict(w: DanmakuWatch, acc: DouyinAccount | None = None) -> dict:
+def _danmaku_watch_dict(
+    w: DanmakuWatch,
+    acc: DouyinAccount | None = None,
+    channels_map: dict[int, NotificationChannel] | None = None,
+) -> dict:
     if w.account_id:
         account_status = (
             str(acc.status or "active")
@@ -92,6 +113,8 @@ def _danmaku_watch_dict(w: DanmakuWatch, acc: DouyinAccount | None = None) -> di
     else:
         account_status = ""
         account_nickname = ""
+    notify_channel_ids = parse_channel_ids_json(getattr(w, "notify_channel_ids_json", "[]"))
+    notify_payload = parse_notify_payload_json("danmaku", getattr(w, "notify_payload_json", "{}"))
     return {
         "id": w.id, "platform": w.platform, "kind": w.kind,
         "aweme_id": w.aweme_id, "sec_uid": w.sec_uid,
@@ -121,6 +144,10 @@ def _danmaku_watch_dict(w: DanmakuWatch, acc: DouyinAccount | None = None) -> di
         "max_records_total": w.max_records_total,
         "effective_max_records_per_scan": w.max_records_per_scan or app_runtime.cfg.engine.danmaku_max_records_per_scan,
         "effective_max_records_total": w.max_records_total or app_runtime.cfg.engine.danmaku_max_records_total,
+        "notify_enabled": bool(getattr(w, "notify_enabled", True)),
+        "notify_channel_ids": notify_channel_ids,
+        "bound_channels": bound_channel_summaries(notify_channel_ids, channels_map or {}),
+        "notify_payload": notify_payload,
         "danmaku_count": w.danmaku_count,
         "last_scan_at": w.last_scan_at.isoformat() if w.last_scan_at else None,
         "next_auto_run_at": utc_iso(row_deadline(w, app_runtime.cfg, kind="danmaku")),
@@ -147,9 +174,13 @@ async def list_danmaku_watches(platform: str | None = None):
             }
             if acc_ids else {}
         )
+        all_ch_ids: set[int] = set()
+        for w in watches:
+            all_ch_ids.update(parse_channel_ids_json(getattr(w, "notify_channel_ids_json", "[]")))
+        ch_map = load_channels_map(s, all_ch_ids)
         return [
             dict(
-                _danmaku_watch_dict(w, acc_map.get(int(w.account_id)) if w.account_id else None),
+                _danmaku_watch_dict(w, acc_map.get(int(w.account_id)) if w.account_id else None, ch_map),
                 danmaku_count=counts.get(w.id, 0),
             )
             for w in watches
@@ -284,6 +315,9 @@ async def add_danmaku_watch(body: DanmakuWatchIn):
             min_like_count=body.min_like_count,
             max_records_per_scan=body.max_records_per_scan,
             max_records_total=body.max_records_total,
+            notify_enabled=bool(body.notify_enabled),
+            notify_channel_ids_json=dump_channel_ids(body.notify_channel_ids),
+            notify_payload_json=dump_notify_payload("danmaku", body.notify_payload, strict=True),
             alias=metadata_service._meta_text(body.alias, 60),
             group_name=metadata_service._meta_text(body.group_name, 40),
             tags=metadata_service._dump_meta_tags(metadata_service._meta_tags(body.tags)))
@@ -291,7 +325,8 @@ async def add_danmaku_watch(body: DanmakuWatchIn):
         s.commit()
         s.refresh(watch)
         acc_row = s.get(DouyinAccount, watch.account_id) if watch.account_id else None
-        return _danmaku_watch_dict(watch, acc_row)
+        ch_map = load_channels_map(s, parse_channel_ids_json(watch.notify_channel_ids_json))
+        return _danmaku_watch_dict(watch, acc_row, ch_map)
 
 
 @router.put("/api/danmaku-watches/{wid}")
@@ -385,6 +420,12 @@ async def update_danmaku_watch(wid: int, body: DanmakuWatchUpdate):
             watch.max_records_per_scan = body.max_records_per_scan
         if body.max_records_total is not None:
             watch.max_records_total = body.max_records_total
+        if body.notify_enabled is not None:
+            watch.notify_enabled = bool(body.notify_enabled)
+        if body.notify_channel_ids is not None:
+            watch.notify_channel_ids_json = dump_channel_ids(body.notify_channel_ids)
+        if body.notify_payload is not None:
+            watch.notify_payload_json = dump_notify_payload("danmaku", body.notify_payload, strict=True)
         if body.alias is not None:
             watch.alias = metadata_service._meta_text(body.alias, 60)
         if body.group_name is not None:
@@ -395,7 +436,8 @@ async def update_danmaku_watch(wid: int, body: DanmakuWatchUpdate):
         s.commit()
         s.refresh(watch)
         acc_row = s.get(DouyinAccount, watch.account_id) if watch.account_id else None
-        return _danmaku_watch_dict(watch, acc_row)
+        ch_map = load_channels_map(s, parse_channel_ids_json(watch.notify_channel_ids_json))
+        return _danmaku_watch_dict(watch, acc_row, ch_map)
 
 
 class DanmakuWatchBatchDeleteIn(BaseModel):
@@ -418,7 +460,8 @@ async def delete_danmaku_watch(wid: int, with_records: bool = False):
             deleted = len(rows)
         s.delete(watch)
         s.commit()
-        return {"ok": True, "records_deleted": deleted}
+    progress_hub.remove(f"danmaku_watch_scan:{wid}")
+    return {"ok": True, "records_deleted": deleted}
 
 
 @router.post("/api/danmaku-watches/batch-delete")
@@ -431,6 +474,7 @@ async def batch_delete_danmaku_watches(body: DanmakuWatchBatchDeleteIn):
             for wid in watch_ids:
                 watch = s.get(DanmakuWatch, wid)
                 if not watch:
+                    progress_hub.remove(f"danmaku_watch_scan:{wid}")
                     continue
                 if body.with_records:
                     rows = s.exec(select(DanmakuRecord).where(
@@ -441,11 +485,13 @@ async def batch_delete_danmaku_watches(body: DanmakuWatchBatchDeleteIn):
                 s.delete(watch)
                 deleted += 1
             s.commit()
+        for wid in watch_ids:
+            progress_hub.remove(f"danmaku_watch_scan:{wid}")
     return {"ok": True, "deleted": deleted, "records_deleted": records_deleted}
 
 
 @router.post("/api/danmaku-watches/{wid}/scan-now")
-async def scan_danmaku_watch_now(wid: int):
+async def scan_danmaku_watch_now(wid: int, async_mode: bool = False):
     if app_runtime.engine is None:
         raise HTTPException(503, "引擎未就绪")
     with get_session() as s:
@@ -453,13 +499,126 @@ async def scan_danmaku_watch_now(wid: int):
         if not watch:
             raise HTTPException(404, "弹幕监控不存在")
         _ensure_danmaku_account_active(s, watch, action="立即抓取")
-    result = await app_runtime.engine.scan_danmaku_watch(wid)
-    if isinstance(result, dict):
-        if result.get("skipped") and not result.get("new_danmaku"):
-            raise HTTPException(400, str(result.get("reason") or result.get("error") or "本轮抓取已跳过"))
-        if not result.get("ok") and not result.get("new_danmaku"):
-            raise HTTPException(400, str(result.get("error") or "弹幕抓取失败"))
-    return result
+        label = (
+            watch.alias
+            or watch.title
+            or watch.aweme_id
+            or (watch.sec_uid[:12] if watch.sec_uid else "")
+            or f"弹幕监控 #{wid}"
+        )
+        platform = str(watch.platform or "")
+        account_id = watch.account_id
+
+    if not async_mode:
+        result = await app_runtime.engine.scan_danmaku_watch(wid, interactive_read=True)
+        if isinstance(result, dict):
+            if result.get("skipped") and not result.get("new_danmaku"):
+                raise HTTPException(400, str(result.get("reason") or result.get("error") or "本轮抓取已跳过"))
+            if not result.get("ok") and not result.get("new_danmaku"):
+                raise HTTPException(400, str(result.get("error") or "弹幕抓取失败"))
+        return result
+
+    task_key = f"danmaku_watch_scan:{wid}"
+    if f"dw:{wid}" in getattr(app_runtime.engine, "_inflight", set()):
+        return {
+            "ok": True,
+            "queued": True,
+            "async": True,
+            "already_running": True,
+            "task_key": task_key,
+        }
+
+    progress_hub.upsert(
+        task_key,
+        immediate=True,
+        category="danmaku_watch_scan",
+        title=f"抓取弹幕 · {label}"[:120],
+        platform=platform,
+        account_id=account_id,
+        source_tab="danmaku",
+        status="running",
+        phase="scanning",
+        phase_label="正在后台加载视频弹幕…",
+        determinate=False,
+        percent=None,
+        cancelable=False,
+        extra={"watch_id": wid},
+    )
+
+    async def _runner():
+        try:
+            res = await app_runtime.engine.scan_danmaku_watch(wid, interactive_read=True)
+            if not isinstance(res, dict):
+                res = {"ok": True, "new_danmaku": 0}
+            err = str(res.get("error") or "")
+            added = int(res.get("new_danmaku") or 0)
+            if res.get("skipped") and not added:
+                skip_note = res.get("skipped") if isinstance(res.get("skipped"), str) else ""
+                phase_label = str(res.get("reason") or err or skip_note or "本轮抓取已跳过")
+                st = "skipped"
+            elif (not res.get("ok") or err) and not added:
+                phase_label = "弹幕抓取未成功"
+                st = "failed"
+            else:
+                phase_label = f"完成 · 新增 {added} 条弹幕"
+                st = "completed"
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="danmaku_watch_scan",
+                title=f"抓取弹幕 · {label}"[:120],
+                platform=platform,
+                account_id=account_id,
+                source_tab="danmaku",
+                status=st,
+                phase=st,
+                phase_label=phase_label,
+                error=err[:400],
+                determinate=(st == "completed"),
+                percent=100.0 if st == "completed" else None,
+                cancelable=False,
+                extra={"watch_id": wid, "result": res},
+            )
+        except asyncio.CancelledError:
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="danmaku_watch_scan",
+                title=f"抓取弹幕 · {label}"[:120],
+                platform=platform,
+                account_id=account_id,
+                source_tab="danmaku",
+                status="canceled",
+                phase="canceled",
+                phase_label="已取消",
+                determinate=False,
+                percent=None,
+                cancelable=False,
+            )
+            raise
+        except Exception as exc:
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="danmaku_watch_scan",
+                title=f"抓取弹幕 · {label}"[:120],
+                platform=platform,
+                account_id=account_id,
+                source_tab="danmaku",
+                status="failed",
+                phase="failed",
+                phase_label="弹幕抓取失败",
+                error=str(exc)[:400],
+                determinate=False,
+                percent=None,
+                cancelable=False,
+                extra={"watch_id": wid},
+            )
+
+    bg_task = asyncio.create_task(_runner())
+    app_runtime._background_tasks.add(bg_task)
+    bg_task.add_done_callback(lambda t: app_runtime._background_tasks.discard(t))
+    return {"ok": True, "queued": True, "async": True, "task_key": task_key}
 
 
 @router.get("/api/danmaku")

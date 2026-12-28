@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
 import asyncio
 import threading
 
 from app.browser import BrowserManager
 from app.config import load_config
-from app.engine import MonitorEngine
 from app.platforms.channels import ChannelsBridgeManager, ChannelsProxyManager, set_active_proxy_manager
+
+if TYPE_CHECKING:
+    from app.engine import MonitorEngine
 
 
 cfg = load_config()
@@ -31,7 +33,6 @@ _share_download_tasks: Dict[str, asyncio.Task] = {}
 _matrix_batch_jobs: Dict[str, dict] = {}
 _matrix_batch_tasks: Dict[str, asyncio.Task] = {}
 _transcript_tasks: Dict[str, asyncio.Task] = {}
-_remix_tasks: Dict[str, asyncio.Task] = {}
 _background_tasks: set[asyncio.Task] = set()
 _webhook_delivery_task: asyncio.Task | None = None
 WEB_DIR = Path(__file__).parent / "web"

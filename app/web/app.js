@@ -1,6 +1,9 @@
 /* AUTO-GENERATED FROM frontend/app/*.js BY npm run build:ui — EDIT SOURCE MODULES IN frontend/app/ */
 // 01-core-modals.js — 核心网络请求封装、全局忙碌指示器、表单辅助与通用对话框模态。
 const $ = (id) => document.getElementById(id);
+function cleanLogText(s) {
+  return String(s || "").replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").replace(/\u001b\][^\u0007]*\u0007/g, "");
+}
 // 有用户发起的慢操作(开浏览器抓评论/发评论/解析链接等)在进行时,暂停 8 秒轮询刷新,
 // 否则定时重渲染会把按钮的「…中」加载态冲掉。
 let INFLIGHT = 0;
@@ -549,7 +552,7 @@ function uiConfirm({ title = "确认", message = "", okText = "确定", danger =
   });
 }
 // 下拉选择。options:[{value,label,disabled}]。返回选中 value 或 null(取消)
-function uiSelect({ title, hint, options, value }) {
+function uiSelect({ title, hint, options, value, okText = "确定" }) {
   return new Promise(res => {
     _uiResolve = res; _uiCancelVal = null;
     _uiGetVal = () => { const el = $("ui-body").querySelector("select,input,textarea"); return el ? el.value : ""; };
@@ -558,7 +561,7 @@ function uiSelect({ title, hint, options, value }) {
       options.map(o => `<option value="${esc(o.value)}"${o.value === value ? " selected" : ""}${o.disabled ? " disabled" : ""}>${esc(o.label)}</option>`).join("") +
       `</select>`;
     enhanceSelect($("ui-sel"));
-    _uiOpen(title, hint, { icon: "i-list" });
+    _uiOpen(title, hint, { icon: "i-list", okText });
   });
 }
 // 文本输入(单行或多行)。返回字符串或 null(取消)
@@ -584,15 +587,19 @@ function uiPrompt({ title, hint, value, placeholder, multiline, rows, secret = f
     monitor_download: { label: "监控下载", tab: "monitors" },
     collection_download: { label: "采集下载", tab: "collections" },
     monitor_scan: { label: "主页作品监控", tab: "monitors" },
+    comment_watch_scan: { label: "评论监控", tab: "comments" },
+    danmaku_watch_scan: { label: "弹幕监控", tab: "danmaku" },
+    feed_scan: { label: "推荐流采集", tab: "feed-collections" },
+    growth_scan: { label: "增长监控", tab: "growth-monitor" },
+    dm_sync: { label: "私信同步", tab: "hub" },
+    account_probe: { label: "资料/风控探测", tab: "accounts" },
+    youtube_warmup: { label: "YouTube 养号", tab: "youtube-tools" },
     follow_sync: { label: "关注/粉丝", tab: "hub" },
     matrix_batch: { label: "矩阵批处理", tab: "accounts" },
     works_sync: { label: "作品同步", tab: "hub" },
     comment_rule: { label: "自动评论", tab: "autocomment" },
     transcript: { label: "文案提取", tab: "media-hub" },
     transcript_batch: { label: "批量提文案", tab: "media-hub" },
-    remix: { label: "视频二创", tab: "remix-studio" },
-    remix_gen: { label: "AI 生成画面", tab: "remix-studio" },
-    remix_variant: { label: "多号变体", tab: "publish" },
     runtime: { label: "系统组件", tab: "accounts" },
     task: { label: "后台任务", tab: "queue" },
   };
@@ -780,10 +787,52 @@ function uiPrompt({ title, hint, value, placeholder, multiline, rows, secret = f
         if (typeof refreshMonitors === "function") refreshMonitors();
         if (typeof refreshContents === "function") refreshContents();
       }
+    } else if (task.category === "comment_watch_scan") {
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "comments") {
+        if (typeof refreshWatches === "function") refreshWatches();
+        if (typeof refreshComments === "function") refreshComments();
+      }
+    } else if (task.category === "danmaku_watch_scan") {
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "danmaku") {
+        if (typeof refreshDanmakuWatches === "function") refreshDanmakuWatches();
+        if (typeof refreshDanmaku === "function") refreshDanmaku();
+      }
+    } else if (task.category === "collection_download") {
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "collections") {
+        if (typeof COLLECTION_JOB_ID !== "undefined" && COLLECTION_JOB_ID > 0 && typeof loadCollectionContents === "function") {
+          if (typeof COLLECTION_RENDERED_SIG !== "undefined") COLLECTION_RENDERED_SIG = "";
+          loadCollectionContents(typeof COLLECTION_PAGE !== "undefined" ? COLLECTION_PAGE : 1, true);
+        }
+      }
+    } else if (task.category === "feed_scan") {
+      window.dispatchEvent(new Event("creatorhub:feed:refresh"));
+    } else if (task.category === "growth_scan") {
+      window.dispatchEvent(new Event("creatorhub:growth:refresh"));
+    } else if (task.category === "dm_sync") {
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "hub") {
+        if (typeof refreshDmConvs === "function") refreshDmConvs();
+        if (typeof refreshDmAutomation === "function") refreshDmAutomation();
+      }
+    } else if (task.category === "account_probe") {
+      if (typeof refreshAccounts === "function") refreshAccounts({ quiet: true });
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "risk-control" && typeof refreshRiskCenter === "function") {
+        refreshRiskCenter();
+      }
+    } else if (task.category === "comment_rule") {
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "autocomment") {
+        if (typeof refreshCommentRules === "function") refreshCommentRules();
+        if (typeof refreshCommentTasks === "function") refreshCommentTasks();
+      }
     } else if (task.category === "works_sync" && task.status === "completed") {
       if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "hub") {
-        if (typeof refreshMyWorks === "function") refreshMyWorks();
-        if (typeof refreshHubSummary === "function") refreshHubSummary();
+        if (task.extra?.kind === "work_comments") {
+          if (typeof WC_WORK !== "undefined" && WC_WORK && Number(WC_WORK.id) === Number(task.extra?.work_id) && typeof loadWorkComments === "function") {
+            loadWorkComments(1);
+          }
+        } else {
+          if (typeof refreshMyWorks === "function") refreshMyWorks();
+          if (typeof refreshHubSummary === "function") refreshHubSummary();
+        }
       }
     }
   }
@@ -1001,16 +1050,14 @@ function uiPrompt({ title, hint, value, placeholder, multiline, rows, secret = f
     if (!task) return;
     const cat = CATEGORY_META[task.category] || CATEGORY_META.task;
     const targetTab = task.source_tab || cat.tab || "queue";
-    if (task.platform && typeof PLATFORM !== "undefined" && task.platform !== PLATFORM && !["share-download", "accounts", "queue", "media-hub", "remix-studio"].includes(targetTab)) {
+    const globalCapableTabs = ["share-download", "accounts", "queue", "media-hub", "feed-collections", "growth-monitor", "risk-control"];
+    if (task.platform && typeof PLATFORM !== "undefined" && task.platform !== PLATFORM && !globalCapableTabs.includes(targetTab)) {
       if (typeof switchPlatform === "function") switchPlatform(task.platform);
     }
-    if ((task.category === "remix" || task.category === "remix_gen") && task.extra?.project_id) {
-      const pid = Number(task.extra.project_id);
-      window.__chRemixProjectId = pid;
-      if (typeof switchTab === "function") switchTab("remix-studio", true);
-      setTimeout(() => {
-        window.dispatchEvent(new CustomEvent("creatorhub:remix:open-project", { detail: { project_id: pid } }));
-      }, 60);
+    if (targetTab === "dm") {
+      if (task.account_id && typeof HUB_ACC !== "undefined") HUB_ACC = String(task.account_id);
+      if (typeof switchTab === "function") switchTab("hub", true);
+      if (typeof switchHub === "function") setTimeout(() => switchHub("dm"), 40);
       toggleDrawer(false);
       return;
     }
@@ -1650,22 +1697,37 @@ document.addEventListener("pointerdown", _tipHide, true);
 document.addEventListener("click", _tipHide);
 document.addEventListener("keydown", e => { if (e.key === "Escape") _tipHide(); });
 
-// ─── 自定义日期时间选择器:渐进增强 <input type=datetime-local> ───
+// ─── 自定义日期与日期时间选择器:渐进增强 <input type=datetime-local> 与 <input type=date> ───
 const _pad2 = n => String(n).padStart(2, "0");
 let _openDateClose = null;
-function _dtFmt(d) { return `${d.getFullYear()}-${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())}T${_pad2(d.getHours())}:${_pad2(d.getMinutes())}`; }
-function _dtDisp(d) { return `${d.getFullYear()}-${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())} ${_pad2(d.getHours())}:${_pad2(d.getMinutes())}`; }
-function _dtParse(v) { const m = (v || "").match(/(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/); return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) : null; }
+function _dtFmt(d, dateOnly = false) {
+  const head = `${d.getFullYear()}-${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())}`;
+  return dateOnly ? head : `${head}T${_pad2(d.getHours())}:${_pad2(d.getMinutes())}`;
+}
+function _dtDisp(d, dateOnly = false) {
+  const head = `${d.getFullYear()}-${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())}`;
+  return dateOnly ? head : `${head} ${_pad2(d.getHours())}:${_pad2(d.getMinutes())}`;
+}
+function _dtParse(v, dateOnly = false) {
+  if (dateOnly) {
+    const m = (v || "").match(/(\d{4})-(\d{2})-(\d{2})/);
+    return m ? new Date(+m[1], +m[2] - 1, +m[3], 0, 0) : null;
+  }
+  const m = (v || "").match(/(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) : null;
+}
 function enhanceDateTime(inp) {
-  if (inp.dataset.dt || inp.closest(".agent-workspace,.wb-react-island")) return; inp.dataset.dt = "1";
+  if (inp.dataset.dt || inp.closest(".agent-workspace,.wb-react-island")) return;
+  const dateOnly = inp.type === "date";
+  inp.dataset.dt = "1";
   const wrap = document.createElement("div");
-  wrap.className = "dt" + (inp.className ? " " + inp.className : "");
+  wrap.className = "dt" + (dateOnly ? " dt-date-only" : "") + (inp.className ? " " + inp.className : "");
   const st = inp.getAttribute("style"); if (st) wrap.setAttribute("style", st);
   inp.parentNode.insertBefore(wrap, inp); wrap.appendChild(inp);
   inp.className = "dt-native"; inp.removeAttribute("style");
   inp.tabIndex = -1; inp.setAttribute("aria-hidden", "true");
   const labelEl = inp.id ? document.querySelector(`label[for="${inp.id}"]`) : null;
-  const ph = inp.getAttribute("aria-label") || (labelEl || {}).textContent || "选择日期时间";
+  const ph = inp.getAttribute("placeholder") || inp.getAttribute("aria-label") || (labelEl || {}).textContent || (dateOnly ? "选择日期" : "选择日期时间");
   const trg = document.createElement("button");
   trg.type = "button"; trg.className = "dt-trg";
   trg.innerHTML = `<span class="dt-lbl"></span>` +
@@ -1678,7 +1740,7 @@ function enhanceDateTime(inp) {
   } else trg.setAttribute("aria-label", ph.trim());
   wrap.appendChild(trg);
   let panel = null, anchor = null;
-  function sync() { const d = _dtParse(inp.value); trg.querySelector(".dt-lbl").textContent = d ? _dtDisp(d) : ph; trg.classList.toggle("ph", !d); trg.disabled = !!inp.disabled; }
+  function sync() { const d = _dtParse(inp.value, dateOnly); trg.querySelector(".dt-lbl").textContent = d ? _dtDisp(d, dateOnly) : ph; trg.classList.toggle("ph", !d); trg.disabled = !!inp.disabled; }
   function close() { if (panel) { panel.remove(); panel = null; } if (_openDateClose === close) _openDateClose = null; wrap.classList.remove("open"); trg.setAttribute("aria-expanded", "false"); trg.removeAttribute("aria-controls"); window.removeEventListener("scroll", onScroll, true); window.removeEventListener("resize", close); document.removeEventListener("mousedown", onDoc, true); }
   function onDoc(e) { if (!wrap.contains(e.target) && (!panel || !panel.contains(e.target))) close(); }
   function onScroll(e) {
@@ -1705,15 +1767,16 @@ function enhanceDateTime(inp) {
     if (inp.disabled) return;
     if (_openSelectClose) _openSelectClose();
     if (_openDateClose && _openDateClose !== close) _openDateClose();
-    const init = _dtParse(inp.value) || new Date();
+    const init = _dtParse(inp.value, dateOnly) || new Date();
     let view = new Date(init.getFullYear(), init.getMonth(), 1);
-    let chosen = _dtParse(inp.value);
+    let chosen = _dtParse(inp.value, dateOnly);
     let h = init.getHours(), mi = init.getMinutes();
     panel = document.createElement("div"); panel.className = "dt-panel";
     panel.id = `dt-panel-${inp.id || Math.random().toString(36).slice(2)}`;
     panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", ph.trim());
-    const getH = () => { const v = parseInt(panel.querySelector(".dt-h").value, 10); return isNaN(v) ? 0 : Math.max(0, Math.min(23, v)); };
-    const getM = () => { const v = parseInt(panel.querySelector(".dt-m").value, 10); return isNaN(v) ? 0 : Math.max(0, Math.min(59, v)); };
+    const getH = () => { const el = panel.querySelector(".dt-h"); const v = el ? parseInt(el.value, 10) : 0; return isNaN(v) ? 0 : Math.max(0, Math.min(23, v)); };
+    const getM = () => { const el = panel.querySelector(".dt-m"); const v = el ? parseInt(el.value, 10) : 0; return isNaN(v) ? 0 : Math.max(0, Math.min(59, v)); };
+    function commit(d) { inp.value = d ? _dtFmt(d, dateOnly) : ""; inp.dispatchEvent(new Event("change", { bubbles: true })); sync(); close(); trg.focus({ preventScroll: true }); }
     function render() {
       const y = view.getFullYear(), m = view.getMonth();
       const lead = (new Date(y, m, 1).getDay() + 6) % 7;   // 周一为首列
@@ -1733,16 +1796,21 @@ function enhanceDateTime(inp) {
         `<button type="button" class="dt-nav" data-nav="1" aria-label="下个月">${ic("i-next")}</button></div>` +
         `<div class="dt-wk"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>` +
         `<div class="dt-grid">${cells}</div>` +
-        `<div class="dt-time"><span>时间</span><input type="number" class="dt-h" min="0" max="23" value="${_pad2(h)}" aria-label="小时"><b>:</b><input type="number" class="dt-m" min="0" max="59" value="${_pad2(mi)}" aria-label="分钟"></div>` +
-        `<div class="dt-foot"><button type="button" class="ghost sm" data-act="clear">清除</button><button type="button" class="ghost sm" data-act="now">现在</button><button type="button" class="sm" data-act="ok">确定</button></div>`;
-      panel.querySelectorAll(".dt-nav").forEach(b => b.onclick = () => { h = getH(); mi = getM(); view.setMonth(view.getMonth() + (+b.dataset.nav)); render(); });
-      panel.querySelectorAll(".dt-day[data-d]").forEach(c => c.onclick = () => { h = getH(); mi = getM(); chosen = new Date(view.getFullYear(), view.getMonth(), +c.dataset.d, h, mi); render(); });
+        (dateOnly ? "" : `<div class="dt-time"><span>时间</span><input type="number" class="dt-h" min="0" max="23" value="${_pad2(h)}" aria-label="小时"><b>:</b><input type="number" class="dt-m" min="0" max="59" value="${_pad2(mi)}" aria-label="分钟"></div>`) +
+        `<div class="dt-foot"><button type="button" class="ghost sm" data-act="clear">清除</button><button type="button" class="ghost sm" data-act="now">${dateOnly ? "今天" : "现在"}</button>${dateOnly ? "" : `<button type="button" class="sm" data-act="ok">确定</button>`}</div>`;
+      panel.querySelectorAll(".dt-nav").forEach(b => b.onclick = () => { if (!dateOnly) { h = getH(); mi = getM(); } view.setMonth(view.getMonth() + (+b.dataset.nav)); render(); });
+      panel.querySelectorAll(".dt-day[data-d]").forEach(c => c.onclick = () => {
+        if (dateOnly) {
+          commit(new Date(view.getFullYear(), view.getMonth(), +c.dataset.d, 0, 0));
+        } else {
+          h = getH(); mi = getM(); chosen = new Date(view.getFullYear(), view.getMonth(), +c.dataset.d, h, mi); render();
+        }
+      });
       if (panel.isConnected) requestAnimationFrame(() => {
         const day = panel && (panel.querySelector(".dt-day.sel") || panel.querySelector(".dt-day[data-d]"));
         if (day) focusPopupItem(day, panel);
       });
     }
-    function commit(d) { inp.value = d ? _dtFmt(d) : ""; inp.dispatchEvent(new Event("change", { bubbles: true })); sync(); close(); trg.focus({ preventScroll: true }); }
     render();
     panel.addEventListener("click", e => {
       const a = e.target.closest("[data-act]"); if (!a) return;
@@ -1786,10 +1854,11 @@ function enhanceDateTime(inp) {
 }
 function enhanceAllDateTime(root) {
   const scope = root || document;
-  if (scope.matches && scope.matches("input[type=datetime-local]:not([data-dt])")) enhanceDateTime(scope);
-  if (scope.querySelectorAll) scope.querySelectorAll("input[type=datetime-local]:not([data-dt])").forEach(enhanceDateTime);
+  const sel = "input[type=datetime-local]:not([data-dt]),input[type=date]:not([data-dt])";
+  if (scope.matches && scope.matches(sel)) enhanceDateTime(scope);
+  if (scope.querySelectorAll) scope.querySelectorAll(sel).forEach(enhanceDateTime);
 }
-function dtSyncAll() { document.querySelectorAll("input[type=datetime-local][data-dt]").forEach(i => i._dtSync && i._dtSync()); }
+function dtSyncAll() { document.querySelectorAll("input[data-dt]").forEach(i => i._dtSync && i._dtSync()); }
 
 // ─── 总览迷你图表(近 7 天采集,纯 SVG 分组柱状)───
 async function refreshOverviewChart() {
@@ -2019,16 +2088,17 @@ async function exportModuleReport(module, full = false, explicitBtn = null) {
 let PLATFORM = "douyin";
 let GLOBAL_MODE = true;
 const PF_NAME = { douyin: "抖音", xhs: "小红书", rednote: "海外小红书", kuaishou: "快手", shipinhao: "视频号", tiktok: "TikTok", bilibili: "哔哩哔哩", instagram: "Instagram", twitter: "Twitter", facebook: "Facebook", youtube: "YouTube" };
+const PF_BRAND_COLOR = { douyin: "#fe2c55", xhs: "#ff2442", rednote: "#e11d48", kuaishou: "#ff7902", shipinhao: "#07c160", tiktok: "#00b8b2", bilibili: "#00aeec", instagram: "#e1306c", twitter: "#1d9bf0", facebook: "#1877f2", youtube: "#ef4444" };
 let CURRENT_TAB = "overview";
 const PAGE_META = {
   overview: {
     title: "指挥概览", desc: "跨平台查看账号健康态势、高赞内容快览与今日发布排期。"
   },
+  agent: {
+    title: "AI 助手", desc: "多模态看图/看视频创作、11 平台发布与矩阵群发确认卡片、采集监控规划及故障诊断工作台。"
+  },
   "media-hub": {
     title: "汇总预览库", desc: "跨平台统一画廊预览主页作品监控、关键词采集、自有作品与本地下载素材，支持右侧分栏快览。"
-  },
-  "remix-studio": {
-    title: "视频二创工坊", desc: "一键横转竖标题框、安全区防遮挡字幕、AI 口播重制、出海多语种译制、剪映多轨草稿导出与矩阵防重变体。"
   },
   accounts: {
     title: "账号矩阵", desc: "按跨平台人设组管理多账号，支持异常快筛、批量配代理与连续扫码补登。"
@@ -2075,6 +2145,9 @@ const PAGE_META = {
   "share-download": {
     title: "链接下载", desc: "从分享文案识别链接，检查媒体信息并下载到本地。"
   },
+  "link-convert": {
+    title: "链接转化", desc: "小红书（xiaohongshu.com / xhslink.com）与海外小红书（rednote.com）双向互转，支持短链展开、保留 xsec_token、多条批量转化及一键带入监控或下载。"
+  },
   notifications: {
     title: "通知渠道", desc: "配置飞书、钉钉、Bark、Telegram 与 Webhook，支持按事件订阅、发送前测试与推送记录追踪。"
   },
@@ -2082,7 +2155,7 @@ const PAGE_META = {
     title: "设置", desc: "管理外观、下载、AI 文案与采集运行配置。"
   },
 };
-const SINGLE_PF_ONLY_TABS = ["monitors", "collections", "comments", "danmaku", "tiktok-tools", "youtube-tools", "autocomment"];
+const SINGLE_PF_ONLY_TABS = ["monitors", "collections", "comments", "danmaku", "tiktok-tools", "youtube-tools", "autocomment", "link-convert"];
 function updatePageContext(name = CURRENT_TAB) {
   const meta = PAGE_META[name] || PAGE_META.overview;
   const showGlobalLabel = GLOBAL_MODE && !SINGLE_PF_ONLY_TABS.includes(name);
@@ -2097,10 +2170,10 @@ function updatePageContext(name = CURRENT_TAB) {
   } else {
     if (name === "overview") {
       effectiveDesc = `查看 ${pfName} 账号健康态势、高赞内容快览与今日发布排期。`;
+    } else if (name === "agent") {
+      effectiveDesc = `聚焦 ${pfName} 或自由切换范围：拖图/贴路径写文案发布、规划采集监控与诊断任务。`;
     } else if (name === "media-hub") {
       effectiveDesc = `统一画廊预览 ${pfName} 主页作品监控、关键词采集、自有作品与本地下载素材，支持右侧分栏快览。`;
-    } else if (name === "remix-studio") {
-      effectiveDesc = `按照 ${pfName} 画幅与安全区标准，一键完成视频二创、动态字幕烧录、AI 配音重制并直通群发。`;
     } else if (name === "accounts") {
       effectiveDesc = `管理 ${pfName} 账号登录态、分组归类、独立代理与浏览器指纹环境。`;
     } else if (name === "hub") {
@@ -2145,6 +2218,7 @@ function switchPlatform(pf) {
     WATCH_RECORD_STATE[kind].cache.clear();
     [kind + "-captured-from", kind + "-captured-to"].forEach(id => { if ($(id)) $(id).value = ""; });
   }
+  if (typeof dtSyncAll === "function") dtSyncAll();
   COMMENT_SRC = COMMENT_GROUP = COMMENT_TAG = "";
   DANMAKU_SRC = "";
   DANMAKU_PAGE = 1;
@@ -2166,8 +2240,10 @@ function switchPlatform(pf) {
     $("queue-platform")._csSync?.();
   }
   if (typeof selShareHistory !== "undefined") selShareHistory.clear();
+  if (typeof syncQrBoxVisibility === "function") syncQrBoxVisibility();
   applyPlatformUI();
   ["t-interval", "w-interval", "d-w-interval"].forEach(id => $(id)?._monitorIntervalSync?.());
+  if (typeof initInlineMonitorNotifyEditors === "function") initInlineMonitorNotifyEditors();
   // 切换后立刻刷新对应数据与全部侧边栏角标
   refreshAccounts();
   if (typeof refreshNavBadges === "function") refreshNavBadges({ quiet: true });
@@ -2288,13 +2364,13 @@ function applyPlatformUI() {
     $("pub-title").placeholder = fb ? "帖子首行标题（可选，正文与话题会自动合并，可纯文本发布）" : tw ? "推文首行（可选，直接填正文也可；URL 固定计 23 权重）" : yt ? "填写 YouTube 视频标题（最多 100 字符，Shorts 形态会自动追加 #Shorts）" : ig ? "Caption 首行标题（可选，正文与话题自动合并）" : bili ? "填写视频稿件标题（图文动态可选）" : tk ? "视频说明的首行标题" : (ks || dy || sph) ? "给作品起个标题" : "给笔记起个标题";
   }
   if ($("pub-dy-opts")) $("pub-dy-opts").classList.toggle("hidden", !["douyin", "xhs", "rednote", "kuaishou"].includes(PLATFORM));
-  const publishVisibility = $("pub-visibility");
-  if (publishVisibility) {
-    const friends = [...publishVisibility.options].find(option => option.value === "friends");
-    if (friends) {
-      friends.hidden = friends.disabled = PLATFORM === "xhs";
-      if (friends.disabled && publishVisibility.value === "friends") publishVisibility.value = "public";
-      publishVisibility._csSync?.();
+  const friendsOption = $("pub-visibility")?.querySelector('option[value="friends"]');
+  if (friendsOption) {
+    friendsOption.disabled = rn || PLATFORM === "xhs";
+    if (friendsOption.disabled && friendsOption.selected) {
+      // Switching to a platform without this audience must never widen it to public.
+      $("pub-visibility").value = "private";
+      $("pub-visibility")._csSync?.();
     }
   }
   if (bili) { onBiliCopyrightChange(); if ($("pub-acc")?.value) loadBiliPartitions($("pub-acc").value); }
@@ -2354,11 +2430,11 @@ function applyPlatformUI() {
     : PLATFORM === "youtube" ? "视频 watch / Shorts / youtu.be 或频道 /@handle 链接"
     : "视频 / 账号主页 / 完整分享文案 / ID";
   if ($("w-url")) $("w-url").placeholder = PLATFORM === "xhs"
-    ? "直接粘贴整段小红书分享文案，将自动提取笔记或主页链接"
+    ? "粘贴小红书/海外小红书链接、xhslink 短链或整段分享文案（自动转化并识别类型）"
     : PLATFORM === "kuaishou" ? "直接粘贴整段快手分享文案，将自动提取作品或主页链接"
     : PLATFORM === "shipinhao" ? "粘贴 weixin.qq.com/sph/... 分享链、视频号作品链接、objectId 或 v2_...@finder"
     : PLATFORM === "tiktok" ? "直接粘贴整段 TikTok 分享文案，将自动提取视频或主页链接"
-    : PLATFORM === "rednote" ? "粘贴 www.rednote.com/zh/discovery/item/... 笔记链接、user/profile/... 主页链接或 24 位 ID"
+    : PLATFORM === "rednote" ? "粘贴 rednote.com、xhslink 短链、小红书链接或 24 位 ID（自动转为海外小红书链接）"
     : PLATFORM === "bilibili" ? "直接粘贴整段哔哩哔哩分享文案、BV/av 号、opus 动态链接或 space 主页"
     : PLATFORM === "instagram" ? "粘贴 instagram.com/p/...、/reel/...、创作者主页链接或 @username"
     : PLATFORM === "twitter" ? "粘贴 x.com/.../status/...、创作者主页链接或 @username"
@@ -2406,6 +2482,7 @@ function applyPlatformUI() {
   if (!GLOBAL_MODE && PLATFORM === "tiktok" && CURRENT_TAB === "autocomment") switchTab("hub");
   if (!GLOBAL_MODE && PLATFORM !== "tiktok" && CURRENT_TAB === "tiktok-tools") switchTab("accounts");
   if (!GLOBAL_MODE && PLATFORM !== "youtube" && CURRENT_TAB === "youtube-tools") switchTab("accounts");
+  if (!GLOBAL_MODE && !["xhs", "rednote"].includes(PLATFORM) && CURRENT_TAB === "link-convert") switchTab("overview");
   if (!GLOBAL_MODE && PLATFORM === "tiktok" && ["following", "fans", "dm"].includes(HUB_TAB)) switchHubTab("myworks");
   if (!GLOBAL_MODE && PLATFORM === "rednote" && CURRENT_TAB === "autocomment") switchTab("hub");
   if (!GLOBAL_MODE && PLATFORM === "rednote" && ["following", "fans", "dm"].includes(HUB_TAB)) switchHubTab("myworks");
@@ -2522,6 +2599,13 @@ async function normalizePlatformShareTarget({
       if (showErrorToast) toast(message, "err");
       return null;
     }
+    if (result.convert_failed) {
+      const message = result.error || "短链或跨平台链接转化失败，请粘贴展开后的完整链接重试";
+      input.setAttribute("aria-invalid", "true");
+      setSmartTargetFeedback(feedbackId, message, "error");
+      if (showErrorToast) toast(message, "err");
+      return null;
+    }
     const links = Array.isArray(result.links) ? result.links : [];
     const candidate = String(result.cleaned || raw).trim() || raw;
     const changed = candidate !== raw;
@@ -2530,6 +2614,7 @@ async function normalizePlatformShareTarget({
     const kindLabel = String(result.kind_label || "");
     const canExtractCreator = Boolean(result.can_extract_creator);
     const pfLabel = result.platform_name || smartTargetPlatformName(platform);
+    const convertedSummary = result.converted && result.conversion_summary ? String(result.conversion_summary) : "";
 
     // 1) 视频号单条作品在「主页作品监控」或「账号评论监控」里自动反查创作者
     if (platform === "shipinhao" && resolveChannelsCreator && (isChannelsWorkUrl(candidate) || detectedKind === "video")) {
@@ -2569,7 +2654,8 @@ async function normalizePlatformShareTarget({
     // 2) 主页作品监控联动：误贴单条作品链接给出明确提醒与引导
     if (mode === "monitor") {
       if (detectedKind === "video" && !canExtractCreator) {
-        const msg = `检测到${pfLabel}${kindLabel || "单条作品"}链接，不是创作者主页；主页作品监控请粘贴创作者主页链接（单条作品下载请用「链接下载」，单条评论请用「评论监控」）`;
+        const prefix = convertedSummary ? `${convertedSummary}，但` : "";
+        const msg = `${prefix}检测到${pfLabel}${kindLabel || "单条作品"}链接，不是创作者主页；主页作品监控请粘贴创作者主页链接（单条作品下载请用「链接下载」，单条评论请用「评论监控」）`;
         input.setAttribute("aria-invalid", "true");
         setSmartTargetFeedback(feedbackId, msg, "error");
         if (showErrorToast) toast(msg, "err", 5500);
@@ -2586,7 +2672,9 @@ async function normalizePlatformShareTarget({
       if (detectedKind === "user") {
         setSmartTargetFeedback(
           feedbackId,
-          `${changed ? "已清洗文案并" : ""}识别为${pfLabel}${kindLabel || "创作者主页"} ✓`,
+          convertedSummary
+            ? `${convertedSummary} ✓`
+            : `${changed ? "已清洗文案并" : ""}识别为${pfLabel}${kindLabel || "创作者主页"} ✓`,
           "success",
         );
         return candidate;
@@ -2612,9 +2700,10 @@ async function normalizePlatformShareTarget({
         if (typeof applyWatchForm === "function") applyWatchForm(false);
         const optText = wk.selectedOptions?.[0]?.textContent || (detectedKind === "video" ? "单条作品" : "账号近期作品");
         const switchedHint = prevKind !== detectedKind ? `，已自动切换监控对象为「${optText}」` : `（${optText}）`;
+        const leadText = convertedSummary || `已识别为${pfLabel}${kindLabel || (detectedKind === "video" ? "单条作品" : "创作者主页")}`;
         setSmartTargetFeedback(
           feedbackId,
-          `已识别为${pfLabel}${kindLabel || (detectedKind === "video" ? "单条作品" : "创作者主页")}${switchedHint} ✓`,
+          `${leadText}${switchedHint} ✓`,
           "success",
         );
         return candidate;
@@ -2659,7 +2748,9 @@ async function normalizePlatformShareTarget({
 
     setSmartTargetFeedback(
       feedbackId,
-      changed
+      convertedSummary
+        ? `${convertedSummary} ✓`
+        : changed
         ? `已去除无关文案，提取出${pfLabel}链接 ✓`
         : `${pfLabel}链接已识别 ✓`,
       "success",
@@ -2686,7 +2777,7 @@ function resetMonitorTargetState() {
     ? "支持 TikTok 创作者主页链接、@username，或单条视频分享链接（自动提取作者）"
     : PLATFORM === "bilibili"
     ? "请粘贴 UP 主空间主页链接（space.bilibili.com/<mid>）、b23.tv 空间短链或纯数字 UID"
-    : "请粘贴创作者主页完整分享文案、主页长链、平台短链或用户 ID（单条作品请前往「链接下载」）");
+    : "只下载单条作品？请使用「链接下载」。");
 }
 
 async function normalizeMonitorTarget(button = null, { quiet = false, toastErrors = false } = {}) {
@@ -2768,6 +2859,7 @@ function handleDanmakuTargetKeydown(event) {
 let _LAST_MONITOR_PLATFORM = "";
 
 function applyMonitorDownloadLinkage() {
+  updateTaskSummary();
   const dlMode = $("t-download")?.value || "all";
   const recMedia = $("t-record-media")?.value || "all";
   const isNone = dlMode === "none";
@@ -2834,13 +2926,9 @@ function applyMonitorForm(resetFeedback = true) {
     ? "YouTube 频道链接 / @handle / UC... 频道 ID"
     : isSph
     ? "创作者主页 / v2_...@finder / 单条视频分享链接"
-    : isKs
-    ? "创作者主页 / 完整分享文案 / user_id"
     : isBili
     ? "UP 主空间主页 / mid"
-    : (isXhs || isRn)
-    ? "创作者主页 / 完整分享文案 / user_id"
-    : "创作者主页 / 完整分享文案 / sec_uid";
+    : "创作者主页链接或用户 ID";
   $("t-url").placeholder = isTikTok
     ? "粘贴 TikTok 主页或作品分享文案，将自动提取 @username"
     : isIg
@@ -2858,9 +2946,9 @@ function applyMonitorForm(resetFeedback = true) {
       : isBili
       ? "粘贴 https://space.bilibili.com/<mid> 空间主页链接、b23.tv 空间短链或填写数字 mid"
       : isRn
-      ? "粘贴 www.rednote.com/zh/user/profile/... 主页链接或 24 位 user_id"
+      ? "粘贴 rednote.com、xhslink 短链、小红书主页链接或 24 位 user_id（自动转化）"
       : isXhs
-      ? "直接粘贴整段小红书主页分享文案，将自动提取有效链接"
+      ? "粘贴小红书/海外小红书主页链接、xhslink 短链或整段分享文案（自动转化）"
       : "直接粘贴整段抖音主页分享文案，将自动提取有效链接";
   if (parseButton) parseButton.classList.remove("hidden");
   applyMonitorDownloadLinkage();
@@ -2869,11 +2957,8 @@ function applyMonitorForm(resetFeedback = true) {
 
 // ─── 标签页切换 ───
 function switchTab(name, pushHistory = false) {
-  if (name === "agent") {
-    window.dispatchEvent(new Event("creatorhub:assistant:open"));
-    return;
-  }
   if (!PAGE_META[name]) name = "overview";
+  if (name === "link-convert" && !["xhs", "rednote"].includes(PLATFORM)) name = "overview";
   // 若从全平台入口主动跳转到某个单平台功能（如去添加作品监控），自动退出全平台模式聚焦当前底层平台
   if (GLOBAL_MODE && SINGLE_PF_ONLY_TABS.includes(name)) {
     GLOBAL_MODE = false;
@@ -2884,6 +2969,7 @@ function switchTab(name, pushHistory = false) {
   globalThis.CreatorHubWorkbench?.beforeNavigate?.();
   const changed = CURRENT_TAB !== name;
   CURRENT_TAB = name;
+  document.body.dataset.tab = name;
   if (_openSelectClose) _openSelectClose();
   if (_openDateClose) _openDateClose();
   if (OPEN_META_COMBO) OPEN_META_COMBO.close();
@@ -2939,7 +3025,7 @@ function switchTab(name, pushHistory = false) {
   if (name === "queue") refreshTaskQueue();
   if (name === "risk-control") refreshRiskCenter();
   if (name === "notifications") { refreshChannels(); refreshNotificationHistory(true); refreshWebhooks(); }
-  if (changed && !["hub", "share-download", "collections", "queue", "risk-control", "notifications", "settings"].includes(name)) loop();
+  if (changed && !["agent", "hub", "share-download", "link-convert", "collections", "queue", "risk-control", "notifications", "settings"].includes(name)) loop();
 }
 
 
@@ -4410,18 +4496,43 @@ function loginStartOptions(fingerprint) {
     body: JSON.stringify(fingerprint),
   };
 }
+function syncQrBoxVisibility() {
+  const box = $("qrbox");
+  if (!box) return;
+  const active = box.dataset.active === "1";
+  const owner = box.dataset.platform || "";
+  if (!active) {
+    if (owner && !GLOBAL_MODE && owner !== PLATFORM) {
+      box.style.display = "none";
+    }
+    return;
+  }
+  const matchesScope = GLOBAL_MODE || !owner || owner === PLATFORM;
+  box.style.display = matchesScope ? "block" : "none";
+}
+function openQrBoxFor(platform, text) {
+  $("cookiebox").style.display = "none";
+  const box = $("qrbox");
+  if (box) {
+    box.dataset.platform = platform || "";
+    box.dataset.active = "1";
+    syncQrBoxVisibility();
+  }
+  $("qrstatus").textContent = text || "正在打开浏览器窗口…";
+}
 async function startLogin() {
   const session = await preparePreLoginEnvironment({ platform: "douyin" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开浏览器窗口…";
+  openQrBoxFor("douyin", "正在打开浏览器窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/browser/start", proxy, browserBackend), loginStartOptions(fingerprint));
     $("qrstatus").innerHTML = `${ic("i-eye")} <b>浏览器窗口已打开</b>，请在该窗口点击「登录」并使用抖音 App 扫码。<br>完成后这里会自动刷新。`;
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "douyin");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("登录启动失败:" + e.message, "err");
+  }
 }
 function loginEnvironmentText(env) {
   if (!env || !env.backend_label) return "";
@@ -4433,54 +4544,85 @@ function loginEnvironmentText(env) {
   if (env.fallback_reason) text += "（" + env.fallback_reason + "）";
   return text;
 }
-function pollLogin(tid) {
+function pollLogin(tid, fallbackPlatform = "") {
   clearInterval(qrTimer);
   clearTimeout(qrTimer);
   let accountShown = false;
   const tick = async () => {
     try {
       const res = await api("/api/login/browser/poll?task_id=" + tid);
+      const box = $("qrbox");
+      const taskPf = res.platform || fallbackPlatform || (box && box.dataset.platform) || "";
+      if (box && taskPf) box.dataset.platform = taskPf;
       const envText = loginEnvironmentText(res.environment);
       const pxWarn = res.warning || res.environment?.proxy_warning || "";
       const warnHtml = pxWarn ? `<div style="margin-top:6px;color:var(--warn);font-size:12px">⚠️ ${esc(pxWarn)}</div>` : "";
       if (res.status === "opening") {
         const label = envText ? ` · <b>${esc(envText)}</b>` : "";
         $("qrstatus").innerHTML = `${ic("i-refresh")} 正在启动浏览器窗口${label}<br>${esc(res.hint || "正在拉起独立窗口，请稍候…")}${warnHtml}`;
+        syncQrBoxVisibility();
       } else if (res.status === "waiting" && envText) {
-        $("qrstatus").innerHTML = `${ic("i-eye")} 浏览器已打开 · <b>${esc(envText)}</b><br>请在可见窗口完成登录。${warnHtml}`;
+        const waitTip = res.creator
+          ? "请在可见窗口完成创作平台登录（若已自动登录请稍候 2~3 秒自动同步）。"
+          : "请在可见窗口完成登录。";
+        $("qrstatus").innerHTML = `${ic("i-eye")} 浏览器已打开 · <b>${esc(envText)}</b><br>${waitTip}${warnHtml}`;
+        syncQrBoxVisibility();
       }
       if (res.status === "verification") {
         $("qrstatus").innerHTML = `${ic("i-info")} <b>需要完成一次设备安全验证</b><br>${esc(res.hint || "请扫描浏览器中的验证二维码，验证通过后会自动继续登录。")}${warnHtml}`;
+        syncQrBoxVisibility();
       } else if (res.status === "persisted") {
         $("qrstatus").textContent = "扫码已确认，正在校验登录态并同步账号资料…";
+        syncQrBoxVisibility();
         if (!accountShown) {
           accountShown = true;
           toast("扫码已确认，正在校验登录态", "info");
           refreshAccounts();
+          window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
         }
       } else if (res.status === "confirmed") {
         clearTimeout(qrTimer);
+        if (box) box.dataset.active = "";
         if (res.profile_status === "invalid") {
           $("qrstatus").textContent = "登录校验未通过，请重新扫码";
-          toast((PF_NAME[PLATFORM] || "账号") + "登录校验未通过，请重新扫码", "err");
+          toast((PF_NAME[taskPf || PLATFORM] || "账号") + "登录校验未通过，请重新扫码", "err");
         } else {
           const suffix = ["error", "deferred"].includes(res.profile_status) ? "（资料可稍后刷新）" : "";
           $("qrstatus").textContent = "登录成功 ✓ " + (res.nickname || "") + suffix;
           toast("登录成功 " + (res.nickname || "") + suffix, res.profile_status === "error" ? "info" : "ok");
           if (pxWarn) setTimeout(() => toast("⚠️ " + pxWarn, "info", 6500), 350);
-          setTimeout(() => { $("qrbox").style.display = "none"; }, 650);
+          setTimeout(() => { if ($("qrbox") && $("qrbox").dataset.active !== "1") $("qrbox").style.display = "none"; }, 650);
         }
         refreshAccounts();
+        window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+        return;
+      } else if (res.status === "cancelled") {
+        clearTimeout(qrTimer);
+        if (box) box.dataset.active = "";
+        const msg = res.hint || "登录窗口已关闭，未完成登录";
+        $("qrstatus").textContent = msg;
+        toast(msg, "info");
+        setTimeout(() => { if ($("qrbox") && $("qrbox").dataset.active !== "1") $("qrbox").style.display = "none"; }, 2400);
         return;
       } else if (res.status === "expired") {
-        clearTimeout(qrTimer); $("qrstatus").textContent = "超时未登录,请重试"; toast("二维码超时,请重试", "err");
+        clearTimeout(qrTimer);
+        if (box) box.dataset.active = "";
+        $("qrstatus").textContent = "超时未登录，请重试";
+        toast("超时未登录，请重试", "err");
         return;
       } else if (res.status === "error") {
-        clearTimeout(qrTimer); $("qrstatus").textContent = "出错: " + (res.error || ""); toast("登录出错:" + (res.error || ""), "err");
+        clearTimeout(qrTimer);
+        if (box) box.dataset.active = "";
+        $("qrstatus").textContent = "出错: " + (res.error || "");
+        toast("登录出错:" + (res.error || ""), "err");
         return;
       }
       qrTimer = setTimeout(tick, 600);
-    } catch (e) { clearTimeout(qrTimer); $("qrstatus").textContent = e.message; }
+    } catch (e) {
+      clearTimeout(qrTimer);
+      if ($("qrbox")) $("qrbox").dataset.active = "";
+      $("qrstatus").textContent = e.message;
+    }
   };
   tick();
 }
@@ -4490,14 +4632,15 @@ async function startCreatorLogin() {
   const session = await preparePreLoginEnvironment({ platform: "douyin" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开创作中心窗口…";
+  openQrBoxFor("douyin", "正在打开创作中心窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/creator/start", proxy, browserBackend), loginStartOptions(fingerprint));
     $("qrstatus").innerHTML = `${ic("i-eye")} <b>创作中心窗口已打开</b>，请在该窗口扫码登录抖音账号。<br>此登录态也可用于公开抓取。`;
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("创作者登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "douyin");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("创作者登录启动失败:" + e.message, "err");
+  }
 }
 
 // ─── 小红书扫码登录 ───
@@ -4505,9 +4648,7 @@ async function startXhsLogin() {
   const session = await preparePreLoginEnvironment({ platform: "xhs" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开小红书窗口…";
+  openQrBoxFor("xhs", "正在打开小红书窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/xhs/start", proxy, browserBackend), loginStartOptions(fingerprint));
     if (res.reused) {
@@ -4516,10 +4657,13 @@ async function startXhsLogin() {
     } else if (browserChoiceParts(browserBackend).backend === "adspower") {
       $("qrstatus").innerHTML = `${ic("i-refresh")} <b>正在调用 AdsPower 启动环境窗口…</b><br>首次启动新内核或代理测速可能需要 10~90 秒，窗口拉起后会自动打开小红书页面。`;
     } else {
-      $("qrstatus").innerHTML = `${ic("i-refresh")} <b>正在启动小红书登录窗口…</b><br>窗口弹出后请在页面中点击「登录」并使用小红书 App 扫码。`;
+      $("qrstatus").innerHTML = `${ic("i-refresh")} <b>正在启动小红书登录窗口…</b><br>窗口弹出后请在页面中点击「登录」并使用小红书 App 扫码，成功后会自动顺带同步创作者中心会话，无需二次登录。`;
     }
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("小红书登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "xhs");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("小红书登录启动失败:" + e.message, "err");
+  }
 }
 
 // ─── 小红书创作者登录(发布用) ───
@@ -4527,19 +4671,20 @@ async function startXhsCreatorLogin() {
   const session = await preparePreLoginEnvironment({ platform: "xhs" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开小红书创作平台窗口…";
+  openQrBoxFor("xhs", "正在打开小红书创作平台窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/xhs-creator/start", proxy, browserBackend), loginStartOptions(fingerprint));
     if (res.reused) {
       $("qrstatus").innerHTML = `${ic("i-eye")} <b>已有小红书创作平台扫码窗口</b>，已尝试切换到前台，请直接在该窗口继续。`;
       toast("已有创作者扫码窗口，已切换到前台", "info");
     } else {
-      $("qrstatus").innerHTML = `${ic("i-eye")} <b>小红书创作平台窗口已打开</b>，请扫码登录，此登录态用于发布。<br>登录成功后请稍等片刻再关闭窗口。`;
+      $("qrstatus").innerHTML = `${ic("i-eye")} <b>小红书创作平台窗口已打开</b>。普通小红书扫码登录已会自动同步创作者中心；仅在创作平台单独要求登录时使用此备用入口（若页面已自动登录请稍候自动同步）。`;
     }
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("创作者登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "xhs");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("创作者登录启动失败:" + e.message, "err");
+  }
 }
 
 // ─── 快手扫码登录 ───
@@ -4547,14 +4692,15 @@ async function startKsLogin() {
   const session = await preparePreLoginEnvironment({ platform: "kuaishou" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开快手窗口…";
+  openQrBoxFor("kuaishou", "正在打开快手窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/kuaishou/start", proxy, browserBackend), loginStartOptions(fingerprint));
     $("qrstatus").innerHTML = `${ic("i-eye")} <b>快手扫码窗口已打开</b>，登录二维码会自动弹出，请使用快手 App 扫码。<br>完成后这里会自动识别并刷新资料。`;
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("快手登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "kuaishou");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("快手登录启动失败:" + e.message, "err");
+  }
 }
 
 // ─── 快手创作者登录(发布用) ───
@@ -4562,14 +4708,15 @@ async function startKsCreatorLogin() {
   const session = await preparePreLoginEnvironment({ platform: "kuaishou" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开快手创作平台窗口…";
+  openQrBoxFor("kuaishou", "正在打开快手创作平台窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/kuaishou-creator/start", proxy, browserBackend), loginStartOptions(fingerprint));
     $("qrstatus").innerHTML = `${ic("i-eye")} <b>快手创作平台窗口已打开</b>。普通快手扫码登录已可同时用于发布；仅在创作平台仍提示登录时使用此备用入口。`;
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("创作者登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "kuaishou");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("创作者登录启动失败:" + e.message, "err");
+  }
 }
 
 // ─── 视频号扫码登录(读取/发布共用,微信扫码) ───
@@ -4577,14 +4724,15 @@ async function startChannelsLogin() {
   const session = await preparePreLoginEnvironment({ platform: "shipinhao" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开视频号助手窗口…";
+  openQrBoxFor("shipinhao", "正在打开视频号助手窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/shipinhao/start", proxy, browserBackend), loginStartOptions(fingerprint));
     $("qrstatus").innerHTML = `${ic("i-eye")} <b>视频号助手窗口已打开</b>，请使用微信扫码登录，读取和发布共用此登录态。<br>登录成功后请稍等片刻再关闭窗口。`;
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("视频号登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "shipinhao");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("视频号登录启动失败:" + e.message, "err");
+  }
 }
 
 // ─── TikTok Web 登录（读取、采集和写操作共用） ───
@@ -4592,14 +4740,15 @@ async function startTikTokLogin() {
   const session = await preparePreLoginEnvironment({ platform: "tiktok" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开 TikTok 窗口…";
+  openQrBoxFor("tiktok", "正在打开 TikTok 窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/tiktok/start", proxy, browserBackend), loginStartOptions(fingerprint));
     $("qrstatus").innerHTML = `${ic("i-eye")} <b>TikTok Web 窗口已打开</b>，请在该窗口完成登录。<br>登录成功后，此账号 Profile 会用于页面动态签名、批量采集、关注、私信和评论。`;
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("TikTok 登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "tiktok");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("TikTok 登录启动失败:" + e.message, "err");
+  }
 }
 
 // ─── 哔哩哔哩扫码登录（读取、创作中心与写操作共用） ───
@@ -4607,14 +4756,15 @@ async function startBilibiliLogin() {
   const session = await preparePreLoginEnvironment({ platform: "bilibili" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开哔哩哔哩窗口…";
+  openQrBoxFor("bilibili", "正在打开哔哩哔哩窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/bilibili/start", proxy, browserBackend), loginStartOptions(fingerprint));
     $("qrstatus").innerHTML = `${ic("i-eye")} <b>哔哩哔哩窗口已打开</b>，请使用哔哩哔哩 App 扫码完成登录。<br>登录成功后会自动同步创作中心会话，可用于采集、弹幕、互动与投稿。`;
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("哔哩哔哩登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "bilibili");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("哔哩哔哩登录启动失败:" + e.message, "err");
+  }
 }
 
 // ─── 海外小红书（Rednote）登录 ───
@@ -4622,28 +4772,30 @@ async function startRednoteLogin() {
   const session = await preparePreLoginEnvironment({ platform: "rednote" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开海外小红书（www.rednote.com）窗口…";
+  openQrBoxFor("rednote", "正在打开海外小红书（www.rednote.com）窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/rednote/start", proxy, browserBackend), loginStartOptions(fingerprint));
     $("qrstatus").innerHTML = `${ic("i-eye")} <b>海外小红书（www.rednote.com）窗口已打开</b>，请使用 Rednote / 小红书海外版扫码或网页登录。<br>会话严格隔离在 <code>.rednote.com</code> 域，绝不混用国内小红书 Cookie。`;
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("海外小红书登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "rednote");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("海外小红书登录启动失败:" + e.message, "err");
+  }
 }
 
 async function startRednoteCreatorLogin() {
   const session = await preparePreLoginEnvironment({ platform: "rednote" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开海外小红书创作服务平台（creator.rednote.com）窗口…";
+  openQrBoxFor("rednote", "正在打开海外小红书创作服务平台（creator.rednote.com）窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/rednote-creator/start", proxy, browserBackend), loginStartOptions(fingerprint));
     $("qrstatus").innerHTML = `${ic("i-eye")} <b>海外小红书创作平台（creator.rednote.com）窗口已打开</b>，请完成创作者扫码登录，用于图文/视频笔记发布与作品管理。`;
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("创作者登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "rednote");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("创作者登录启动失败:" + e.message, "err");
+  }
 }
 
 // ─── Instagram 独立浏览器登录（Mobile API 与 Web 端共用会话） ───
@@ -4651,14 +4803,15 @@ async function startInstagramLogin() {
   const session = await preparePreLoginEnvironment({ platform: "instagram" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开 Instagram 窗口…";
+  openQrBoxFor("instagram", "正在打开 Instagram 窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/instagram/start", proxy, browserBackend), loginStartOptions(fingerprint));
     $("qrstatus").innerHTML = `${ic("i-eye")} <b>Instagram 窗口已打开</b>，请在该窗口完成登录（含两步验证/TOTP）。<br>登录成功后会自动同步 <code>sessionid</code> 与令牌，支持采集、互动、私信与发布。`;
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("Instagram 登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "instagram");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("Instagram 登录启动失败:" + e.message, "err");
+  }
 }
 
 // ─── Twitter (X) 独立浏览器登录（Web 与 Syndication/REST 共用会话） ───
@@ -4666,14 +4819,15 @@ async function startTwitterLogin() {
   const session = await preparePreLoginEnvironment({ platform: "twitter" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开 X (Twitter) 登录窗口…";
+  openQrBoxFor("twitter", "正在打开 X (Twitter) 登录窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/twitter/start", proxy, browserBackend), loginStartOptions(fingerprint));
     $("qrstatus").innerHTML = `${ic("i-eye")} <b>X (Twitter) 窗口已打开</b>，请在该窗口完成账号登录（含两步验证/TOTP）。<br>登录成功后会自动同步 <code>auth_token</code> 与 <code>ct0</code>，支持采集、互动、私信与发推。`;
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("Twitter 登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "twitter");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("Twitter 登录启动失败:" + e.message, "err");
+  }
 }
 
 // ─── Facebook 独立浏览器登录（含个人号与公共主页 Profile+ 会话） ───
@@ -4681,14 +4835,15 @@ async function startFacebookLogin() {
   const session = await preparePreLoginEnvironment({ platform: "facebook" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开 Facebook 登录窗口…";
+  openQrBoxFor("facebook", "正在打开 Facebook 登录窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/facebook/start", proxy, browserBackend), loginStartOptions(fingerprint));
     $("qrstatus").innerHTML = `${ic("i-eye")} <b>Facebook 窗口已打开</b>，请在该窗口完成账号登录及安全验证/2FA。<br>登录成功后会自动同步 <code>c_user</code> 与 <code>xs</code>，支持采集、公共主页/群组发布、多表情互动与 Messenger 私信。`;
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("Facebook 登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "facebook");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("Facebook 登录启动失败:" + e.message, "err");
+  }
 }
 
 // ─── YouTube 独立浏览器登录（含 Google 账户与品牌频道会话） ───
@@ -4696,19 +4851,23 @@ async function startYouTubeLogin() {
   const session = await preparePreLoginEnvironment({ platform: "youtube" });
   if (!session) return;
   const { browserBackend, proxy, fingerprint } = session;
-  $("cookiebox").style.display = "none";
-  $("qrbox").style.display = "block";
-  $("qrstatus").textContent = "正在打开 YouTube / Google 登录窗口…";
+  openQrBoxFor("youtube", "正在打开 YouTube / Google 登录窗口…");
   try {
     const res = await api(loginStartUrl("/api/login/youtube/start", proxy, browserBackend), loginStartOptions(fingerprint));
     $("qrstatus").innerHTML = `${ic("i-eye")} <b>YouTube 窗口已打开</b>，请在该窗口完成 Google 账号登录及两步验证/通行密钥。<br>登录成功后会自动同步 <code>SAPISID</code> / <code>SID</code> 会话，支持频道采集、视频下载、Studio 上传发布、多频道切换与互动养号。`;
-    pollLogin(res.task_id);
-  } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("YouTube 登录启动失败:" + e.message, "err"); }
+    pollLogin(res.task_id, "youtube");
+  } catch (e) {
+    if ($("qrbox")) $("qrbox").dataset.active = "";
+    $("qrstatus").textContent = "启动失败: " + e.message; toast("YouTube 登录启动失败:" + e.message, "err");
+  }
 }
 
 // ─── Cookie 登录 ───
 function toggleCookie() {
-  $("qrbox").style.display = "none";
+  if ($("qrbox")) {
+    $("qrbox").dataset.active = "";
+    $("qrbox").style.display = "none";
+  }
   clearInterval(qrTimer);
   const b = $("cookiebox");
   b.style.display = b.style.display === "none" ? "block" : "none";
@@ -5280,8 +5439,30 @@ function waitForAccountPaint(isCurrent) {
     window.addEventListener("hashchange", finish); finish();
   });
 }
+let accountSyncTimer = null, lastAccountSync = 0;
+function scheduleAccountSync() {
+  if (document.hidden || accountSyncTimer) return;
+  accountSyncTimer = setTimeout(() => {
+    accountSyncTimer = null;
+    if (!document.hidden) refreshAccounts({ quiet: true });
+  }, 450);
+}
+window.addEventListener("creatorhub:sse:matrix.account_updated", scheduleAccountSync);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && CURRENT_TAB !== "accounts") scheduleAccountSync();
+});
+// 事件流重连后补读离线期间错过的状态；断网轮询快照无需每次都拉账号。
+window.addEventListener("creatorhub:progress:update", e => {
+  if (e.detail?.kind === "snapshot" && Date.now() - lastAccountSync > 30000) scheduleAccountSync();
+});
+function accountSignatures(rows) {
+  return new Map(rows.map(a => [a.id, JSON.stringify([
+    a.platform, a.status, a.login_revision, a.account_role, a.has_read_login, a.has_publish_session,
+    a.has_monitor_session, a.alias, a.nickname, a.group_name,
+  ])]));
+}
 async function refreshAccounts({ quiet = false } = {}) {
-  const isCurrent = beginViewRequest("accounts");
+  const isCurrent = beginViewRequest("accounts", () => GLOBAL_MODE);
   let allAccs, workbench = [];
   const scopePf = GLOBAL_MODE ? "" : PLATFORM;
   const reqOpts = quiet ? { quiet: true } : undefined;
@@ -5295,11 +5476,27 @@ async function refreshAccounts({ quiet = false } = {}) {
     if (isCurrent() && !$("acc-table").querySelector("[data-account-id]")) $("acc-table").querySelector("tbody").innerHTML = empty(3, "账号暂未加载", "i-info", "检查连接后，点击页面右上角刷新。");
     return;
   }
-  if (!isCurrent()) return;
+  if (!isCurrent() || !Array.isArray(allAccs)) return;
+  const previous = accountSignatures(ALL_ACCOUNTS);
+  const next = accountSignatures(allAccs);
+  const changed = [...new Set([...previous.keys(), ...next.keys()])].filter(id => previous.get(id) !== next.get(id));
+  const notify = lastAccountSync && changed.length;
+  lastAccountSync = Date.now();
+  ALL_ACCOUNTS = allAccs;
+  ACCOUNTS = ALL_ACCOUNTS.filter(a => a.platform === PLATFORM);
+  if (notify) {
+    window.dispatchEvent(new CustomEvent("creatorhub:accounts-changed", { detail: { ids: changed } }));
+    if (CURRENT_TAB === "queue") refreshTaskQueue();
+  }
+  // 弹层内也要立即移除失效账号；只更新选择器，不重置用户已填写的表单。
+  populateAccountSelect();
+  populateCollectionAccount();
+  populateWatchAccount();
+  populateDanmakuAccount();
+  populatePubAcc();
+  populateAcAccount();
   await waitForAccountPaint(isCurrent);
   if (!isCurrent()) return;
-  ALL_ACCOUNTS = Array.isArray(allAccs) ? allAccs : [];
-  ACCOUNTS = ALL_ACCOUNTS.filter(a => a.platform === PLATFORM);
   const accs = GLOBAL_MODE ? ALL_ACCOUNTS : ACCOUNTS;
   const accountWork = new Map((workbench || []).map(value => [Number(value.account_id), value]));
   $("stat-acc").textContent = accs.length;
@@ -5440,14 +5637,8 @@ async function refreshAccounts({ quiet = false } = {}) {
   }).join("") || empty(3, "还没有账号", "i-user", "用上方按钮扫码登录,或粘贴 Cookie 添加一个账号");
   globalThis.CreatorHubWorkbench?.accountsUpdated?.();
   if ($("tb-acc")) $("tb-acc").textContent = accs.length;
-  populateAccountSelect();
   if (typeof applyWatchForm === "function") applyWatchForm(false);
-  else populateWatchAccount();
-  populateCollectionAccount();
   if (["douyin", "bilibili"].includes(PLATFORM)) applyDanmakuForm(false);
-  else populateDanmakuAccount();
-  populatePubAcc();
-  populateAcAccount();
   populateHubAccounts();
   populateTikTokAccounts();
   populateYouTubeToolsAccounts();
@@ -5741,6 +5932,65 @@ async function runYouTubeInteract() {
   });
 }
 
+const _WATCHED_YT_TASKS = new Set();
+function _renderYouTubeWatchCompletion(res) {
+  const status = $("yt-watch-status");
+  const resultBox = $("yt-watch-result");
+  const st = res?.stats || {};
+  const pctText = st.view_percentage != null ? `${st.view_percentage}%` : "—";
+  const durText = st.video_duration ? `${st.video_duration}s` : "未知";
+  if (status) status.textContent = `观看完成：已看 ${st.view_time || 0} 秒（约 ${pctText}）`;
+  if (resultBox) {
+    resultBox.classList.remove("hidden");
+    resultBox.innerHTML =
+      `<div class="platform-callout" role="status"><svg aria-hidden="true"><use href="#i-check"/></svg>`
+      + `<div><b>真实观看完成 · ${esc(res?.video_id || "")}</b>`
+      + `<p>实际观看 <b>${esc(String(st.view_time || 0))} 秒</b>（完播占比 ${esc(pctText)} / 视频总长 ${esc(durText)}）`
+      + ` · 点赞：${st.liked ? "已赞" : "未执行"} · 订阅：${st.subscribed ? "已订阅" : "未执行"} · 评论：${st.commented ? "已发布" : "未执行"}</p></div></div>`;
+  }
+}
+window.addEventListener("creatorhub:progress:update", e => {
+  const task = e?.detail?.task;
+  if (!task || task.category !== "youtube_warmup") return;
+  const kind = task.extra?.kind;
+  if (["queued", "running"].includes(task.status)) {
+    if (kind === "yt_watch" && $("yt-watch-status")) {
+      $("yt-watch-status").textContent = task.phase_label || "正在后台隔离浏览器中真实播放视频…";
+    } else if (kind === "yt_warmup" && $("yt-warmup-status")) {
+      $("yt-warmup-status").textContent = task.phase_label || "正在后台执行关键词养号浏览…";
+    }
+    return;
+  }
+  if (!["completed", "failed", "canceled", "skipped"].includes(task.status)) return;
+  const wasWatched = _WATCHED_YT_TASKS.has(task.task_key);
+  if (wasWatched) _WATCHED_YT_TASKS.delete(task.task_key);
+  const res = task.extra?.result;
+  if (kind === "yt_watch") {
+    if (task.status === "completed") {
+      _renderYouTubeWatchCompletion(res);
+      if (wasWatched) toast("YouTube 视频观看完成", "ok", 6000);
+    } else if (task.status === "failed") {
+      if ($("yt-watch-status")) $("yt-watch-status").textContent = "观看失败：" + (task.error || "执行失败");
+      if (wasWatched) toast("YouTube 视频观看失败：" + (task.error || "执行失败"), "err", 7000);
+    }
+    refreshTaskQueueBadge({ quiet: true });
+  } else if (kind === "yt_warmup") {
+    if (task.status === "completed") {
+      const sum = res?.summary || {};
+      YT_WARMUP_ITEMS = Array.isArray(sum.videos) ? sum.videos : [];
+      renderYouTubeWarmupResults();
+      const likedN = sum.liked_count != null ? sum.liked_count : YT_WARMUP_ITEMS.filter(v => v.liked).length;
+      const watchedN = sum.watched_count != null ? sum.watched_count : YT_WARMUP_ITEMS.length;
+      if ($("yt-warmup-status")) $("yt-warmup-status").textContent = `养号完成：观看 ${watchedN} 条视频，随机点赞 ${likedN} 条`;
+      if (wasWatched) toast(`YouTube 养号完成（观看 ${watchedN} 条 / 点赞 ${likedN} 条）`, "ok", 6000);
+    } else if (task.status === "failed") {
+      if ($("yt-warmup-status")) $("yt-warmup-status").textContent = "养号失败：" + (task.error || "执行失败");
+      if (wasWatched) toast("YouTube 养号失败：" + (task.error || "执行失败"), "err", 7000);
+    }
+    refreshTaskQueueBadge({ quiet: true });
+  }
+});
+
 async function runYouTubeWatch() {
   const accountId = Number($("yt-watch-account")?.value || 0);
   const videoUrl = $("yt-watch-url")?.value.trim() || "";
@@ -5761,40 +6011,44 @@ async function runYouTubeWatch() {
 
   const status = $("yt-watch-status");
   const resultBox = $("yt-watch-result");
-  if (status) status.textContent = "正在隔离浏览器中真实播放视频，请勿提前关闭窗口…";
+  if (status) status.textContent = "正在启动后台真实观看任务…";
   if (resultBox) { resultBox.classList.add("hidden"); resultBox.innerHTML = ""; }
 
-  await withBusy(evtBtn(), "观看中", async () => {
-    try {
-      const res = await api("/api/youtube/watch", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          account_id: accountId, video_url: videoUrl,
-          duration_seconds: durationSeconds, use_percentage: usePercentage,
-          percentage, percentage_limit: percentageLimit,
-          like_video: likeVideo, subscribe_channel: subscribeChannel,
-          comment_text: commentText, skip_ads: skipAds, channel_name: channelName,
-        }),
-      });
-      const st = res.stats || {};
-      const pctText = st.view_percentage != null ? `${st.view_percentage}%` : "—";
-      const durText = st.video_duration ? `${st.video_duration}s` : "未知";
-      if (status) status.textContent = `观看完成：已看 ${st.view_time || 0} 秒（约 ${pctText}）`;
-      if (resultBox) {
-        resultBox.classList.remove("hidden");
-        resultBox.innerHTML =
-          `<div class="platform-callout" role="status"><svg aria-hidden="true"><use href="#i-check"/></svg>`
-          + `<div><b>真实观看完成 · ${esc(res.video_id || "")}</b>`
-          + `<p>实际观看 <b>${esc(String(st.view_time || 0))} 秒</b>（完播占比 ${esc(pctText)} / 视频总长 ${esc(durText)}）`
-          + ` · 点赞：${st.liked ? "已赞" : "未执行"} · 订阅：${st.subscribed ? "已订阅" : "未执行"} · 评论：${st.commented ? "已发布" : "未执行"}</p></div></div>`;
-      }
-      toast("YouTube 视频观看完成", "ok", 6000);
-      refreshTaskQueueBadge();
-    } catch (e) {
-      if (status) status.textContent = "观看失败：" + e.message;
-      toast("YouTube 视频观看失败：" + e.message, "err", 7000);
+  const restore = btnLoading(evtBtn(), "启动中");
+  try {
+    const res = await api("/api/youtube/watch?async_mode=true", {
+      method: "POST",
+      quiet: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        account_id: accountId, video_url: videoUrl,
+        duration_seconds: durationSeconds, use_percentage: usePercentage,
+        percentage, percentage_limit: percentageLimit,
+        like_video: likeVideo, subscribe_channel: subscribeChannel,
+        comment_text: commentText, skip_ads: skipAds, channel_name: channelName,
+      }),
+    });
+    if (res && res.async && res.queued) {
+      if (res.task_key) _WATCHED_YT_TASKS.add(res.task_key);
+      if (status) status.textContent = "已在后台隔离浏览器中开始真实播放视频，可切往其他页面，在顶栏「活动中心」查看实时进度…";
+      toast(
+        res.already_running
+          ? "该账号正在后台执行 YouTube 真实观看，可在顶栏「活动中心」查看进度"
+          : "已启动后台 YouTube 真实观看，可在顶栏「活动中心」查看实时进度",
+        "info",
+        4500,
+      );
+      return;
     }
-  });
+    _renderYouTubeWatchCompletion(res);
+    toast("YouTube 视频观看完成", "ok", 6000);
+    refreshTaskQueueBadge({ quiet: true });
+  } catch (e) {
+    if (status) status.textContent = "观看失败：" + e.message;
+    toast("YouTube 视频观看失败：" + e.message, "err", 7000);
+  } finally {
+    restore();
+  }
 }
 
 function renderYouTubeWarmupResults() {
@@ -5825,29 +6079,44 @@ async function runYouTubeWarmup() {
   if (!valid) return;
 
   const status = $("yt-warmup-status");
-  if (status) status.textContent = `正在搜索「${keyword}」并模拟浏览观看（共 ${maxVideos} 条）…`;
+  if (status) status.textContent = `正在启动后台养号浏览任务（搜索「${keyword}」，共 ${maxVideos} 条）…`;
 
-  await withBusy(evtBtn(), "养号中", async () => {
-    try {
-      const res = await api("/api/youtube/warmup", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          account_id: accountId, keyword,
-          max_videos: maxVideos, watch_seconds: watchSeconds, like_probability: likeProbability,
-        }),
-      });
-      const sum = res.summary || {};
-      YT_WARMUP_ITEMS = Array.isArray(sum.videos) ? sum.videos : [];
-      renderYouTubeWarmupResults();
-      const likedN = sum.liked_count != null ? sum.liked_count : YT_WARMUP_ITEMS.filter(v => v.liked).length;
-      if (status) status.textContent = `养号完成：观看 ${sum.watched_count || YT_WARMUP_ITEMS.length} 条视频，随机点赞 ${likedN} 条`;
-      toast(`YouTube 养号完成（观看 ${sum.watched_count || YT_WARMUP_ITEMS.length} 条 / 点赞 ${likedN} 条）`, "ok", 6000);
-      refreshTaskQueueBadge();
-    } catch (e) {
-      if (status) status.textContent = "养号失败：" + e.message;
-      toast("YouTube 养号失败：" + e.message, "err", 7000);
+  const restore = btnLoading(evtBtn(), "启动中");
+  try {
+    const res = await api("/api/youtube/warmup?async_mode=true", {
+      method: "POST",
+      quiet: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        account_id: accountId, keyword,
+        max_videos: maxVideos, watch_seconds: watchSeconds, like_probability: likeProbability,
+      }),
+    });
+    if (res && res.async && res.queued) {
+      if (res.task_key) _WATCHED_YT_TASKS.add(res.task_key);
+      if (status) status.textContent = `已在后台搜索「${keyword}」并模拟浏览观看（共 ${maxVideos} 条），可切往其他页面，在顶栏「活动中心」查看进度…`;
+      toast(
+        res.already_running
+          ? "该账号正在后台执行 YouTube 养号浏览，可在顶栏「活动中心」查看进度"
+          : "已启动后台 YouTube 养号浏览，可在顶栏「活动中心」查看实时进度",
+        "info",
+        4500,
+      );
+      return;
     }
-  });
+    const sum = res.summary || {};
+    YT_WARMUP_ITEMS = Array.isArray(sum.videos) ? sum.videos : [];
+    renderYouTubeWarmupResults();
+    const likedN = sum.liked_count != null ? sum.liked_count : YT_WARMUP_ITEMS.filter(v => v.liked).length;
+    if (status) status.textContent = `养号完成：观看 ${sum.watched_count || YT_WARMUP_ITEMS.length} 条视频，随机点赞 ${likedN} 条`;
+    toast(`YouTube 养号完成（观看 ${sum.watched_count || YT_WARMUP_ITEMS.length} 条 / 点赞 ${likedN} 条）`, "ok", 6000);
+    refreshTaskQueueBadge({ quiet: true });
+  } catch (e) {
+    if (status) status.textContent = "养号失败：" + e.message;
+    toast("YouTube 养号失败：" + e.message, "err", 7000);
+  } finally {
+    restore();
+  }
 }
 
 function renderYouTubeSearchResults() {
@@ -5993,16 +6262,45 @@ function renderYouTubeManagedChannels() {
   if (!body) return;
   body.innerHTML = YT_MANAGED_CHANNELS.map((ch, idx) => {
     const name = String(ch.name || ch.title || "");
-    const handle = String(ch.handle || ch.channel_id || "");
+    const isBrand = typeof ch.is_brand === "boolean" ? ch.is_brand : Boolean(ch.page_id);
+    const handle = String(ch.handle || ch.channel_id || (ch.page_id ? `Page ${String(ch.page_id).slice(-6)}` : ""));
     const av = ch.avatar
       ? `<img class="avatar" src="${esc(safeMediaUrl(ch.avatar))}" alt="" referrerpolicy="no-referrer">`
       : `<span class="wb-avatar-fallback" aria-hidden="true">${esc((name || "C").slice(0, 1))}</span>`;
     return `<tr><td><div class="user-cell">${av}<div><b>${esc(name || "未命名频道")}</b></div></div></td>`
       + `<td><code>${esc(handle || "—")}</code></td>`
       + `<td>${esc(ch.subscribers_text || (ch.subscribers_count ? fmtNum(ch.subscribers_count) : "—"))}</td>`
-      + `<td><span class="pill ${ch.is_selected ? "ok" : ""}">${ch.is_selected ? "当前默认" : "可切换"}</span></td>`
-      + `<td class="acttd"><button class="ghost sm" onclick="applyYouTubeBrandChannel(${idx})">设为操作频道</button></td></tr>`;
+      + `<td><span class="pill ${ch.is_selected ? "ok" : ""}">${ch.is_selected ? "当前默认" : "可切换"}</span> <span class="pill bare">${isBrand ? "品牌频道" : "个人频道"}</span></td>`
+      + `<td class="acttd"><button class="ghost sm" onclick="applyYouTubeBrandChannel(${idx})">设为操作频道</button>`
+      + ` <button class="ghost sm" onclick="switchYouTubeAccountChannel(${idx})">${ch.is_selected ? "同步资料" : "切换为活动频道"}</button></td></tr>`;
   }).join("") || empty(5, "尚未同步多频道列表", "i-user", "点击「同步账号下多频道」读取该 Google 账号下全部个人与品牌频道");
+}
+
+async function switchYouTubeAccountChannel(index) {
+  const ch = YT_MANAGED_CHANNELS[index];
+  const accountId = Number($("yt-search-account")?.value || $("yt-act-account")?.value || 0);
+  if (!ch || !accountId) { toast("请先选择可用的 YouTube 账号", "err"); return; }
+  await withBusy(evtBtn(), "切换中", async () => {
+    try {
+      const res = await api("/api/youtube/channels/switch", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          account_id: accountId,
+          channel_name: ch.name || ch.title || "",
+          handle: ch.handle || "",
+          page_id: ch.page_id || "",
+          is_brand: typeof ch.is_brand === "boolean" ? ch.is_brand : Boolean(ch.page_id),
+        }),
+      });
+      toast(`已切换至「${res.nickname || ch.name || ch.handle}」并刷新资料`, "ok", 5000);
+      YT_MANAGED_CHANNELS = YT_MANAGED_CHANNELS.map((item, i) => ({ ...item, is_selected: i === index }));
+      renderYouTubeManagedChannels();
+      refreshAccounts({ quiet: true });
+      window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+    } catch (e) {
+      toast("切换频道失败：" + e.message, "err", 6500);
+    }
+  });
 }
 
 function applyYouTubeBrandChannel(index) {
@@ -6323,9 +6621,11 @@ function riskAccountWait(account, now = Date.now()) {
       until: null, waiting: false, manual: false, title: "执行一次受风控闸门约束的轻量账号探测" };
 }
 
-function renderRiskAccounts() {
+let RISK_ACCOUNT_PAGE = 1, RISK_ACCOUNT_PAGE_SIZE = 10;
+function renderRiskAccounts(resetPage = false) {
   const tbody = $("risk-account-table");
   if (!tbody) return;
+  if (resetPage) RISK_ACCOUNT_PAGE = 1;
   const query = ($("risk-account-search")?.value || "").trim().toLowerCase();
   const status = $("risk-status-filter")?.value || "";
   const rows = RISK_ACCOUNTS.filter(account => {
@@ -6334,8 +6634,12 @@ function renderRiskAccounts() {
     return [account.nickname, account.reason, account.proxy, account.status_label]
       .some(value => String(value || "").toLowerCase().includes(query));
   });
+  const pages = Math.max(1, Math.ceil(rows.length / RISK_ACCOUNT_PAGE_SIZE));
+  if (RISK_ACCOUNT_PAGE > pages) RISK_ACCOUNT_PAGE = pages;
+  const start = (RISK_ACCOUNT_PAGE - 1) * RISK_ACCOUNT_PAGE_SIZE;
+  const pageRows = rows.slice(start, start + RISK_ACCOUNT_PAGE_SIZE);
   if ($("risk-filter-count")) $("risk-filter-count").textContent = `显示 ${rows.length} / ${RISK_ACCOUNTS.length}`;
-  tbody.innerHTML = rows.map(account => {
+  tbody.innerHTML = pageRows.map(account => {
     const progress = account.risk_level > 0
       ? Math.min(100, Math.round((account.recovery_successes || 0) * 100 / Math.max(1, account.recovery_target || 1)))
       : 100;
@@ -6344,10 +6648,13 @@ function renderRiskAccounts() {
       ? `<b>${esc(wait.label)} · ${esc(riskRemaining(wait.until))}</b><small>最早 ${esc(riskTime(wait.until))}</small>`
       : `<span class="mut">${esc(wait.label)}</span>${wait.manual ? "<small>浏览器处理后人工解除</small>" : ""}`;
     const queue = account.queued_tasks || { total: 0 };
-    const reason = account.reason || "未检测到风险信号";
+    const reason = cleanLogText(account.reason || "未检测到风险信号");
     const actualAccountId = account.platform_account_id
       ? `${account.platform_account_id_label || "账号 ID"} ${account.platform_account_id}`
       : "尚未获取平台账号 ID";
+    const liveProbe = window.CreatorHubProgress?.getTask?.("risk_probe:" + account.account_id);
+    const probeRunning = _WATCHED_RISK_PROBES.has("risk_probe:" + account.account_id)
+      || Boolean(liveProbe && ["queued", "running"].includes(liveProbe.status));
     return `<tr>
       <td><div class="risk-account"><b>${esc(account.nickname || "未命名账号")}</b><small title="${esc(actualAccountId)}">${esc(riskPlatformLabel(account.platform))} · ${esc(actualAccountId)}</small></div></td>
       <td><div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap"><span class="risk-status ${esc(account.status_tone)}">${esc(account.status_label)}</span><span class="pill bare num">L${Number(account.risk_level) || 0}</span></div></td>
@@ -6356,13 +6663,28 @@ function renderRiskAccounts() {
       <td><b class="num">${account.blocked_tasks || 0} / ${queue.total || 0}</b><div class="mut" style="font-size:11px" title="${esc(account.latest_block_reason || "")}">受阻 / 待执行${account.task_next_allowed_at ? ` · ${esc(riskRemaining(account.task_next_allowed_at))}` : ""}</div></td>
       <td><div class="risk-account"><span>${account.proxy ? `<code>${esc(account.proxy)}</code>` : '<span style="color:var(--warn)">⚠️ 本机直连</span>'}</span><small>${esc(account.proxy_status || "unknown")} · ${esc(account.network_key || "—")}</small>${account.proxy_warning ? `<small style="color:var(--warn)" title="${esc(account.proxy_warning)}">⚠️ ${esc(account.proxy_warning)}</small>` : ""}</div></td>
       <td class="acttd">
-        <button class="ghost sm" onclick="probeRiskAccount(${account.account_id})" ${wait.waiting ? "disabled" : ""} title="${esc(wait.title)}">${wait.manual ? "待验证" : wait.waiting ? "等待探测" : "探测"}</button>
+        <button class="ghost sm" onclick="probeRiskAccount(${account.account_id})" ${(wait.waiting || probeRunning) ? "disabled" : ""} title="${esc(probeRunning ? "正在后台执行轻量风控探测…" : wait.title)}">${probeRunning ? '<span class="spin"></span>后台探测中' : (wait.manual ? "待验证" : wait.waiting ? "等待探测" : "探测")}</button>
         <button class="ghost sm" onclick="showRiskEvents(${account.account_id})">记录</button>
-        <button class="ghost sm" onclick="openAccountBrowser(${account.account_id})">浏览器</button>
+        ${(wait.manual || account.verification_url)
+          ? `<button class="ghost sm" onclick="openRiskVerificationBrowser(${account.account_id})" title="${esc(account.verification_url ? "直接打开触发风控的验证页面，完成安全验证并关窗后再点「解除」" : "打开该账号浏览器处理平台安全验证")}">去验证</button>`
+          : `<button class="ghost sm" onclick="openAccountBrowser(${account.account_id})">浏览器</button>`}
         ${account.status !== "normal" ? `<button class="ghost sm danger" onclick="clearRiskAccount(${account.account_id})">解除</button>` : ""}
       </td>
     </tr>`;
   }).join("") || empty(7, "没有匹配的账号状态", "i-shield", "调整筛选条件或先添加平台账号");
+  if (typeof renderRichPager === "function") {
+    renderRichPager($("risk-account-pager"), {
+      page: RISK_ACCOUNT_PAGE,
+      pages,
+      total: rows.length,
+      pageSize: RISK_ACCOUNT_PAGE_SIZE,
+      pageSizes: [10, 20, 50],
+      unitLabel: "个账号",
+      ariaLabel: "账号风险状态分页导航",
+      onPage: p => { RISK_ACCOUNT_PAGE = p; renderRiskAccounts(); },
+      onPageSize: sz => { RISK_ACCOUNT_PAGE_SIZE = sz; RISK_ACCOUNT_PAGE = 1; renderRiskAccounts(); },
+    });
+  }
 }
 
 function _riskValNum(id, fallback = 0) {
@@ -6842,27 +7164,79 @@ async function saveRiskConfig() {
   finally { INFLIGHT--; restore(); _barSync(); }
 }
 
+const _WATCHED_RISK_PROBES = new Set();
+window.addEventListener("creatorhub:progress:update", e => {
+  const task = e?.detail?.task;
+  if (!task || task.category !== "account_probe" || task.extra?.kind !== "risk_probe") return;
+  if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "risk-control" && RISK_ACCOUNTS.length) {
+    renderRiskAccounts();
+  }
+  if (!["completed", "failed", "canceled", "skipped"].includes(task.status)) return;
+  if (_WATCHED_RISK_PROBES.has(task.task_key)) {
+    _WATCHED_RISK_PROBES.delete(task.task_key);
+    const payload = task.extra?.result;
+    const resInner = payload?.result || {};
+    if (task.status === "failed") {
+      toast("探测失败：" + (task.error || "未知错误"), "err", 7000);
+    } else if (task.status === "skipped" || resInner.skipped) {
+      toast("当前尚未放行探测：" + (resInner.reason || task.error || "仍处于冷却期"), "info", 7000);
+    } else {
+      const woken = Number(payload?.woken_tasks || 0);
+      toast(`轻量探测成功，恢复进度已更新${woken ? `，已唤醒 ${woken} 条任务` : ""}`, "ok");
+    }
+  }
+  if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "risk-control") {
+    refreshRiskCenter();
+  }
+});
+
 async function probeRiskAccount(accountId) {
   const button = evtBtn();
-  await withBusy(button, "探测中", async () => {
-    try {
-      const response = await api(`/api/risk-control/accounts/${accountId}/probe`, { method: "POST" });
-      const result = response.result || {};
-      if (result.skipped) toast("当前尚未放行探测：" + (result.reason || "仍处于冷却期"), "info", 7000);
-      else toast(`轻量探测成功，恢复进度已更新${response.woken_tasks ? `，已唤醒 ${response.woken_tasks} 条任务` : ""}`, "ok");
-    } catch (e) { toast("探测失败：" + e.message, "err", 7000); }
+  const restore = btnLoading(button, "提交中");
+  try {
+    const response = await api(`/api/risk-control/accounts/${accountId}/probe?async_mode=true`, { method: "POST", quiet: true });
+    if (response && response.async && response.queued) {
+      if (response.task_key) _WATCHED_RISK_PROBES.add(response.task_key);
+      renderRiskAccounts();
+      toast(
+        response.already_running
+          ? "该账号正在后台执行风控探测，可在顶栏「活动中心」查看进度"
+          : "已开始后台风控恢复探测，可在顶栏「活动中心」查看实时进度",
+        "info",
+        4200,
+      );
+      return;
+    }
+    const result = response.result || {};
+    if (result.skipped) toast("当前尚未放行探测：" + (result.reason || "仍处于冷却期"), "info", 7000);
+    else toast(`轻量探测成功，恢复进度已更新${response.woken_tasks ? `，已唤醒 ${response.woken_tasks} 条任务` : ""}`, "ok");
     await refreshRiskCenter();
-  });
+  } catch (e) {
+    toast("探测失败：" + e.message, "err", 7000);
+    await refreshRiskCenter();
+  } finally {
+    restore();
+  }
+}
+
+async function openRiskVerificationBrowser(accountId) {
+  const account = RISK_ACCOUNTS.find(item => item.account_id === accountId);
+  const url = String(account?.verification_url || "").trim();
+  await openAccountBrowser(accountId, url);
 }
 
 async function clearRiskAccount(accountId) {
-  const nickname = RISK_ACCOUNTS.find(account => account.account_id === accountId)?.nickname
-    || ACCOUNTS.find(account => account.id === accountId)?.nickname
+  const account = RISK_ACCOUNTS.find(item => item.account_id === accountId);
+  const nickname = account?.nickname
+    || ACCOUNTS.find(item => item.id === accountId)?.nickname
     || `账号 ${accountId}`;
+  const verifyTip = account?.verification_url
+    ? "若尚未完成页面验证，请先点操作栏「去验证」在对应风控页完成验证并关窗。"
+    : "";
   const reason = await uiPrompt({
     title: "填写解除原因",
-    hint: `请说明已对「${nickname}」完成的人工检查。该内容会进入审计记录。`,
-    placeholder: "例如：已完成验证码并确认代理出口正常", multiline: true, rows: 4,
+    hint: `请说明已对「${nickname}」完成的人工检查。${verifyTip}该内容会进入审计记录。`,
+    placeholder: "例如：已在验证页完成滑块验证并确认代理出口正常", multiline: true, rows: 4,
   });
   if (reason === null) return;
   if (reason.trim().length < 3) { toast("请填写至少 3 个字符的解除原因", "err"); return; }
@@ -6942,8 +7316,10 @@ async function openAccountBrowser(id, url = "") {
       if (result.logged_out) {
         toast("该账号登录态已失效，请关闭当前窗口后点「重新登录」完成扫码。" + checkHint, "err", 8000);
         refreshAccounts();
+      } else if (result.opened_verification_url) {
+        toast("已直接打开触发风控的验证页面；请在窗口内完成安全验证并关闭浏览器（关窗即同步 Cookie），再返回「风控中心」点「解除」。" + checkHint, "info", 9000);
       } else if (result.login_state === "verification") {
-        toast("浏览器已打开；小红书要求安全验证，请在窗口中按提示完成。" + checkHint, "info", 8000);
+        toast("浏览器已打开；平台要求安全验证，请在窗口中按提示完成后关闭窗口。" + checkHint, "info", 8000);
       } else if (result.login_state === "unconfirmed") {
         toast("浏览器已打开；页面尚未返回登录校验结果，不会因此把账号标记为登录失败。" + checkHint, "info", 7000);
       } else {
@@ -7246,9 +7622,42 @@ async function deleteRednoteWork(workId) {
   } catch (e) { toast("删除失败:" + e.message, "err"); }
 }
 const _WATCHED_WORKS_SYNCS = new Set();
+const _WATCHED_WORK_COMMENT_SYNCS = new Set();
+function _syncWorkCommentsModalBtn() {
+  const modal = $("wcmodal");
+  if (!modal || modal.style.display === "none" || !WC_WORK) return;
+  const btn = modal.querySelector('button[onclick*="syncWorkComments"]');
+  if (!btn) return;
+  const key = "work_comments_sync:" + WC_WORK.id;
+  const live = window.CreatorHubProgress?.getTask?.(key);
+  const running = _WATCHED_WORK_COMMENT_SYNCS.has(key) || Boolean(live && ["queued", "running"].includes(live.status));
+  btn.disabled = running;
+  btn.innerHTML = running ? `<span class="spin"></span>后台抓取中` : `${ic("i-refresh")}抓取最新评论`;
+}
 window.addEventListener("creatorhub:progress:update", e => {
   const task = e?.detail?.task;
   if (!task || task.category !== "works_sync") return;
+  if (task.extra?.kind === "work_comments") {
+    _syncWorkCommentsModalBtn();
+    if (!["completed", "failed", "canceled", "skipped"].includes(task.status)) return;
+    const wasWatched = _WATCHED_WORK_COMMENT_SYNCS.has(task.task_key);
+    if (wasWatched) {
+      _WATCHED_WORK_COMMENT_SYNCS.delete(task.task_key);
+      const r = task.extra?.result;
+      if (task.status === "failed") {
+        toast("抓取失败:" + (task.error || task.phase_label || "未知错误"), "err", 7000);
+      } else if (task.status === "skipped" || (r && r.skipped)) {
+        toast(`抓取暂缓:${r?.reason || task.error || "操作间隔尚未结束"}`, "info", 5000);
+      } else if (r) {
+        toast(`抓到 ${Number(r.fetched) || 0} 条,新增 ${Number(r.added) || 0}${transportSourceSuffix(r.source)}`, "ok");
+      }
+    }
+    _syncWorkCommentsModalBtn();
+    if (WC_WORK && Number(WC_WORK.id) === Number(task.extra?.work_id) && task.status === "completed") {
+      loadWorkComments(1);
+    }
+    return;
+  }
   if (!_WATCHED_WORKS_SYNCS.has(task.task_key)) return;
   if (!["completed", "failed", "canceled", "skipped"].includes(task.status)) return;
   _WATCHED_WORKS_SYNCS.delete(task.task_key);
@@ -7263,28 +7672,30 @@ window.addEventListener("creatorhub:progress:update", e => {
   }
   refreshMyWorks();
   refreshHubSummary();
-  if (typeof refreshAccounts === "function") refreshAccounts();
+  if (typeof refreshAccounts === "function") refreshAccounts({ quiet: true });
   window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
 });
 async function syncMyWorks() {
   if (!HUB_ACC) { toast("请先选择账号", "err"); return; }
-  await withBusy(evtBtn(), "发起中", async () => {
-    try {
-      const r = await api("/api/accounts/" + HUB_ACC + "/works/sync?async_mode=true", { method: "POST" });
-      if (r.async && r.queued) {
-        if (r.task_key) _WATCHED_WORKS_SYNCS.add(r.task_key);
-        toast("已开始后台同步本账号作品，可在右上角「活动中心」查看进度", "info", 4500);
-        return;
-      }
-      if (r.skipped) { toast(`同步暂缓:${r.reason || "操作间隔尚未结束"}`, "info", 5000); return; }
-      toast(`同步完成:抓到 ${Number(r.fetched) || 0} 条,新增 ${Number(r.added) || 0}${transportSourceSuffix(r.source)}`, "ok");
-      refreshMyWorks();
-      refreshHubSummary();
-      if (typeof refreshAccounts === "function") refreshAccounts();
-      window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+  const restore = btnLoading(evtBtn(), "提交中");
+  try {
+    const r = await api("/api/accounts/" + HUB_ACC + "/works/sync?async_mode=true", { method: "POST", quiet: true });
+    if (r.async && r.queued) {
+      if (r.task_key) _WATCHED_WORKS_SYNCS.add(r.task_key);
+      toast("已开始后台同步本账号作品，可在右上角「活动中心」查看进度", "info", 4500);
+      return;
     }
-    catch (e) { toast("同步失败:" + e.message, "err"); }
-  });
+    if (r.skipped) { toast(`同步暂缓:${r.reason || "操作间隔尚未结束"}`, "info", 5000); return; }
+    toast(`同步完成:抓到 ${Number(r.fetched) || 0} 条,新增 ${Number(r.added) || 0}${transportSourceSuffix(r.source)}`, "ok");
+    refreshMyWorks();
+    refreshHubSummary();
+    if (typeof refreshAccounts === "function") refreshAccounts({ quiet: true });
+    window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+  } catch (e) {
+    toast("同步失败:" + e.message, "err");
+  } finally {
+    restore();
+  }
 }
 
 // ── 作品评论(弹窗:抖音直连分页 / 小红书客户端 / 快手拦截,落库后展示)──
@@ -7309,6 +7720,7 @@ async function openWorkComments(workId, platform, title) {
   if ($("wc-pager")) { $("wc-pager").hidden = true; $("wc-pager").innerHTML = ""; }
   $("wcmodal").style.display = "flex";
   modalOpened($("wcmodal"));
+  _syncWorkCommentsModalBtn();
   setTimeout(() => $("wcmodal").querySelector(".pv-close")?.focus(), 0);
   await loadWorkComments(1);
 }
@@ -7395,15 +7807,33 @@ function cmtRow(c, platform = "") {
 }
 async function syncWorkComments() {
   if (!WC_WORK) return;
-  await withBusy(evtBtn(), "抓取中", async () => {
-    try {
-      const r = await api("/api/account-works/" + WC_WORK.id + "/comments/sync", { method: "POST" });
-      if (r.skipped) { toast(`抓取暂缓:${r.reason || "操作间隔尚未结束"}`, "info", 5000); return; }
-      toast(`抓到 ${Number(r.fetched) || 0} 条,新增 ${Number(r.added) || 0}${transportSourceSuffix(r.source)}`, "ok");
+  const workId = WC_WORK.id;
+  const btn = evtBtn();
+  const restore = btnLoading(btn, "提交中");
+  try {
+    const r = await api("/api/account-works/" + workId + "/comments/sync?async_mode=true", { method: "POST", quiet: true });
+    if (r && r.async && r.queued) {
+      if (r.task_key) _WATCHED_WORK_COMMENT_SYNCS.add(r.task_key);
+      restore();
+      _syncWorkCommentsModalBtn();
+      toast(
+        r.already_running
+          ? "该作品评论正在后台抓取中，可在顶栏「活动中心」查看进度"
+          : "已开始后台抓取该作品评论，可在顶栏「活动中心」查看实时进度",
+        "info",
+        4200,
+      );
+      return;
     }
-    catch (e) { toast("抓取失败:" + e.message, "err"); }
-  });
-  await loadWorkComments(1);
+    if (r.skipped) { toast(`抓取暂缓:${r.reason || "操作间隔尚未结束"}`, "info", 5000); return; }
+    toast(`抓到 ${Number(r.fetched) || 0} 条,新增 ${Number(r.added) || 0}${transportSourceSuffix(r.source)}`, "ok");
+    if (WC_WORK && WC_WORK.id === workId) await loadWorkComments(1);
+  } catch (e) {
+    toast("抓取失败:" + e.message, "err");
+  } finally {
+    restore();
+    _syncWorkCommentsModalBtn();
+  }
 }
 
 // ── 关注 / 粉丝 ──
@@ -7677,8 +8107,11 @@ function syncDmPlatformUI() {
     hint.innerHTML = `<span class="ic-text"><svg aria-hidden="true"><use href="#i-msg"/></svg><b>网页私信</b></span>：${esc(text)}`;
   }
   if (syncBtn) {
-    syncBtn.disabled = !!unsupported;
-    syncBtn.title = unsupported || "同步当前账号的私信会话";
+    const liveDm = HUB_ACC ? window.CreatorHubProgress?.getTask?.("dm_sync:" + HUB_ACC) : null;
+    const dmSyncing = Boolean(HUB_ACC && (_WATCHED_DM_SYNCS.has("dm_sync:" + HUB_ACC) || (liveDm && ["queued", "running"].includes(liveDm.status))));
+    syncBtn.disabled = !!unsupported || dmSyncing;
+    syncBtn.title = unsupported || (dmSyncing ? "正在后台同步当前账号私信…" : "同步当前账号的私信会话");
+    syncBtn.innerHTML = dmSyncing ? `<span class="spin"></span>后台同步中` : `${ic("i-refresh")}同步私信`;
   }
 }
 
@@ -7711,21 +8144,64 @@ function convRow(c) {
     ${c.unread_count ? `<span class="unread">${c.unread_count}</span>` : ""}
   </div>`;
 }
+const _WATCHED_DM_SYNCS = new Set();
+window.addEventListener("creatorhub:progress:update", e => {
+  const task = e?.detail?.task;
+  if (!task || task.category !== "dm_sync") return;
+  if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "hub") {
+    syncDmPlatformUI();
+  }
+  if (!["completed", "failed", "canceled", "skipped"].includes(task.status)) return;
+  if (_WATCHED_DM_SYNCS.has(task.task_key)) {
+    _WATCHED_DM_SYNCS.delete(task.task_key);
+    const r = task.extra?.result;
+    if (task.status === "failed") {
+      toast("私信同步失败:" + (task.error || "未知错误"), "err", 7000);
+    } else if (task.status === "skipped" || r?.skipped) {
+      if (r?.cached) toast(`检查间隔保护中，已展示 ${r.fetched} 个现有会话`, "ok");
+      else toast(`检查间隔保护中：${r?.reason || task.error || "请稍后再试"}`, "info");
+    } else if (r) {
+      toast(`同步完成：${r.fetched} 个会话，新增消息 ${r.added}`, "ok");
+    }
+  }
+  if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "hub" && String(HUB_ACC) === String(task.account_id)) {
+    syncDmPlatformUI();
+    refreshDmConvs();
+    refreshDmAutomation();
+  }
+});
 async function syncDm() {
   if (!HUB_ACC) { toast("请先选择账号", "err"); return; }
   const unsupported = dmUnsupportedReason(PLATFORM);
   if (unsupported) { toast(unsupported, "info", 6000); return; }
-  await withBusy(evtBtn(), "同步中", async () => {
-    try {
-      const r = await api("/api/accounts/" + HUB_ACC + "/dm/sync", { method: "POST" });
-      if (r.skipped && r.cached) toast(`检查间隔保护中，已展示 ${r.fetched} 个现有会话`, "ok");
-      else if (r.skipped) toast(`检查间隔保护中，请稍后再试`, "ok");
-      else toast(`同步完成：${r.fetched} 个会话，新增消息 ${r.added}`, "ok");
+  const btn = evtBtn() || $("dm-sync-btn");
+  const restore = btnLoading(btn, "提交中");
+  try {
+    const r = await api("/api/accounts/" + HUB_ACC + "/dm/sync?async_mode=true", { method: "POST", quiet: true });
+    if (r && r.async && r.queued) {
+      if (r.task_key) _WATCHED_DM_SYNCS.add(r.task_key);
+      restore();
+      syncDmPlatformUI();
+      toast(
+        r.already_running
+          ? "该账号私信正在后台同步中，可在顶栏「活动中心」查看进度"
+          : "已开始后台同步私信，可在顶栏「活动中心」查看进度",
+        "info",
+        4200,
+      );
+      return;
     }
-    catch (e) { toast("同步失败:" + e.message, "err"); }
-  });
-  refreshDmConvs();
-  refreshDmAutomation();
+    if (r.skipped && r.cached) toast(`检查间隔保护中，已展示 ${r.fetched} 个现有会话`, "ok");
+    else if (r.skipped) toast(`检查间隔保护中，请稍后再试`, "ok");
+    else toast(`同步完成：${r.fetched} 个会话，新增消息 ${r.added}`, "ok");
+    refreshDmConvs();
+    refreshDmAutomation();
+  } catch (e) {
+    toast("同步失败:" + e.message, "err");
+  } finally {
+    restore();
+    syncDmPlatformUI();
+  }
 }
 async function openDmConv(convId) {
   DM_CONV = convId;
@@ -7973,51 +8449,56 @@ function accOptions(list, ph, opts = {}) {
   return `<option value="">${ph}</option>` +
     ordered.map(a => `<option value="${a.id}">${esc(a.nickname)}${a.has_creator ? " · 创作号" : ""}${_accountRoleTag(a, !!opts.preferCrawler)}${a.status === "invalid" ? "（登录失效）" : ""}</option>`).join("");
 }
+// 首次进入平台才默认选第一个账号。后台同步时保留选择；原账号失效则留空，避免悄悄换号。
+function syncAccountOptions(sel, list, placeholder, { preferCrawler = false, defaultId = "", localOnly = false } = {}) {
+  const current = sel.value;
+  const firstLoad = sel.dataset.accountPlatform !== PLATFORM;
+  const options = accOptions(list, placeholder, { preferCrawler });
+  if (!firstLoad && sel._accountOptions === options && sel._localOnly === localOnly) return;
+  sel._accountOptions = options;
+  sel._localOnly = localOnly;
+  sel.innerHTML = options;
+  sel.value = localOnly ? "" : list.some(a => String(a.id) === current) ? current
+    : firstLoad ? String(defaultId || "") : "";
+  if (list.length || localOnly) sel.dataset.accountPlatform = PLATFORM;
+  sel._csSync?.();
+}
+function monitorAccounts(platform) {
+  return _preferCrawlAccounts(ACCOUNTS.filter(a => a.platform === platform && a.status === "active"
+    && (a.has_monitor_session ?? (!MONITOR_ACCOUNT_REQUIRED.includes(platform) || platform === "douyin" || a.has_storage || a.has_creator))));
+}
+function collectionAccounts(platform, accounts = ACCOUNTS) {
+  return _preferCrawlAccounts(accounts.filter(a => a.platform === platform && a.status === "active"
+    && a.has_storage && a.account_role !== "publish"));
+}
 function populateAccountSelect() {
   const sel = $("t-acc"); if (!sel) return;
-  const current = sel.value;
   const required = MONITOR_ACCOUNT_REQUIRED.includes(PLATFORM);
   const channels = PLATFORM === "shipinhao";
   const platformName = PF_NAME[PLATFORM] || "当前平台";
-  const list = required
-    ? _preferCrawlAccounts(ACCOUNTS.filter(a => a.status === "active" && (a.has_storage || a.has_creator)))
-    : _preferCrawlAccounts(ACCOUNTS);
-  sel.innerHTML = accOptions(
-    list,
+  const list = monitorAccounts(PLATFORM);
+  syncAccountOptions(sel, list,
     required ? (list.length ? `请选择${platformName}账号(必选)` : `暂无可用${platformName}账号`) : channels ? "默认走本机微信客户端（无需账号）" : "不指定账号（匿名抓取）",
-    { preferCrawler: true },
+    { preferCrawler: true, localOnly: channels, defaultId: required && list.find(a => a.account_role !== "publish")?.id },
   );
-  // 需登录平台默认优先选中非 publish 角色的活跃账号
-  if (channels) sel.value = "";
-  else if (list.some(a => String(a.id) === current)) sel.value = current;
-  else if (required && list.length) sel.value = String(list[0].id);
-  else sel.value = "";
   if ($("t-acc-wrap")) $("t-acc-wrap").style.display = channels ? "none" : "";
-  if (sel._csSync) sel._csSync();
 }
 function collectionRequiresAccount(platform = PLATFORM) {
   return platform !== "shipinhao";
 }
 function populateCollectionAccount() {
   const sel = $("col-account"); if (!sel) return;
-  const current = sel.value;
   const platformName = PF_NAME[PLATFORM] || "平台";
   const requiresAccount = collectionRequiresAccount(PLATFORM);
   const channels = PLATFORM === "shipinhao";
-  const list = _preferCrawlAccounts(ACCOUNTS.filter(a => a.platform === PLATFORM && a.status !== "invalid" && a.has_storage));
+  const list = collectionAccounts(PLATFORM);
   const placeholder = requiresAccount
-    ? (list.length ? `请选择${platformName}账号` : `暂无可用${platformName}账号`)
+    ? (list.length ? `请选择${platformName}账号` : "请先登录采集号或混合号")
     : "使用本机微信通道（无需网页账号）";
-  sel.innerHTML = accOptions(list, placeholder, { preferCrawler: true });
+  syncAccountOptions(sel, list, placeholder, { preferCrawler: true, localOnly: !requiresAccount, defaultId: list[0]?.id });
   sel.required = requiresAccount;
   if ($("col-account-wrap")) $("col-account-wrap").style.display = (channels && !requiresAccount) ? "none" : "";
-  if (!requiresAccount) {
-    setFieldError(sel, "");
-    sel.value = "";
-  } else if (list.some(a => String(a.id) === current)) sel.value = current;
-  else if (list.length) sel.value = String(list[0].id);
-  else sel.value = "";
-  if (sel._csSync) sel._csSync();
+  if (!requiresAccount) setFieldError(sel, "");
 }
 function onWatchKindChange() {
   applyWatchForm(true);
@@ -8048,40 +8529,26 @@ function applyWatchForm(resetFeedback = false) {
 }
 function populateWatchAccount() {
   const sel = $("w-acc"); if (!sel) return;
-  const current = sel.value;
   const channels = PLATFORM === "shipinhao";
   const required = WATCH_ACCOUNT_REQUIRED.includes(PLATFORM);
   const creatorOnly = PLATFORM === "douyin" && $("w-mode") && $("w-mode").value === "creator";
-  const baseList = required
-    ? ACCOUNTS.filter(a => a.status === "active" && (a.has_storage || a.has_creator))
-    : creatorOnly ? ACCOUNTS.filter(a => a.has_creator) : ACCOUNTS;
+  const baseList = ACCOUNTS.filter(a => a.status === "active" && (creatorOnly ? a.has_creator
+    : !required || a.has_storage || a.has_creator));
   const list = creatorOnly ? baseList : _preferCrawlAccounts(baseList);
   const ph = required
     ? (list.length ? `请选择${PF_NAME[PLATFORM] || "当前平台"}账号(必选)` : `暂无可用${PF_NAME[PLATFORM] || "当前平台"}账号`)
     : (creatorOnly ? (list.length ? "请选择创作者账号(必选)" : "无创作者账号,请先创作者登录") : channels ? "默认走本机微信客户端（无需账号）" : "不指定账号");
-  sel.innerHTML = accOptions(list, ph, { preferCrawler: !creatorOnly });
-  if (channels) sel.value = "";
-  else if (list.some(a => String(a.id) === current)) sel.value = current;
-  else if ((required || creatorOnly) && list.length) sel.value = String(list[0].id);
-  else sel.value = "";
+  syncAccountOptions(sel, list, ph, { preferCrawler: !creatorOnly, localOnly: channels, defaultId: (required || creatorOnly) && list[0]?.id });
   if ($("w-acc-wrap")) $("w-acc-wrap").style.display = channels ? "none" : "";
-  if (sel._csSync) sel._csSync();
 }
 function populateDanmakuAccount() {
   const sel = $("d-w-acc"); if (!sel) return;
-  const current = sel.value;
   const pf = PLATFORM === "bilibili" ? "bilibili" : "douyin";
   const creatorOnly = pf === "douyin" && $("d-w-mode") && $("d-w-mode").value === "creator";
-  const baseList = creatorOnly
-    ? ACCOUNTS.filter(a => a.platform === "douyin" && a.has_creator)
-    : ACCOUNTS.filter(a => a.platform === pf);
+  const baseList = ACCOUNTS.filter(a => a.platform === pf && a.status === "active" && (!creatorOnly || a.has_creator));
   const list = creatorOnly ? baseList : _preferCrawlAccounts(baseList);
   const ph = creatorOnly ? (list.length ? "请选择创作者账号(必选)" : "无创作者账号,请先创作者登录") : "不指定账号";
-  sel.innerHTML = accOptions(list, ph, { preferCrawler: !creatorOnly });
-  if (list.some(a => String(a.id) === current)) sel.value = current;
-  else if (creatorOnly && list.length) sel.value = String(list[0].id);
-  else sel.value = "";
-  if (sel._csSync) sel._csSync();
+  syncAccountOptions(sel, list, ph, { preferCrawler: !creatorOnly, defaultId: creatorOnly && list[0]?.id });
 }
 function applyDanmakuForm(resetFeedback = false) {
   const isBili = PLATFORM === "bilibili";
@@ -8115,32 +8582,67 @@ function applyDanmakuForm(resetFeedback = false) {
   if (probeWrap) probeWrap.hidden = mode === "creator" || isBili;
   populateDanmakuAccount();
 }
+const _WATCHED_PROFILE_REFRESHES = new Set();
+function _toastProfileRefreshResult(r) {
+  if (!r) return;
+  if (r.skipped) {
+    toast("本次未执行资料刷新:" + (r.reason || "账号当前不可探测"), "info");
+    return;
+  }
+  if (["xhs", "rednote"].includes(r.platform || PLATFORM) && r.login_scope === "creator" && !r.has_read_login) {
+    toast("创作平台登录有效，资料已更新；主站读取登录尚未配置", "info", 8000);
+    return;
+  }
+  const refreshedPlatform = r.platform || PLATFORM;
+  const idLbl = refreshedPlatform === "xhs" ? " · 小红书号 "
+    : refreshedPlatform === "kuaishou" ? " · 快手号 "
+    : refreshedPlatform === "shipinhao" ? " · 视频号 "
+    : refreshedPlatform === "tiktok" ? " · TikTok号 "
+    : refreshedPlatform === "rednote" ? " · Rednote号 " : refreshedPlatform === "bilibili" ? " · UID " : " · 抖音号 ";
+  toast("资料已更新，登录状态已恢复:" + (r.nickname || "") + (r.douyin_id ? idLbl + r.douyin_id : ""), "ok");
+}
+window.addEventListener("creatorhub:progress:update", e => {
+  const task = e?.detail?.task;
+  if (!task || task.category !== "account_probe" || task.extra?.kind !== "account_refresh") return;
+  if (!["completed", "failed", "canceled", "skipped"].includes(task.status)) return;
+  if (_WATCHED_PROFILE_REFRESHES.has(task.task_key)) {
+    _WATCHED_PROFILE_REFRESHES.delete(task.task_key);
+    const r = task.extra?.result;
+    if (task.status === "failed") {
+      toast("刷新失败:" + (task.error || "未知错误"), "err", 7000);
+    } else if (task.status === "skipped") {
+      toast("本次未执行资料刷新:" + (r?.reason || task.error || "账号当前不可探测"), "info");
+    } else {
+      _toastProfileRefreshResult(r);
+    }
+  }
+  refreshAccounts({ quiet: true });
+  window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+});
 async function refreshProfile(id) {
   const btn = evtBtn();
-  await withBusy(btn, "\u83b7\u53d6\u4e2d", async () => {
-    try {
-      const r = await api("/api/accounts/" + id + "/refresh-profile", { method: "POST" });
-      if (r.skipped) {
-        toast("\u672c\u6b21\u672a\u6267\u884c\u8d44\u6599\u5237\u65b0:" + (r.reason || "\u8d26\u53f7\u5f53\u524d\u4e0d\u53ef\u63a2\u6d4b"), "info");
-        return;
-      }
-      if (["xhs", "rednote"].includes(r.platform || PLATFORM) && r.login_scope === "creator" && !r.has_read_login) {
-        toast("创作平台登录有效，资料已更新；主站读取登录尚未配置", "info", 8000);
-        return;
-      }
-      const refreshedPlatform = r.platform || PLATFORM;
-      const idLbl = refreshedPlatform === "xhs" ? " · 小红书号 "
-        : refreshedPlatform === "kuaishou" ? " · 快手号 "
-        : refreshedPlatform === "shipinhao" ? " · 视频号 "
-        : refreshedPlatform === "tiktok" ? " · TikTok号 "
-        : refreshedPlatform === "rednote" ? " · Rednote号 " : refreshedPlatform === "bilibili" ? " · UID " : " · 抖音号 ";
-      toast("\u8d44\u6599\u5df2\u66f4\u65b0\uff0c\u767b\u5f55\u72b6\u6001\u5df2\u6062\u590d:" + (r.nickname || "") + (r.douyin_id ? idLbl + r.douyin_id : ""), "ok");
-    } catch (e) {
-      toast("\u5237\u65b0\u5931\u8d25:" + e.message, "err");
+  const restore = btnLoading(btn, "提交中");
+  try {
+    const r = await api("/api/accounts/" + id + "/refresh-profile?async_mode=true", { method: "POST", quiet: true });
+    if (r && r.async && r.queued) {
+      if (r.task_key) _WATCHED_PROFILE_REFRESHES.add(r.task_key);
+      toast(
+        r.already_running
+          ? "该账号正在后台刷新资料，可在顶栏「活动中心」查看进度"
+          : "已开始后台刷新账号资料，可在顶栏「活动中心」查看实时进度",
+        "info",
+        4200,
+      );
+      return;
     }
-  });
-  await refreshAccounts();
-  window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+    _toastProfileRefreshResult(r);
+    await refreshAccounts({ quiet: true });
+    window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+  } catch (e) {
+    toast("刷新失败:" + e.message, "err");
+  } finally {
+    restore();
+  }
 }
 async function setProxy(id) {
   const a = findAnyAccount(id);
@@ -9581,8 +10083,11 @@ async function relogin(id, scope = "auto") {
   await withBusy(btn, "启动中", async () => {
     try {
       const res = await api("/api/accounts/" + id + "/relogin/start?scope=" + encodeURIComponent(scope), { method: "POST" });
-      const label = res.login_scope === "creator" ? "创作平台" : "主站读取";
-      toast("已打开" + label + "浏览器窗口,请扫码登录该账号", "info");
+      if (res.login_scope === "creator") {
+        toast("已打开创作平台窗口：若页面已自动登录请稍候 2~3 秒等待自动同步，未登录请扫码", "info", 5500);
+      } else {
+        toast("已打开主站读取浏览器窗口，请扫码登录该账号", "info");
+      }
       pollReloginTask(res.task_id);
     } catch (e) { toast("启动失败:" + e.message, "err"); }
   });
@@ -9604,17 +10109,31 @@ function pollReloginTask(tid) {
           toast("登录校验未通过，请重新扫码", "err");
         } else {
           const suffix = ["error", "deferred"].includes(r.profile_status) ? "（资料可稍后刷新）" : "";
-          toast("重新登录成功 " + (r.nickname || "") + suffix, r.profile_status === "error" ? "info" : "ok");
+          const okVerb = r.creator ? "创作者登录态已同步 " : "重新登录成功 ";
+          toast(okVerb + (r.nickname || "") + suffix, r.profile_status === "error" ? "info" : "ok");
           const pxWarn = r.warning || r.environment?.proxy_warning || "";
           if (pxWarn) setTimeout(() => toast("⚠️ " + pxWarn, "info", 6500), 320);
         }
         refreshAccounts();
         window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+        if (CURRENT_TAB === "queue") refreshTaskQueue();
+        return;
+      } else if (r.status === "cancelled") {
+        clearTimeout(t);
+        toast(r.hint || "登录窗口已关闭，未完成登录", "info");
+        refreshAccounts();
+        window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
         return;
       } else if (r.status === "expired") {
-        clearTimeout(t); toast("超时未登录,请重试", "err"); return;
+        clearTimeout(t);
+        toast("超时未登录，请重试", "err");
+        refreshAccounts();
+        window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+        return;
       } else if (r.status === "error") {
-        clearTimeout(t); toast("出错:" + (r.error || ""), "err"); return;
+        clearTimeout(t);
+        toast("出错:" + (r.error || ""), "err");
+        return;
       }
       t = setTimeout(tick, 600);
     } catch (e) { clearTimeout(t); }
@@ -9941,6 +10460,239 @@ async function refreshAiSharedChannels() {
     toast("已刷新共享模型渠道列表", "ok", 2200);
   } catch (e) { toast("刷新渠道失败：" + e.message, "err"); }
 }
+let DL_DIR_SAVED_STATE = { configuredDir: "", effectiveDir: "", defaultDir: "", info: null };
+let DL_DIR_INSPECT_TIMER = null;
+let DL_DIR_INSPECT_SEQ = 0;
+
+function clearWorkbenchDirty(...ids) {
+  for (const id of ids) {
+    const el = $(id);
+    if (el && el.dataset) delete el.dataset.wbEdited;
+  }
+}
+
+function renderDownloadDirStatus(info, { unsaved = false, loading = false } = {}) {
+  const box = $("dl-dir-status");
+  const badge = $("dl-dir-badge");
+  const pill = $("dl-dir-state-pill");
+  const freeEl = $("dl-dir-free");
+  const resolvedEl = $("dl-dir-resolved");
+  const fbEl = $("dl-dir-feedback");
+  const resetBtn = $("dl-dir-reset-btn");
+  const subList = $("dl-subdirs-list");
+  const input = $("dl-dir");
+
+  if (!box) return;
+  if (loading) {
+    box.dataset.state = "loading";
+    if (pill) pill.textContent = "正在检测目录…";
+    return;
+  }
+
+  const effectiveDir = (info && info.effective_dir) || DL_DIR_SAVED_STATE.effectiveDir || "./data/media";
+  const defaultDir = (info && info.default_dir) || DL_DIR_SAVED_STATE.defaultDir || "./data/media";
+  const isCustom = info ? Boolean(info.is_custom) : Boolean(input && input.value.trim());
+
+  if (input) {
+    input.placeholder = "留空使用默认目录，或粘贴路径 / 点击右侧选择外部文件夹";
+  }
+  if (badge) {
+    badge.dataset.mode = isCustom ? "custom" : "default";
+    badge.textContent = isCustom ? "外部自定义" : "默认目录";
+  }
+  if (resetBtn) {
+    resetBtn.hidden = !(isCustom || (input && input.value.trim()));
+  }
+  if (resolvedEl) {
+    resolvedEl.textContent = effectiveDir;
+    resolvedEl.title = effectiveDir;
+  }
+  if (freeEl) {
+    freeEl.textContent = info && info.free_label ? `磁盘剩余 ${info.free_label}` : "";
+    freeEl.hidden = !freeEl.textContent;
+  }
+  if (subList && info && Array.isArray(info.subdirs) && info.subdirs.length) {
+    subList.innerHTML = info.subdirs.map(item =>
+      `<li><span>${esc(item.module || "")}</span><code title="${esc(item.pattern || "")}">${esc(item.pattern || "")}</code></li>`
+    ).join("");
+  }
+  if (info && info.picker_supported === false) {
+    document.querySelectorAll(".dir-pick-btn").forEach(btn => {
+      btn.title = "当前运行环境不支持系统图形弹窗，请直接粘贴或输入目录路径";
+    });
+  }
+
+  let state = "ok";
+  let pillText = isCustom ? "外部目录可写入" : "默认目录可写入";
+  const lines = [];
+
+  if (info && info.ok === false) {
+    state = "err";
+    pillText = "目录不可用";
+    if (info.error) lines.push(info.error);
+  } else {
+    if (info && info.will_create) {
+      state = "warn";
+      pillText = "保存时将自动创建";
+    }
+    if (info && info.warning) {
+      state = "warn";
+      lines.push(info.warning);
+    }
+    if (info && Array.isArray(info.notices) && info.notices.length) {
+      lines.push(info.notices.join("；"));
+    }
+    if (unsaved) {
+      lines.push("尚未保存，点击下方「保存下载设置」后立即对新下载生效");
+    }
+  }
+
+  box.dataset.state = state;
+  if (pill) pill.textContent = pillText;
+  if (fbEl) {
+    fbEl.textContent = lines.join(" · ");
+    fbEl.hidden = !lines.length;
+  }
+}
+
+function isDownloadDirDraftUnsaved(rawValue) {
+  const cur = String(rawValue || "").trim();
+  const savedCfg = String(DL_DIR_SAVED_STATE.configuredDir || "").trim();
+  if (cur === savedCfg) return false;
+  if (!cur && !savedCfg) return false;
+  return true;
+}
+
+function scheduleDownloadDirInspect() {
+  if (DL_DIR_INSPECT_TIMER) clearTimeout(DL_DIR_INSPECT_TIMER);
+  DL_DIR_INSPECT_TIMER = setTimeout(() => {
+    DL_DIR_INSPECT_TIMER = null;
+    inspectDownloadDirNow({ quiet: true });
+  }, 380);
+}
+
+async function inspectDownloadDirNow({ quiet = true } = {}) {
+  if (DL_DIR_INSPECT_TIMER) {
+    clearTimeout(DL_DIR_INSPECT_TIMER);
+    DL_DIR_INSPECT_TIMER = null;
+  }
+  const input = $("dl-dir");
+  if (!input) return null;
+  const raw = input.value;
+  const seq = ++DL_DIR_INSPECT_SEQ;
+  renderDownloadDirStatus(DL_DIR_SAVED_STATE.info, { loading: true });
+  try {
+    const info = await api("/api/settings/download-dir/inspect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: raw }),
+      quiet,
+    });
+    if (seq !== DL_DIR_INSPECT_SEQ) return null;
+    const unsaved = isDownloadDirDraftUnsaved(info.configured_dir || raw);
+    renderDownloadDirStatus(info, { unsaved });
+    return info;
+  } catch (e) {
+    if (seq !== DL_DIR_INSPECT_SEQ) return null;
+    renderDownloadDirStatus({ ok: false, error: e.message || "目录检测失败" }, { unsaved: true });
+    return null;
+  }
+}
+
+async function pickDownloadDirValue(initialDir = "", { title = "选择下载目录", btn = null } = {}) {
+  const targetBtn = btn || evtBtn();
+  let pickedResult = null;
+  await withBusy(targetBtn, "等待选择", async () => {
+    try {
+      const res = await api("/api/settings/download-dir/pick", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CreatorHub-Local-Action": "pick_dir",
+        },
+        body: JSON.stringify({
+          initial_dir: String(initialDir || "").trim(),
+          title: title || "选择下载目录",
+        }),
+      });
+      if (res && res.busy) {
+        toast(res.error || "文件夹选择窗口已打开，请先完成或取消选择", "info", 3500);
+        return;
+      }
+      if (res && res.supported === false) {
+        toast(res.error || "当前环境不支持系统文件夹选择弹窗，请直接粘贴路径", "info", 5000);
+        return;
+      }
+      if (res && res.canceled) return;
+      if (res && res.ok && res.path) {
+        pickedResult = res;
+        return;
+      }
+      if (res && res.error) {
+        toast(res.error, "err", 6000);
+      }
+    } catch (e) {
+      toast("打开系统文件夹选择器失败：" + e.message, "err", 6000);
+    }
+  });
+  return pickedResult;
+}
+window.pickDownloadDirValue = pickDownloadDirValue;
+
+async function pickDownloadDir(inputId, { title = "选择下载目录", inspect = false } = {}) {
+  const el = $(inputId);
+  if (!el) return;
+  const res = await pickDownloadDirValue(el.value.trim(), { title, btn: evtBtn() });
+  if (!res || !res.path) return;
+  el.value = res.path;
+  if (el.dataset) el.dataset.wbEdited = "true";
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  if (inspect && inputId === "dl-dir") {
+    if (DL_DIR_INSPECT_TIMER) {
+      clearTimeout(DL_DIR_INSPECT_TIMER);
+      DL_DIR_INSPECT_TIMER = null;
+    }
+    DL_DIR_INSPECT_SEQ += 1;
+    const unsaved = isDownloadDirDraftUnsaved(res.path);
+    renderDownloadDirStatus(res.info || null, { unsaved });
+    if ($("dl-msg")) {
+      $("dl-msg").textContent = unsaved ? "已选择新目录，请点击「保存下载设置」生效" : "已选中当前生效目录";
+    }
+  }
+}
+
+async function openDownloadDir(inputId = "dl-dir") {
+  const el = $(inputId);
+  const raw = el ? el.value.trim() : "";
+  await withBusy(evtBtn(), "打开中", async () => {
+    try {
+      await api("/api/settings/download-dir/open", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CreatorHub-Local-Action": "open_dir",
+        },
+        body: JSON.stringify({ path: raw }),
+      });
+    } catch (e) {
+      toast(e.message || "打开目录失败", "err", 5000);
+    }
+  });
+}
+
+function resetDownloadDirDefault() {
+  const el = $("dl-dir");
+  if (!el) return;
+  el.value = "";
+  if (el.dataset) el.dataset.wbEdited = "true";
+  if ($("dl-msg")) {
+    $("dl-msg").textContent = isDownloadDirDraftUnsaved("")
+      ? "已切换为软件默认目录，请点击「保存下载设置」生效"
+      : "";
+  }
+  inspectDownloadDirNow({ quiet: true });
+}
+
 async function loadSettings({ full = true, quiet = false } = {}) {
   if (full) {
     globalThis.CreatorHubEngineSettings?.load();
@@ -9955,7 +10707,21 @@ async function loadSettings({ full = true, quiet = false } = {}) {
     const assign = (id, property, value) => {
       if ($(id) && !globalThis.CreatorHubWorkbench?.isDirty?.(id)) $(id)[property] = value;
     };
-    assign("dl-dir", "value", s.download_dir || "");
+    const dlInfo = s.download_dir_info || null;
+    const configuredDir = typeof s.download_dir_configured === "string"
+      ? s.download_dir_configured
+      : (dlInfo ? (dlInfo.configured_dir || "") : (s.download_dir === "./data/media" ? "" : (s.download_dir || "")));
+    DL_DIR_SAVED_STATE = {
+      configuredDir,
+      effectiveDir: (dlInfo && dlInfo.effective_dir) || s.download_dir || "./data/media",
+      defaultDir: (dlInfo && dlInfo.default_dir) || "./data/media",
+      info: dlInfo,
+    };
+    const dlDirty = Boolean(globalThis.CreatorHubWorkbench?.isDirty?.("dl-dir"));
+    if (!dlDirty) {
+      if ($("dl-dir")) $("dl-dir").value = configuredDir;
+      renderDownloadDirStatus(dlInfo, { unsaved: false });
+    }
     assign("dl-quality", "value", s.video_quality || "highest");
     assign("dl-cover", "checked", s.download_cover !== false);
     applyAiSettingsData(s);
@@ -10160,24 +10926,53 @@ window.addEventListener("creatorhub:ai-channels:updated", () => {
   }).catch(() => {});
 });
 async function saveSettings() {
-  $("dl-msg").textContent = "保存中…";
+  if (DL_DIR_INSPECT_TIMER) {
+    clearTimeout(DL_DIR_INSPECT_TIMER);
+    DL_DIR_INSPECT_TIMER = null;
+  }
+  $("dl-msg").textContent = "校验目录并保存中…";
   await withBusy(evtBtn(), "保存中", async () => {
-  try {
-    const s = await api("/api/settings", {
-      method: "PUT", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        download_dir: $("dl-dir").value.trim(),
-        video_quality: $("dl-quality").value,
-        download_cover: $("dl-cover") ? Boolean($("dl-cover").checked) : true,
-      }),
-    });
-    $("dl-dir").value = s.download_dir || "";
-    $("dl-quality").value = s.video_quality || "highest";
-    if ($("dl-cover")) $("dl-cover").checked = s.download_cover !== false;
-    csSyncAll();
-    $("dl-msg").textContent = "已保存 ✓ 新作品将按此设置下载";
-    toast("下载设置已保存", "ok");
-  } catch (e) { $("dl-msg").textContent = "失败: " + e.message; toast("保存失败:" + e.message, "err"); }
+    try {
+      const s = await api("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          download_dir: $("dl-dir").value,
+          video_quality: $("dl-quality").value,
+          download_cover: $("dl-cover") ? Boolean($("dl-cover").checked) : true,
+        }),
+      });
+      const dlInfo = s.download_dir_info || null;
+      const configuredDir = typeof s.download_dir_configured === "string"
+        ? s.download_dir_configured
+        : (dlInfo ? (dlInfo.configured_dir || "") : (s.download_dir === "./data/media" ? "" : (s.download_dir || "")));
+      DL_DIR_SAVED_STATE = {
+        configuredDir,
+        effectiveDir: (dlInfo && dlInfo.effective_dir) || s.download_dir || "./data/media",
+        defaultDir: (dlInfo && dlInfo.default_dir) || "./data/media",
+        info: dlInfo,
+      };
+      $("dl-dir").value = configuredDir;
+      $("dl-quality").value = s.video_quality || "highest";
+      if ($("dl-cover")) $("dl-cover").checked = s.download_cover !== false;
+      clearWorkbenchDirty("dl-dir", "dl-quality", "dl-cover");
+      csSyncAll();
+      renderDownloadDirStatus(dlInfo, { unsaved: false });
+      const noticeSuffix = dlInfo && Array.isArray(dlInfo.notices) && dlInfo.notices.length
+        ? `（${dlInfo.notices.join("；")}）`
+        : "";
+      $("dl-msg").textContent = `已保存 ✓ 新作品将按此设置下载${noticeSuffix}`;
+      toast(dlInfo && dlInfo.is_custom ? `下载目录已保存：${dlInfo.effective_dir}` : "下载设置已保存 ✓", "ok", 4500);
+    } catch (e) {
+      $("dl-msg").textContent = "保存失败：" + e.message;
+      renderDownloadDirStatus({
+        ...(DL_DIR_SAVED_STATE.info || {}),
+        ok: false,
+        effective_dir: $("dl-dir").value.trim() || DL_DIR_SAVED_STATE.effectiveDir,
+        error: e.message,
+      }, { unsaved: true });
+      toast("保存失败：" + e.message, "err", 7000);
+    }
   });
 }
 
@@ -12319,8 +13114,12 @@ function filterShareAccounts() {
   const platform = shareAccountPlatform();
   const hasDetectedLink = !!SHARE_LINKS.length;
   const knownAccountPlatform = ["douyin", "xhs", "rednote", "kuaishou", "shipinhao", "tiktok", "bilibili", "instagram", "twitter", "facebook", "youtube"].includes(platform);
+  const siblingXhsPf = platform === "xhs" ? "rednote" : platform === "rednote" ? "xhs" : "";
   const rows = knownAccountPlatform
-    ? SHARE_ACCOUNTS.filter(a => a.platform === platform)
+    ? [
+        ...SHARE_ACCOUNTS.filter(a => a.platform === platform),
+        ...(siblingXhsPf ? SHARE_ACCOUNTS.filter(a => a.platform === siblingXhsPf) : []),
+      ]
     : [];
   const platformLabel = PF_NAME[platform] || platform || "";
   const emptyLabel = !hasDetectedLink
@@ -12337,11 +13136,47 @@ function filterShareAccounts() {
   if (rows.some(a => String(a.id) === old)) {
     sel.value = old;
   } else {
-    // 已识别为具体平台且只有一个可用账号时直接选中，图文下载无需用户再手选。
-    const active = rows.filter(a => a.status !== "invalid");
+    // 已识别为具体平台且只有一个可用账号时直接选中，图文下载无需用户再手选；小红书/海外小红书互通时优先当前匹配平台。
+    const primaryActive = rows.filter(a => a.platform === platform && a.status !== "invalid");
+    const active = primaryActive.length ? primaryActive : rows.filter(a => a.status !== "invalid");
     if (knownAccountPlatform && active.length === 1) sel.value = String(active[0].id);
   }
   csSyncAll();
+}
+
+async function convertShareCandidateLink(index, targetPlatform, button = null) {
+  const link = SHARE_LINKS[index];
+  if (!link || !link.url) return;
+  const work = async () => {
+    try {
+      const res = await api("/api/links/convert", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          raw_input: link.url,
+          target_platform: targetPlatform,
+          keep_xsec_token: true,
+          account_id: Number($("sd-account")?.value || 0) || null,
+          limit: 1,
+        }),
+      });
+      const item = Array.isArray(res?.items) ? res.items[0] : null;
+      if (!item || !item.ok || !item.converted_url) {
+        throw new Error(item?.error || res?.error || "链接转化失败");
+      }
+      const ta = $("sd-text");
+      if (ta) {
+        const cur = ta.value;
+        ta.value = cur.includes(link.url) ? cur.replace(link.url, item.converted_url) : item.converted_url;
+      }
+      await parseShareLinks(null, { quiet: true, skipAutoConvert: true });
+      $("sd-msg").textContent = `${item.summary || "链接已转化"} ✓`;
+      toast(item.summary || "链接已转化", "ok", 2200);
+    } catch (e) {
+      toast("转化失败：" + e.message, "err");
+    }
+  };
+  return button ? await withBusy(button, "转化中", work) : await work();
 }
 
 function renderShareLinks(links) {
@@ -12354,13 +13189,24 @@ function renderShareLinks(links) {
     box.innerHTML = `<b>未识别到链接。</b> 请检查是否粘贴了完整分享内容。`;
     return;
   }
-  const labels = SHARE_LINKS.map((link, i) => `
+  const labels = SHARE_LINKS.map((link, i) => {
+    const canSwap = link.platform === "xhs" || link.platform === "rednote";
+    const swapTarget = link.platform === "rednote" ? "xhs" : "rednote";
+    const swapLabel = swapTarget === "rednote" ? "转为海外小红书" : "转为国内小红书";
+    return `
     <label style="display:flex;align-items:flex-start;gap:8px;margin-top:8px;cursor:pointer">
       <input type="radio" name="sd-link" value="${i}" ${i === SHARE_LINK_INDEX ? "checked" : ""}
         onchange="setShareLinkIndex(this.value)" style="width:auto;margin-top:3px">
-      <span><b>${esc(link.platform === "generic" ? "通用站点" : (PF_NAME[link.platform] || link.platform))}</b>
-      · ${esc(link.host)}<br><code style="word-break:break-all">${esc(link.url)}</code></span>
-    </label>`).join("");
+      <span style="flex:1;min-width:0">
+        <span style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <b>${esc(link.platform === "generic" ? "通用站点" : (PF_NAME[link.platform] || link.platform))}</b>
+          <span>· ${esc(link.host)}</span>
+          ${canSwap ? `<button type="button" class="ghost sm sd-convert-btn" onclick="event.preventDefault();event.stopPropagation();convertShareCandidateLink(${i}, '${swapTarget}', this)">${swapLabel}</button>` : ""}
+        </span>
+        <br><code style="word-break:break-all">${esc(link.url)}</code>
+      </span>
+    </label>`;
+  }).join("");
   box.style.display = "block";
   const multiHint = SHARE_LINKS.length > 1
     ? ` <span class="mut" style="font-weight:400;font-size:12px">（当前仅下载选中的 1 条；若要全下请开启「全部链接」，或点右上角「清空」重新粘贴）</span>`
@@ -12401,19 +13247,59 @@ function handleShareTextPaste() {
 
 async function parseShareLinks(button = null, options = {}) {
   const quiet = !!options.quiet;
+  const skipAutoConvert = !!options.skipAutoConvert;
   const text = $("sd-text").value.trim();
   if (!text) { if (!quiet) toast("请粘贴分享链接或完整分享文案", "err"); return null; }
   const btn = button || (quiet ? null : evtBtn());
   $("sd-msg").textContent = "正在清洗文案并识别链接…";
   const work = async () => {
     try {
-      const result = await api("/api/share-download/links", {
+      let result = await api("/api/share-download/links", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ share_text: text }),
       });
-      SHARE_SOURCE = text;
+      let convertedNote = "";
+      const activePf = !GLOBAL_MODE && (PLATFORM === "rednote" || PLATFORM === "xhs") ? PLATFORM : "";
+      if (!skipAutoConvert && activePf && Array.isArray(result.links) && result.links.length) {
+        const siblingPf = activePf === "rednote" ? "xhs" : "rednote";
+        const convertible = result.links.filter(item => item.platform === siblingPf);
+        if (convertible.length) {
+          $("sd-msg").textContent = `正在将链接自动转化为${PF_NAME[activePf]}标准链接…`;
+          try {
+            const convRes = await api("/api/links/convert", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                raw_input: convertible.map(item => item.url).join("\n"),
+                target_platform: activePf,
+                keep_xsec_token: true,
+                limit: convertible.length,
+              }),
+            });
+            const okItems = (convRes?.items || []).filter(it => it.ok && it.converted_url);
+            if (okItems.length) {
+              let updated = $("sd-text").value;
+              for (const it of okItems) {
+                if (it.original_url && updated.includes(it.original_url)) {
+                  updated = updated.replace(it.original_url, it.converted_url);
+                } else if (okItems.length === 1 && result.links.length === 1) {
+                  updated = it.converted_url;
+                }
+              }
+              $("sd-text").value = updated;
+              result = await api("/api/share-download/links", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ share_text: updated }),
+              });
+              convertedNote = okItems.length === 1
+                ? `${okItems[0].summary} ✓`
+                : `已自动转化 ${okItems.length} 条链接为${PF_NAME[activePf]}标准链接 ✓`;
+            }
+          } catch (convErr) {}
+        }
+      }
+      SHARE_SOURCE = $("sd-text").value.trim();
       renderShareLinks(result.links);
-      $("sd-msg").textContent = result.count ? `已自动识别 ${result.count} 条链接 ✓` : "未识别到链接";
+      $("sd-msg").textContent = convertedNote || (result.count ? `已自动识别 ${result.count} 条链接 ✓` : "未识别到链接");
       if (!result.count && !quiet) toast("没有识别到 http(s) 链接", "err");
       return result;
     } catch (e) {
@@ -12636,7 +13522,7 @@ function shareHistoryRow(row) {
     <td class="content-record-time mut num">${contentTimeCell(createTime)}</td>
     <td class="content-metrics num"><span class="metric like">${ic("i-heart")}${fmtNum(likeCount)}</span>${commentCount ? `<span class="metric">${ic("i-msg")}${fmtNum(commentCount)}</span>` : ""}</td>
     <td class="content-status-cell"><div class="content-status-row"><span class="pill ${status}">${contentStatusLabel(status)}</span>${error}</div>${shareHistoryPathCell(row)}${row.error ? `<div class="content-error-preview" data-tip="${esc(row.error)}" title="${esc(row.error)}">${esc(row.error)}</div>` : ""}</td>
-    <td class="content-action-cell acttd"><div class="content-action-buttons"><button type="button" class="ghost sm content-icon-btn" onclick="openShareHistoryPreview(${Number(row.id)})" data-tip="站内预览" title="站内预览" aria-label="预览媒体">${ic("i-eye")}</button>${hasPath ? `<button type="button" class="ghost sm content-icon-btn" onclick="openMediaInHubForTranscript('share',${Number(row.id)})" data-tip="提取文案与AI拆解" title="提取文案与AI拆解" aria-label="提取文案">${ic("i-captions")}</button><button type="button" class="ghost sm content-icon-btn local-path-action reveal" onclick="revealShareHistoryPath(${Number(row.id)},this)" data-tip="在文件夹中显示" title="在文件夹中显示" aria-label="在文件夹中显示">${ic("i-folder")}</button>` : ""}<button type="button" class="ghost sm content-action-delete danger" onclick="deleteShareHistory(${Number(row.id)})" data-tip="删除记录" title="删除记录" aria-label="删除下载记录">${ic("i-trash")}</button></div></td>
+    <td class="content-action-cell acttd"><div class="content-action-buttons"><button type="button" class="ghost sm content-icon-btn" onclick="openShareHistoryPreview(${Number(row.id)})" data-tip="站内预览" title="站内预览" aria-label="预览媒体">${ic("i-eye")}</button>${hasPath ? `<button type="button" class="ghost sm content-icon-btn" onclick="openMediaLibrary('share',${Number(row.id)})" title="复用素材" aria-label="复用素材">${ic("i-library")}</button><button type="button" class="ghost sm content-icon-btn" onclick="openMediaInHubForTranscript('share',${Number(row.id)})" data-tip="提取文案与AI拆解" title="提取文案与AI拆解" aria-label="提取文案">${ic("i-captions")}</button><button type="button" class="ghost sm content-icon-btn local-path-action reveal" onclick="revealShareHistoryPath(${Number(row.id)},this)" data-tip="在文件夹中显示" title="在文件夹中显示" aria-label="在文件夹中显示">${ic("i-folder")}</button>` : ""}<button type="button" class="ghost sm content-action-delete danger" onclick="deleteShareHistory(${Number(row.id)})" data-tip="删除记录" title="删除记录" aria-label="删除下载记录">${ic("i-trash")}</button></div></td>
   </tr>`;
 }
 function renderShareHistoryPager(total) {
@@ -13668,6 +14554,7 @@ function renderChannelRows() {
 async function refreshChannels() {
   const cs = await api("/api/notifications");
   CHANNELS = Array.isArray(cs) ? cs : [];
+  if (typeof syncMonitorNotifyEditors === "function") syncMonitorNotifyEditors(true);
   renderChannelRows();
   if (!N_HISTORY_LOADED) refreshNotificationHistory(true);
 }
@@ -14525,13 +15412,76 @@ function parseCollectionKeywords(raw) {
 function collectionKeywords() {
   return parseCollectionKeywords($("col-keywords") ? $("col-keywords").value : "");
 }
+// 普通表单与 AI 确认卡显示相同口径的上限，不把预计条数当成实际结果。
+function taskSummary(step) {
+  const parts = [];
+  if (step.kind === "create_collection") {
+    const count = step.keywords.length;
+    if (!count) return "";
+    if (count > (step.keywordLimit || 20)) return "关键词过多，请分批采集";
+    if (step.keywords.some(k => [...k].length > 80)) return "单个关键词最多 80 个字符";
+    if (!(step.max_contents > 0) || step.max_comments_per_content == null) return "";
+    parts.push(count + " 个关键词", "最多 " + count * step.max_contents + " 条作品",
+      step.max_comments_per_content ? "每条最多 " + step.max_comments_per_content + " 条评论" : "不采集评论");
+  } else {
+    if (!step.interval_seconds) return "";
+    parts.push("每 " + monitorIntervalText(step.interval_seconds) + "检查一次");
+    if (step.max_contents) parts.push("每轮最多 " + step.max_contents + " 条");
+    if (step.recent_days) parts.push("近 " + step.recent_days + " 天");
+  }
+  parts.push(step.download_media ? (step.download_label || "自动下载") : "仅记录，不下载");
+  return parts.join(" · ");
+}
+
+function updateTaskSummary(event) {
+  const field = event?.target;
+  if (field) {
+    const message = field.closest(".stack")?.querySelector(".task-feedback .status-text");
+    if (message) message.textContent = "";
+    if ($(field.id + "-error")) {
+      if (field.type === "number" && field.min && field.max) checkTaskNumbers([field.id]);
+      else setFieldError(field, "");
+    }
+  }
+  const col = $("col-estimate"), monitor = $("t-estimate");
+  if (col) {
+    const limits = [$("col-content-limit"), $("col-comment-limit")];
+    col.textContent = limits.every(el => el.value && el.validity.valid) ? taskSummary({
+      kind: "create_collection", keywords: collectionKeywords(),
+      max_contents: +limits[0].value, max_comments_per_content: +limits[1].value,
+      download_media: $("col-download").checked,
+      download_label: $("col-dl-keywords").value.trim() ? "按关键词下载" : "",
+    }) : "";
+  }
+  if (monitor) {
+    const mode = $("t-download").value;
+    const days = $("t-recent-days");
+    monitor.textContent = days.validity.valid ? taskSummary({
+      kind: "create_monitor", interval_seconds: monitorIntervalSeconds("t-interval", true),
+      max_contents: +$("t-max-items").value, recent_days: +days.value, download_media: mode !== "none",
+      download_label: $("t-dl-keywords").value.trim() ? "按关键词下载" : ({video: "仅下载视频", images: "仅下载图集"})[mode],
+    }) : "";
+  }
+}
+
+function checkTaskNumbers(ids) {
+  let first;
+  for (const id of ids) {
+    const field = $(id);
+    const valid = field.value !== "" && field.validity.valid && Number.isInteger(field.valueAsNumber);
+    setFieldError(field, valid ? "" : "请输入 " + field.min + "–" + field.max + " 的整数");
+    if (!valid && !first) first = field;
+  }
+  const details = first?.closest("details");
+  if (details) details.open = true;
+  return first;
+}
+
 function applyCollectionForm() {
   const downloadOn = !!($("col-download") && $("col-download").checked);
   const contentType = $("col-content-type")?.value || "all";
   const commentLimit = Number($("col-comment-limit")?.value ?? 20);
-  const xhs = PLATFORM === "xhs";
   const channels = PLATFORM === "shipinhao";
-  const tiktok = PLATFORM === "tiktok";
   const platformName = PF_NAME[PLATFORM] || "平台";
   populateCollectionAccount();
   if ($("col-dl-keywords-wrap")) $("col-dl-keywords-wrap").style.display = downloadOn ? "" : "none";
@@ -14550,63 +15500,16 @@ function applyCollectionForm() {
   if (repliesRow) repliesRow.style.opacity = commentsOff ? "0.55" : "";
   if ($("col-replies-help")) {
     $("col-replies-help").textContent = commentsOff
-      ? "当前每作品评论上限为 0，已自动跳过二级评论"
+      ? "评论数为 0，已跳过回复"
       : `采集${platformName}当前可返回的回复`;
   }
   if ($("collection-create-title")) {
     $("collection-create-title").textContent = `新建${platformName}关键词采集`;
   }
   if ($("collection-create-sub")) $("collection-create-sub").textContent = channels
-    ? "通过微信原生 Finder 协议按关键词搜索作品、解密视频并拉取评论线程"
-    : xhs || PLATFORM === "rednote"
-    ? "按关键词批量搜索笔记并抓取评论"
-    : tiktok
-    ? "通过离线签名 API 按关键词批量搜索 TikTok 视频并抓取评论"
-    : PLATFORM === "bilibili"
-    ? "通过离线 WBI 签名接口按关键词批量搜索视频并抓取评论"
-    : PLATFORM === "instagram"
-    ? "通过 Instagram 双栈协议按关键词/话题批量搜索帖子并抓取评论"
-    : PLATFORM === "twitter"
-    ? "通过 Twitter 混合协议按关键词搜索推文并采集回复线程"
-    : PLATFORM === "facebook"
-    ? "通过 Facebook 协议/隔离浏览器按关键词搜索帖子并采集评论"
-    : PLATFORM === "youtube"
-    ? "通过 YouTube SSR + Innertube 协议按关键词批量搜索视频并抓取评论，下载自动无损合流"
-    : "按关键词批量搜索视频并抓取评论";
+    ? "请先登录本机微信" : "按关键词查找作品，可选评论和下载";
   if ($("nav-collections-label")) $("nav-collections-label").textContent = "关键词采集";
-  if ($("col-content-limit-label")) $("col-content-limit-label").textContent = "每词作品上限";
-  if ($("col-page-limit-label")) $("col-page-limit-label").innerHTML = '每词采集深度 <span class="field-scope">1–40 页</span>';
-  if ($("col-page-help")) $("col-page-help").textContent = channels
-    ? "一页对应一次微信原生 Finder 关键词搜索翻页请求。"
-    : (xhs || PLATFORM === "rednote") ? "一页对应一次搜索结果下滑或接口翻页。"
-    : PLATFORM === "bilibili" ? "一页对应一次 WBI 搜索接口翻页。"
-    : PLATFORM === "instagram" ? "一页对应一次 tags/sections 搜索接口翻页。"
-    : PLATFORM === "twitter" ? "一页对应一次 SearchTimeline 翻页。"
-    : PLATFORM === "facebook" ? "一页对应一次 Facebook 关键词搜索分页。"
-    : PLATFORM === "youtube" ? "一页对应一次 Innertube 搜索翻页请求。"
-    : "一页对应一次搜索结果下滑。";
-  if ($("collection-callout-title")) $("collection-callout-title").textContent = channels
-    ? "连接本机已登录微信即可按关键词搜索、抓评论与解密下载（无需网页账号）"
-    : "作品上限、采集深度和停止条件任一满足即结束";
-  if ($("collection-callout-copy")) $("collection-callout-copy").textContent = channels
-    ? "视频号关键词搜索直接走「设置 → 视频号微信通道」一键连接的本机微信，无需登录创作者助手；如需追踪创作者主页请前往「主页作品监控」，查看自有作品请前往「数据与私信」。"
-    : tiktok
-    ? "TikTok 当前默认 native：关键词、评论和二级回复均由离线签名 API 直连，全程不打开浏览器；只有在设置中手动选择 auto/browser 才会使用页面。持续追踪博主请前往「主页作品监控」。"
-    : PLATFORM === "bilibili"
-    ? "哔哩哔哩默认使用离线 WBI 签名 API 直连搜索视频、抓取主评论与楼中楼回复，并携带 Referer 下载渐进式 MP4 媒体；持续追踪 UP 主请前往「主页作品监控」。"
-    : PLATFORM === "instagram"
-    ? "Instagram 默认使用 Mobile v1 / Web API 直连搜索标签与关键词、抓取评论与回复，并按序号保存单帖或混合轮播原图/视频；持续追踪创作者请前往「主页作品监控」。"
-    : PLATFORM === "twitter"
-    ? "Twitter 默认结合轻量 Syndication/REST 与独立浏览器拦截 GraphQL 时间线，支持关键词搜索与回复线程采集，并自动选取最高码率 MP4 与 ?name=orig 原图下载；持续追踪创作者请前往「主页作品监控」。"
-    : PLATFORM === "facebook"
-    ? "Facebook 采用 SSR/RelayModern 协议优先与独立隔离浏览器回退，支持关键词帖子搜索与评论抓取；纯文字帖子将自动标记跳过媒体下载。持续追踪主页/群组请前往「主页作品监控」。"
-    : PLATFORM === "youtube"
-    ? "YouTube 优先通过 SSR ytInitialData 与 Innertube Web (/youtubei/v1/*) 协议批量采集关键词视频及评论区，勾选下载后使用 yt-dlp + 内置 FFmpeg 无损合流保存 MP4；持续追踪频道请前往「主页作品监控」。"
-    : xhs || PLATFORM === "rednote"
-    ? `${platformName}关键词采集复用所选账号的可见浏览器或 API 读取模式；最新、类型、时间和数据门槛会在入库前复核；持续追踪博主请前往「主页作品监控」。`
-    : PLATFORM === "kuaishou"
-      ? "快手关键词采集复用所选账号的登录浏览器，拦截页面签名后的搜索和评论响应；类型、时间和数据门槛会在入库前复核；持续追踪博主请前往「主页作品监控」。"
-      : "抖音关键词采集优先按全局读取模式执行，平台筛选后会在本地复核类型、时间和数据门槛；任务串行执行，可随时取消，已入库结果会保留。";
+  updateTaskSummary();
 }
 function collectionStatus(status) {
   const labels = { pending: "等待中", running: "采集中", done: "已完成", partial: "部分完成", failed: "失败", canceled: "已取消" };
@@ -14632,21 +15535,15 @@ async function createCollection() {
   const stagnantPages = Number($("col-stagnant-pages").value || 0);
   const minLikes = Number($("col-min-likes").value || 0);
   const minComments = Number($("col-min-comments").value || 0);
-  let valid = true;
-  valid = setFieldError($("col-keywords"), !keywords.length ? "请至少填写一个关键词" : keywords.length > 20 ? "单个任务最多 20 个关键词" : "") && valid;
-  valid = requiresAccount
-    ? setFieldError($("col-account"), !accountId ? "请选择一个已登录账号" : "") && valid
-    : setFieldError($("col-account"), "") && valid;
-  valid = setFieldError($("col-content-limit"), contentLimit < 1 || contentLimit > 100 ? "请输入 1–100" : "") && valid;
-  valid = setFieldError($("col-comment-limit"), commentLimit < 0 || commentLimit > 200 ? "请输入 0–200" : "") && valid;
-  valid = setFieldError($("col-page-limit"), pageLimit < 1 || pageLimit > 40 ? "请输入 1–40" : "") && valid;
-  valid = setFieldError($("col-stagnant-pages"), stagnantPages < 1 || stagnantPages > 8 ? "请输入 1–8" : "") && valid;
-  valid = setFieldError($("col-min-likes"), minLikes < 0 ? "请输入非负整数" : "") && valid;
-  valid = setFieldError($("col-min-comments"), minComments < 0 ? "请输入非负整数" : "") && valid;
-  if (!valid) {
-    const form = $("col-keywords").closest(".card");
-    const first = form?.querySelector('[aria-invalid="true"]');
-    if (first) first.focus();
+  const keywordsValid = setFieldError($("col-keywords"), !keywords.length ? "请至少填写一个关键词"
+    : keywords.length > 20 ? "单个任务最多 20 个关键词"
+    : keywords.some(k => [...k].length > 80) ? "单个关键词最多 80 个字符" : "");
+  const accountValid = setFieldError($("col-account"), requiresAccount && !accountId
+    ? "请先在账号矩阵登录采集号或混合号" : "");
+  const invalidNumber = checkTaskNumbers(["col-content-limit", "col-comment-limit", "col-min-likes",
+    "col-min-comments", "col-page-limit", "col-stagnant-pages"]);
+  if (!keywordsValid || !accountValid || invalidNumber) {
+    (!keywordsValid ? $("col-keywords") : !accountValid ? $("col-account") : invalidNumber).focus();
     return;
   }
   const btn = evtBtn();
@@ -14669,13 +15566,14 @@ async function createCollection() {
           include_replies: commentLimit > 0 && $("col-replies").checked,
           download_media: $("col-download").checked,
           download_keywords: $("col-download").checked ? parseDownloadKeywords($("col-dl-keywords")?.value) : [],
-          video_quality: QUALITY_PLATFORMS.includes(PLATFORM) ? ($("col-quality").value || "highest") : "highest",
+          video_quality: $("col-quality-wrap").style.display !== "none" ? ($("col-quality").value || "highest") : "highest",
           download_dir: $("col-download").checked ? $("col-download-dir").value.trim() : "",
         }),
       });
       $("col-create-msg").textContent = `任务 #${job.id} 已进入队列`;
       $("col-keywords").value = "";
       if ($("col-dl-keywords")) $("col-dl-keywords").value = "";
+      updateTaskSummary();
       toast("关键词采集任务已创建", "ok");
       globalThis.CreatorHubWorkbench?.completed?.("collections");
       await refreshCollections();
@@ -14892,6 +15790,7 @@ function renderCollectionJobs() {
       ${job.error_count ? `<button type="button" class="collection-task-error" onclick="openCollectionResults(${job.id})" title="${esc(errorText)}">${ic("i-info")}<span class="collection-task-error-text">${job.error_count} 条异常 · ${esc(errorText)}</span><span class="collection-task-error-link">查看详情</span></button>` : ""}
       <div class="collection-task-actions" aria-label="任务 ${job.id} 操作">
         <button type="button" class="sm collection-task-primary" onclick="openCollectionResults(${job.id})">${ic("i-eye")}查看结果</button>
+        <button type="button" class="ghost sm" onclick="openMediaLibrary('collection',null,${job.id})">${ic("i-library")}任务素材</button>
         ${needsVerify ? `<button type="button" class="ghost sm" onclick="openCollectionVerifyBrowser(${job.id})" title="直接打开对应搜索/站点页面检查并完成验证">${ic("i-external")}打开验证页</button>` : ""}
         ${needsManualClear ? `<button type="button" class="ghost sm" onclick="clearRiskAccount(${job.account_id})" title="确认验证已完成或无需验证后，解除风控并立即恢复任务">解除风控继续</button>` : ""}
         ${canEdit ? `<button type="button" class="ghost sm" onclick="editCollection(${job.id})">${ic("i-settings")}编辑</button>` : ""}
@@ -15001,7 +15900,7 @@ async function editCollection(jobId, draft = null) {
     return;
   }
   const platformName = PF_NAME[job.platform] || "平台";
-  const accounts = _preferCrawlAccounts(ACCOUNTS.filter(a => a.platform === job.platform && a.status !== "invalid" && a.has_storage));
+  const accounts = collectionAccounts(job.platform);
   const supportsQuality = QUALITY_PLATFORMS.includes(job.platform);
   const initial = draft || {
     account_id: job.account_id,
@@ -15069,7 +15968,7 @@ async function editCollection(jobId, draft = null) {
         <label class="switch-row" id="ecol-replies-row"><input type="checkbox" id="ecol-replies"${initial.include_replies ? " checked" : ""}><span class="switch-copy"><b>包含二级评论</b><span>采集${platformName}当前可返回的回复</span></span></label>
       </div>
       <div class="form-field" id="ecol-dl-keywords-wrap" style="display:${initial.download_media ? "" : "none"}"><label for="ecol-dl-keywords">下载关键词过滤（可选） <span class="field-scope">留空下载全部</span></label><input id="ecol-dl-keywords" maxlength="600" value="${esc(initial.download_keywords || "")}" placeholder="多个词用逗号分隔，任一命中即下载，不区分大小写"></div>
-      <div class="form-field" id="ecol-dir-wrap" style="display:${initial.download_media ? "" : "none"}"><label for="ecol-download-dir">下载目录（可选）</label><input id="ecol-download-dir" value="${esc(initial.download_dir)}" placeholder="留空使用默认目录"></div>
+      <div class="form-field" id="ecol-dir-wrap" style="display:${initial.download_media ? "" : "none"}"><label for="ecol-download-dir">下载目录（可选）</label><div class="dir-picker-row is-compact"><input id="ecol-download-dir" value="${esc(initial.download_dir)}" placeholder="留空跟随全局默认目录 / keyword-collections" autocomplete="off" spellcheck="false"><button type="button" class="ghost sm dir-pick-btn" onclick="pickDownloadDir('ecol-download-dir', { title: '选择关键词采集下载目录' })" title="选择外部文件夹"><svg aria-hidden="true"><use href="#i-folder"/></svg><span>选择</span></button></div></div>
       </fieldset>`;
     if ($("ecol-account")) $("ecol-account").value = String(initial.account_id || "");
     if ($("ecol-quality")) $("ecol-quality").value = initial.video_quality || "highest";
@@ -15178,6 +16077,7 @@ async function openCollectionResults(jobId) {
     if ($("col-result-search")) $("col-result-search").value = "";
     if ($("col-result-status")) { $("col-result-status").value = ""; $("col-result-status")._csSync?.(); }
     COLLECTION_PAGE_ITEMS = [];
+    $("col-result-reuse").hidden = true;
   }
   COLLECTION_JOB_ID = nextJobId; COLLECTION_PAGE = 1;
   window.dispatchEvent(new Event("creatorhub:agent-context"));
@@ -15201,6 +16101,8 @@ async function openCollectionResults(jobId) {
 }
 function closeCollectionResults() {
   COLLECTION_JOB_ID = 0; COLLECTION_PAGE = 1; COLLECTION_PAGE_ITEMS = [];
+  COLLECTION_RENDERED_SIG = "";
+  $("col-result-reuse").hidden = true;
   if ($("col-result-search")) $("col-result-search").value = "";
   if ($("col-result-status")) { $("col-result-status").value = ""; $("col-result-status")._csSync?.(); }
   window.dispatchEvent(new Event("creatorhub:agent-context"));
@@ -15233,8 +16135,13 @@ function collectionResultCard(item) {
   const canPreview = Boolean(item.preview_available);
   const file = collectionFileDisplay(item);
   const fileExists = Boolean(item.local_exists);
-  const downloadClass = fileExists ? "done" : (!isTextOnly && item.download_status === "failed") ? "failed" : "skipped";
-  const downloadLabel = fileExists ? "已下载" : isTextOnly ? "纯文字帖" : item.download_status === "failed" ? "下载失败" : item.download_status === "done" ? "文件缺失" : "未下载";
+  const liveDl = window.CreatorHubProgress?.getTask?.("download:collection:" + item.id);
+  const isLiveDownloading = !fileExists && (
+    ["pending", "downloading"].includes(item.download_status)
+    || Boolean(liveDl && ["queued", "running"].includes(liveDl.status))
+  );
+  const downloadClass = fileExists ? "done" : isLiveDownloading ? "downloading" : (!isTextOnly && item.download_status === "failed") ? "failed" : "skipped";
+  const downloadLabel = fileExists ? "已下载" : isLiveDownloading ? (liveDl?.status === "queued" ? "排队下载" : "下载中") : isTextOnly ? "纯文字帖" : item.download_status === "failed" ? "下载失败" : item.download_status === "done" ? "文件缺失" : "未下载";
   const byline = [item.author_name || "未知作者", item.create_time ? fmtTime(item.create_time) : "", item.aweme_id || ""].filter(Boolean);
   const authorId = String(item.author_id || "").trim();
   const authorRow = authorId
@@ -15271,8 +16178,11 @@ function collectionResultCard(item) {
       ${filePanel}
       <div class="collection-result-actions">
         <button type="button" class="sm collection-preview-primary" onclick="openCollectionPreview(${item.job_id},${item.id})"${canPreview ? "" : " disabled"}>${ic("i-eye")}预览</button>
+        ${fileExists && !isTextOnly ? `<button type="button" class="ghost sm" onclick="openMediaLibrary('collection',${item.id})">${ic("i-library")}复用素材</button>` : ""}
         ${(fileExists || isTextOnly) ? `<button type="button" class="ghost sm" onclick="openMediaInHubForTranscript('collection',${item.id})">${ic("i-captions")}提文案</button>` : ""}
-        ${fileExists ? `<button type="button" class="ghost sm" onclick="openCollectionFile(${item.job_id},${item.id},this)">${ic("i-external")}打开文件</button>` : (!isTextOnly ? `<button type="button" class="ghost sm" onclick="downloadCollectionContent(${item.job_id},${item.id},this)">${ic("i-download")}${item.download_status === "failed" ? "重试下载" : "下载媒体"}</button>` : "")}
+        ${!fileExists && !isTextOnly && !isLiveDownloading ? `
+          <button type="button" class="ghost sm" onclick="downloadCollectionContent(${item.job_id},${item.id},this,true)">${ic("i-library")}下载并复用</button>
+          <button type="button" class="ghost sm" onclick="downloadCollectionContent(${item.job_id},${item.id},this)">${ic("i-download")}${item.download_status === "failed" ? "重试下载" : "仅下载"}</button>` : isLiveDownloading ? `<button type="button" class="ghost sm" disabled><span class="spin"></span>后台下载中</button>` : ""}
         <button type="button" class="ghost sm" onclick="showCollectionComments(${item.id})"${item.collected_comment_count ? "" : " disabled"}>${ic("i-msg")}评论 ${item.collected_comment_count}</button>
         <a class="collection-source-link" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">${ic("i-external")}原作品</a>
       </div>
@@ -15318,18 +16228,69 @@ function scheduleCollectionContentFilter() {
   clearTimeout(COLLECTION_RESULT_FILTER_TIMER);
   COLLECTION_RESULT_FILTER_TIMER = setTimeout(() => loadCollectionContents(1), 220);
 }
-async function downloadCollectionContent(jobId, contentId, button) {
-  await withBusy(button, "下载中", async () => {
-    try {
-      const r = await api(`/api/collections/${jobId}/contents/${contentId}/download`, { method: "POST" });
-      if (!r || !r.ok) throw new Error((r && r.error) || "下载未完成");
-      toast("媒体下载完成", "ok");
-      COLLECTION_RENDERED_SIG = "";
-      await loadCollectionContents(COLLECTION_PAGE, true);
-    } catch (e) {
-      toast("下载失败：" + e.message, "err", 7000);
+function reuseCollectionPage() {
+  const ids = COLLECTION_PAGE_ITEMS.filter(item => item.local_exists && item.download_status === "done").map(item => item.id);
+  if (COLLECTION_JOB_ID && ids.length) openMediaLibrary("collection", ids, COLLECTION_JOB_ID);
+}
+const _WATCHED_COLLECTION_DOWNLOADS = new Map();
+window.addEventListener("creatorhub:progress:update", e => {
+  const task = e?.detail?.task;
+  if (!task || task.category !== "collection_download") return;
+  if (!["completed", "failed", "canceled"].includes(task.status)) return;
+  const watched = _WATCHED_COLLECTION_DOWNLOADS.get(task.task_key);
+  if (watched) {
+    _WATCHED_COLLECTION_DOWNLOADS.delete(task.task_key);
+    if (task.status === "completed") {
+      toast(watched.reuse ? "媒体下载完成，已打开素材库" : "媒体下载完成 ✓", "ok");
+      if (watched.reuse && CURRENT_TAB === "collections" && PLATFORM === watched.platform && COLLECTION_JOB_ID === watched.jobId) {
+        openMediaLibrary("collection", watched.contentId, watched.jobId);
+      }
+    } else if (task.status === "failed") {
+      toast("下载失败：" + (task.error || "下载未完成"), "err", 7000);
     }
-  });
+  }
+  if (CURRENT_TAB === "collections" && COLLECTION_JOB_ID > 0) {
+    COLLECTION_RENDERED_SIG = "";
+    loadCollectionContents(COLLECTION_PAGE, true);
+  }
+});
+async function downloadCollectionContent(jobId, contentId, button, reuse = false) {
+  const platform = PLATFORM;
+  const card = button?.closest?.(".collection-result-item");
+  if (card?.getAttribute("aria-busy") === "true") return;
+  card?.setAttribute("aria-busy", "true");
+  const restore = btnLoading(button, "提交中");
+  try {
+    const r = await api(`/api/collections/${jobId}/contents/${contentId}/download?async_mode=true`, { method: "POST", quiet: true });
+    if (r && r.async && r.queued) {
+      if (r.task_key) {
+        _WATCHED_COLLECTION_DOWNLOADS.set(r.task_key, { jobId, contentId, platform, reuse });
+      }
+      toast(
+        r.already_running
+          ? "该采集作品正在后台下载中，可在右上角「活动中心」查看进度"
+          : (reuse ? "已加入后台下载队列，完成后将自动打开素材库" : "已加入后台下载队列，可在右上角「活动中心」查看实时进度"),
+        "info",
+        4200,
+      );
+      if (CURRENT_TAB === "collections" && PLATFORM === platform && COLLECTION_JOB_ID === jobId) {
+        COLLECTION_RENDERED_SIG = "";
+        await loadCollectionContents(COLLECTION_PAGE, true);
+      }
+      return;
+    }
+    if (!r || !r.ok) throw new Error((r && r.error) || "下载未完成");
+    toast("媒体下载完成", "ok");
+    if (CURRENT_TAB !== "collections" || PLATFORM !== platform || COLLECTION_JOB_ID !== jobId) return;
+    COLLECTION_RENDERED_SIG = "";
+    if (reuse) openMediaLibrary("collection", contentId, jobId);
+    await loadCollectionContents(COLLECTION_PAGE, true);
+  } catch (e) {
+    toast("下载失败：" + e.message, "err", 7000);
+  } finally {
+    restore();
+    card?.removeAttribute("aria-busy");
+  }
 }
 async function batchDownloadCurrentCollectionPage(button) {
   if (!COLLECTION_JOB_ID) return;
@@ -15478,6 +16439,7 @@ function renderRichPager(container, {
   }
   const sizeSel = container.querySelector(".rich-pager-size");
   if (sizeSel && typeof onPageSize === "function") {
+    if (typeof enhanceSelect === "function") enhanceSelect(sizeSel);
     sizeSel.addEventListener("change", () => {
       const next = Number(sizeSel.value) || safeSize;
       if (next !== safeSize) onPageSize(next);
@@ -15678,7 +16640,11 @@ async function loadCollectionContents(page = COLLECTION_PAGE, quiet = false) {
   const dlStatus = ($("col-result-status")?.value || "").trim();
   const isCurrent = beginViewRequest("collection-contents", () => `${COLLECTION_JOB_ID}:${COLLECTION_PAGE}:${COLLECTION_PAGE_SIZE}:${q}:${dlStatus}`);
   const body = $("collection-content-list");
-  if (!quiet) setHtmlIfChanged(body, collectionResultSkeleton(4));
+  if (!quiet) {
+    $("col-result-reuse").hidden = true;
+    $("col-result-batch-dl").disabled = true;
+    setHtmlIfChanged(body, collectionResultSkeleton(4));
+  }
   try {
     const params = new URLSearchParams({ page: String(COLLECTION_PAGE), page_size: String(COLLECTION_PAGE_SIZE) });
     if (q) params.set("q", q);
@@ -15687,6 +16653,7 @@ async function loadCollectionContents(page = COLLECTION_PAGE, quiet = false) {
     if (!isCurrent()) return;
     COLLECTION_PAGE = Number(result.page || 1);
     COLLECTION_PAGE_ITEMS = Array.isArray(result.items) ? result.items : [];
+    $("col-result-reuse").hidden = !COLLECTION_PAGE_ITEMS.some(item => item.local_exists && item.download_status === "done");
     const pendingCount = COLLECTION_PAGE_ITEMS.filter(item => {
       const isTextOnly = (item.platform === "twitter" || item.platform === "facebook") && !item.media_count && !item.cover_url && item.media_type !== "video";
       return !item.local_exists && !isTextOnly && item.download_status !== "downloading";
@@ -15727,6 +16694,9 @@ async function loadCollectionContents(page = COLLECTION_PAGE, quiet = false) {
   } catch (e) {
     if (!isCurrent()) return;
     COLLECTION_RENDERED_SIG = "";
+    COLLECTION_PAGE_ITEMS = [];
+    $("col-result-reuse").hidden = true;
+    $("col-result-batch-dl").disabled = true;
     setHtmlIfChanged(body, collectionEmpty("结果加载失败", e.message));
     $("collection-result-count").textContent = "";
     const pager = $("collection-pager");
@@ -15987,59 +16957,698 @@ async function exportCollection(jobId, explicitBtn = null) {
   });
 }
 
+// 12b-monitor-notify.js — 全平台监控任务统一通知渠道与通知内容数据配置组件（主页作品 / 评论 / 弹幕）。
+const _MN_FALLBACK_SCHEMAS = {
+  monitor: {
+    kind: "monitor",
+    label: "主页作品监控",
+    event_key: "new_work",
+    event_label: "主页新作品",
+    default_max_items: 6,
+    default_text_limit: 60,
+    default_fields: ["platform", "media_type", "work_desc", "metrics", "publish_time", "work_url"],
+    fields: [
+      { key: "platform", label: "平台标签", desc: "标题显示平台名（如 [小红书]）", default: true },
+      { key: "media_type", label: "作品类型", desc: "标注 [视频] 或 [图集]", default: true },
+      { key: "work_desc", label: "作品标题/文案", desc: "作品描述正文摘要", default: true },
+      { key: "work_id", label: "作品 ID", desc: "平台作品/笔记唯一编号", default: false },
+      { key: "metrics", label: "互动数据", desc: "作品点赞数、评论数", default: true },
+      { key: "publish_time", label: "发布时间", desc: "作品发布时间戳（北京时间）", default: true },
+      { key: "duration", label: "视频时长", desc: "视频长度（秒/分秒）", default: false },
+      { key: "work_url", label: "作品直达链接", desc: "附带渠道原生直达链接 /「查看详情」按钮（不重复拼接正文）", default: true },
+      { key: "monitor_meta", label: "监控分组/标签", desc: "附带管理别名、分组与标签信息", default: false },
+    ],
+  },
+  comment: {
+    kind: "comment",
+    label: "评论监控",
+    event_key: "new_comment",
+    event_label: "新评论提醒",
+    default_max_items: 6,
+    default_text_limit: 60,
+    default_fields: ["platform", "work_desc", "work_id", "user_nickname", "comment_text", "ip_label", "comment_time", "work_url"],
+    fields: [
+      { key: "platform", label: "平台标签", desc: "标题显示平台名（如 [小红书]）", default: true },
+      { key: "work_desc", label: "所属作品标题", desc: "展示产生新评论的作品/笔记标题", default: true },
+      { key: "work_id", label: "所属作品 ID", desc: "展示作品/笔记编号", default: true },
+      { key: "user_nickname", label: "评论人昵称", desc: "发表评论的用户名称", default: true },
+      { key: "user_url", label: "评论人主页链接", desc: "附带评论发表者的主页直达链接（平台支持时显示）", default: false },
+      { key: "comment_text", label: "评论正文", desc: "新评论具体内容", default: true },
+      { key: "ip_label", label: "IP 属地", desc: "平台返回的评论用户地区标签", default: true },
+      { key: "like_count", label: "评论点赞数", desc: "该条评论当前获赞数", default: false },
+      { key: "comment_time", label: "评论时间", desc: "评论发表时间", default: true },
+      { key: "reply_tag", label: "回复标识", desc: "标注主评论或二级回复", default: false },
+      { key: "work_url", label: "作品直达链接", desc: "附带渠道原生直达链接 /「查看详情」按钮（不重复拼接正文）", default: true },
+      { key: "monitor_meta", label: "监控分组/标签", desc: "附带管理别名、分组与标签信息", default: false },
+    ],
+  },
+  danmaku: {
+    kind: "danmaku",
+    label: "弹幕监控",
+    event_key: "new_danmaku",
+    event_label: "新弹幕提醒",
+    default_max_items: 6,
+    default_text_limit: 60,
+    default_fields: ["platform", "work_desc", "video_time", "user_nickname", "danmaku_text", "work_url"],
+    fields: [
+      { key: "platform", label: "平台标签", desc: "标题显示平台名（抖音 / 哔哩哔哩）", default: true },
+      { key: "work_desc", label: "所属视频标题", desc: "产生新弹幕的视频标题", default: true },
+      { key: "work_id", label: "所属视频 ID", desc: "视频 BV 号或作品 ID", default: false },
+      { key: "video_time", label: "视频时间点", desc: "弹幕在播放进度条中的位置（如 01:25）", default: true },
+      { key: "user_nickname", label: "发送人昵称", desc: "发送弹幕的用户名称", default: true },
+      { key: "danmaku_text", label: "弹幕正文", desc: "弹幕内容", default: true },
+      { key: "like_count", label: "弹幕点赞数", desc: "该条弹幕点赞数", default: false },
+      { key: "send_time", label: "发送时间", desc: "弹幕发送时间戳", default: false },
+      { key: "work_url", label: "视频直达链接", desc: "附带渠道原生直达链接 /「查看详情」按钮（不重复拼接正文）", default: true },
+      { key: "monitor_meta", label: "监控分组/标签", desc: "附带管理别名、分组与标签信息", default: false },
+    ],
+  },
+};
+
+let _MN_SCHEMAS = _MN_FALLBACK_SCHEMAS;
+let _MN_CHANNELS_LOADED = false;
+let _MN_LOADING_PROMISE = null;
+const _MN_STATES = new Map();
+
+function _mnSchema(kind) {
+  return (_MN_SCHEMAS && _MN_SCHEMAS[kind]) || _MN_FALLBACK_SCHEMAS[kind] || _MN_FALLBACK_SCHEMAS.monitor;
+}
+
+function _mnNormalizeState(kind, initial = {}) {
+  const schema = _mnSchema(kind);
+  const rawPayload = (initial && typeof initial.notify_payload === "object" && initial.notify_payload) || {};
+  const validKeys = new Set((schema.fields || []).map(f => f.key));
+  const rawFields = Array.isArray(rawPayload.fields) ? rawPayload.fields.filter(k => validKeys.has(k)) : null;
+  const fields = (rawFields && rawFields.length) ? rawFields : [...(schema.default_fields || [])];
+  const rawIds = Array.isArray(initial.notify_channel_ids) ? initial.notify_channel_ids : [];
+  const channelIds = [...new Set(rawIds.map(x => Number(x)).filter(n => Number.isInteger(n) && n > 0))];
+  const maxItems = Math.max(1, Math.min(20, Number(rawPayload.max_items || schema.default_max_items || 6) || 6));
+  const textLimit = Math.max(20, Math.min(300, Number(rawPayload.text_limit || schema.default_text_limit || 60) || 60));
+  return {
+    kind,
+    platform: initial.platform || (typeof PLATFORM !== "undefined" ? PLATFORM : "douyin"),
+    notify_enabled: initial.notify_enabled !== false,
+    notify_channel_ids: channelIds,
+    notify_payload: {
+      title_prefix: String(rawPayload.title_prefix || "").trim().slice(0, 40),
+      max_items: maxItems,
+      text_limit: textLimit,
+      fields,
+    },
+  };
+}
+
+async function ensureMonitorNotifyData(force = false) {
+  if (!force && _MN_CHANNELS_LOADED) return;
+  if (_MN_LOADING_PROMISE) return _MN_LOADING_PROMISE;
+  _MN_LOADING_PROMISE = (async () => {
+    try {
+      const [cs, meta] = await Promise.all([
+        api("/api/notifications", { quiet: true }).catch(() => null),
+        api("/api/notifications/meta", { quiet: true }).catch(() => null),
+      ]);
+      if (Array.isArray(cs)) {
+        CHANNELS = cs;
+        _MN_CHANNELS_LOADED = true;
+      }
+      if (meta && meta.monitor_notify_schemas && typeof meta.monitor_notify_schemas === "object") {
+        _MN_SCHEMAS = { ..._MN_FALLBACK_SCHEMAS, ...meta.monitor_notify_schemas };
+      }
+      syncMonitorNotifyEditors();
+    } finally {
+      _MN_LOADING_PROMISE = null;
+    }
+  })();
+  return _MN_LOADING_PROMISE;
+}
+
+function _mnPreviewText(state) {
+  const pf = state.platform || (typeof PLATFORM !== "undefined" ? PLATFORM : "douyin");
+  const pfLabel = (typeof PF_NAME !== "undefined" && PF_NAME[pf]) || pf || "平台";
+  const p = state.notify_payload;
+  const fset = new Set(p.fields || []);
+  const maxItems = Math.max(1, Math.min(20, Number(p.max_items || 6) || 6));
+  const trim = (s, lim) => {
+    const t = String(s || "").trim();
+    return t.length <= lim ? t : t.slice(0, Math.max(1, lim - 1)).trimEnd() + "…";
+  };
+  const prefix = p.title_prefix ? `【${p.title_prefix}】` : "";
+  const pfTag = fset.has("platform") ? `[${pfLabel}] ` : "";
+  const sampleUrl = ({
+    xhs: "https://www.xiaohongshu.com/explore/67a1b2c3d4e5f6a7b8c9d0e1",
+    rednote: "https://www.rednote.com/zh/discovery/item/67a1b2c3d4e5f6a7b8c9d0e1",
+    douyin: "https://www.douyin.com/video/7481234567890123456",
+    kuaishou: "https://www.kuaishou.com/short-video/3xabc123def456",
+    bilibili: "https://www.bilibili.com/video/BV1xx411c7mD",
+    tiktok: "https://www.tiktok.com/@creator/video/7481234567890123456",
+    instagram: "https://www.instagram.com/p/C8Example01/",
+    twitter: "https://x.com/creator/status/1890123456789012345",
+    facebook: "https://www.facebook.com/permalink.php?story_fbid=1234567890",
+    youtube: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    shipinhao: "https://channels.weixin.qq.com/web/pages/feed?oid=123456&nid=abc",
+  })[pf] || "https://example.com/work/123";
+
+  const hasUrl = fset.has("work_url");
+  const metaLine = fset.has("monitor_meta") ? "归类：别名 重点竞品 · 分组 核心盯盘 · 标签 高意向" : "";
+
+  if (state.kind === "monitor") {
+    const samples = [
+      { mtype: "[视频]", desc: "春季新品实测分享，附避坑清单与选购建议", wid: "67a1b2c3", likes: "1.2万", comments: "328", dur: "1:42", pt: "12-17 10:30" },
+      { mtype: "[图集]", desc: "2026 春季通勤穿搭 6 套实拍对比", wid: "67a1b2c4", likes: "3,420", comments: "89", dur: "", pt: "12-17 09:15" },
+    ];
+    const title = `${prefix}${pfTag}新作品 +${samples.length} · 示例博主`;
+    const sections = [];
+    if (metaLine) sections.push(metaLine);
+    const shown = samples.slice(0, maxItems);
+    for (const s of shown) {
+      const headParts = [];
+      if (fset.has("media_type")) headParts.push(s.mtype);
+      if (fset.has("work_desc")) headParts.push(trim(s.desc, p.text_limit));
+      const bits = [];
+      if (fset.has("metrics")) { bits.push(`赞 ${s.likes}`); bits.push(`评 ${s.comments}`); }
+      if (fset.has("duration") && s.dur) bits.push(`时长 ${s.dur}`);
+      if (fset.has("publish_time")) bits.push(s.pt);
+      if (fset.has("work_id")) bits.push(`ID ${s.wid}`);
+      const headline = headParts.join(" ").trim();
+      if (headline && bits.length) sections.push(`▸ ${headline}\n${bits.join(" · ")}`);
+      else if (headline) sections.push(`▸ ${headline}`);
+      else if (bits.length) sections.push(`▸ ${bits.join(" · ")}`);
+      else sections.push(`▸ ${s.wid}`);
+    }
+    if (samples.length > shown.length) {
+      sections.push(`… 另有 ${samples.length - shown.length} 个未展开（共 ${samples.length} 个）`);
+    }
+    return { title, body: sections.join("\n\n") || title, hasUrl, url: hasUrl ? sampleUrl : "" };
+  }
+
+  if (state.kind === "comment") {
+    const sampleUserUrl = ({
+      xhs: "https://www.xiaohongshu.com/user/profile/5f1a2b3c4d5e6f7a8b9c0d1e",
+      rednote: "https://www.rednote.com/user/profile/5f1a2b3c4d5e6f7a8b9c0d1e",
+      douyin: "https://www.douyin.com/user/MS4wLjABAAAAExampleUser",
+      kuaishou: "https://www.kuaishou.com/profile/3xuser123456",
+      bilibili: "https://space.bilibili.com/12345678",
+      tiktok: "https://www.tiktok.com/@sample_user",
+      instagram: "https://www.instagram.com/sample_user/",
+      twitter: "https://x.com/sample_user",
+      facebook: "https://www.facebook.com/sample.user",
+      youtube: "https://www.youtube.com/@sample_user",
+      shipinhao: "",
+    })[pf] ?? "https://example.com/user/sample";
+    const samples = [
+      { reply: "[主评]", nick: "林小姐", ip: "上海", likes: "18", ct: "12-17 10:35", text: "请问这个在哪里买呀？有团购链接或者价格表吗，想入手！" },
+      { reply: "[回复]", nick: "陈先生", ip: "广东", likes: "", ct: "12-17 10:32", text: "实测版型和面料都很舒服，已经回购第二件了" },
+    ];
+    const totalCount = 3;
+    const title = `${prefix}${pfTag}新评论 +${totalCount} · 示例博主`;
+    const headerLines = [];
+    if (fset.has("work_desc")) headerLines.push(`作品：${trim("春季新品实测分享，附避坑清单与选购建议", Math.max(24, Math.min(48, p.text_limit)))}`);
+    if (fset.has("work_id")) headerLines.push("ID：67a1b2c3d4e5f6a7b8c9d0e1");
+    if (metaLine) headerLines.push(metaLine);
+    const sections = [];
+    if (headerLines.length) sections.push(headerLines.join("\n"));
+    const shown = samples.slice(0, maxItems);
+    for (const s of shown) {
+      const lead = [];
+      if (fset.has("reply_tag")) lead.push(s.reply);
+      if (fset.has("user_nickname")) lead.push(s.nick);
+      const bits = [];
+      if (lead.length) bits.push(lead.join(" "));
+      if (fset.has("ip_label") && s.ip) bits.push(s.ip);
+      if (fset.has("like_count") && s.likes) bits.push(`赞 ${s.likes}`);
+      if (fset.has("comment_time") && s.ct) bits.push(s.ct);
+      const metaHead = bits.join(" · ");
+      const txt = fset.has("comment_text") ? trim(s.text, p.text_limit) : "";
+      let block = "▸ 新评论";
+      if (metaHead && txt) block = `▸ ${metaHead}\n${txt}`;
+      else if (txt) block = `▸ ${txt}`;
+      else if (metaHead) block = `▸ ${metaHead}`;
+      if (fset.has("user_url") && sampleUserUrl) block += `\n主页：${sampleUserUrl}`;
+      sections.push(block);
+    }
+    const remaining = Math.max(0, totalCount - shown.length);
+    if (remaining > 0 && maxItems < totalCount) {
+      sections.push(`… 另有 ${remaining} 条未展开（共 ${totalCount} 条）`);
+    }
+    return { title, body: sections.join("\n\n") || title, hasUrl, url: hasUrl ? sampleUrl : "" };
+  }
+
+  const samples = [
+    { stamp: "01:25", nick: "观众A", likes: "12", st: "12-17 10:36", text: "这段对比太真实了，求同款型号！" },
+    { stamp: "03:40", nick: "观众B", likes: "", st: "12-17 10:38", text: "这个价位确实性价比拉满" },
+  ];
+  const title = `${prefix}${pfTag}新弹幕 +${samples.length} · 新品开箱实测`;
+  const headerLines = [];
+  if (fset.has("work_desc")) headerLines.push(`视频：${trim("新品开箱完整实测", Math.max(24, Math.min(48, p.text_limit)))}`);
+  if (fset.has("work_id")) headerLines.push("ID：BV1xx411c7mD");
+  if (metaLine) headerLines.push(metaLine);
+  const sections = [];
+  if (headerLines.length) sections.push(headerLines.join("\n"));
+  const shown = samples.slice(0, maxItems);
+  for (const s of shown) {
+    const bits = [];
+    if (fset.has("video_time")) bits.push(s.stamp);
+    if (fset.has("user_nickname")) bits.push(s.nick);
+    if (fset.has("like_count") && s.likes) bits.push(`赞 ${s.likes}`);
+    if (fset.has("send_time") && s.st) bits.push(s.st);
+    const metaHead = bits.join(" · ");
+    const txt = fset.has("danmaku_text") ? trim(s.text, p.text_limit) : "";
+    if (metaHead && txt) sections.push(`▸ ${metaHead}\n${txt}`);
+    else if (txt) sections.push(`▸ ${txt}`);
+    else if (metaHead) sections.push(`▸ ${metaHead}`);
+    else sections.push("▸ 新弹幕");
+  }
+  if (samples.length > shown.length) {
+    sections.push(`… 另有 ${samples.length - shown.length} 条未展开（共 ${samples.length} 条）`);
+  }
+  return { title, body: sections.join("\n\n") || title, hasUrl, url: hasUrl ? sampleUrl : "" };
+}
+
+function _mnJumpToNotifications() {
+  if ($("uimodal") && getComputedStyle($("uimodal")).display !== "none" && typeof uiModalCancel === "function") {
+    try { uiModalCancel(); } catch {}
+  }
+  if (typeof switchTab === "function") switchTab("notifications", true);
+}
+
+function _renderMonitorNotifyEditor(containerId) {
+  const host = $(containerId);
+  const state = _MN_STATES.get(containerId);
+  if (!host || !state) return;
+  const schema = _mnSchema(state.kind);
+  const channels = Array.isArray(CHANNELS) ? CHANNELS : [];
+  const enabledOn = state.notify_enabled !== false;
+  const selectedCh = new Set(state.notify_channel_ids || []);
+  const selectedFields = new Set(state.notify_payload.fields || []);
+  const preview = _mnPreviewText(state);
+  const typeTag = { feishu: "飞书", dingtalk: "钉钉", bark: "Bark", telegram: "TG" };
+
+  const channelHtml = channels.length === 0
+    ? `<div class="mn-empty-hint">尚未配置外部通知渠道（飞书 / 钉钉 / Bark / Telegram），请先前往「通知渠道」添加；未指定渠道时默认广播给所有订阅「${esc(schema.event_label)}」的渠道。</div>`
+    : `<div class="gm-channel-chips">
+        ${channels.map(ch => {
+          const active = selectedCh.has(ch.id);
+          const tName = typeTag[ch.type] || ch.type || "";
+          return `<button type="button" class="gm-pill sm${active ? " is-active" : ""}" data-mn-ch="${ch.id}"${!ch.enabled ? " disabled" : ""} title="${esc((ch.name || tName) + (ch.enabled ? "" : "（渠道已停用）"))}">
+            ${ic(active ? "i-check" : "i-bell")}<span>${esc(ch.name || tName)}${!ch.enabled ? "（已停用）" : ""}</span>
+          </button>`;
+        }).join("")}
+      </div>`;
+
+  const fieldsHtml = `<div class="mn-field-chips">
+    ${(schema.fields || []).map(f => {
+      const active = selectedFields.has(f.key);
+      return `<button type="button" class="gm-pill sm${active ? " is-active" : ""}" data-mn-field="${esc(f.key)}" title="${esc(f.desc || f.label)}">
+        ${ic(active ? "i-check" : "i-plus")}<span>${esc(f.label)}</span>
+      </button>`;
+    }).join("")}
+  </div>`;
+
+  host.innerHTML = `<div class="mn-panel">
+    <label class="switch-row mn-switch">
+      <input type="checkbox" data-mn-enabled${enabledOn ? " checked" : ""}>
+      <span class="switch-copy">
+        <b>有新数据入库时推送消息通知</b>
+        <span>${enabledOn ? "关闭后仅静默入库记录，不触发外部渠道与 Webhook 推送" : "当前已关闭推送，仅在软件内静默记录数据"}</span>
+      </span>
+    </label>
+    ${enabledOn ? `
+    <div class="mn-section">
+      <div class="mn-sec-head">
+        <span class="mn-sec-title">指定通知渠道 <small>${selectedCh.size ? `已定向选择 ${selectedCh.size} 个渠道` : `不选则推送给所有订阅「${esc(schema.event_label)}」的已启用渠道`}</small></span>
+        <div class="mn-sec-actions">
+          ${selectedCh.size ? `<button type="button" class="ghost sm" data-mn-clear-ch>改为全部订阅</button>` : ""}
+          <button type="button" class="ghost sm" data-mn-manage-ch>管理渠道</button>
+        </div>
+      </div>
+      ${channelHtml}
+    </div>
+    <div class="mn-section">
+      <div class="mn-sec-head">
+        <span class="mn-sec-title">通知内容数据信息 <small>自由勾选推送消息里携带的数据项（已选 ${selectedFields.size} 项）</small></span>
+        <button type="button" class="ghost sm" data-mn-reset-payload>恢复默认</button>
+      </div>
+      ${fieldsHtml}
+      <div class="form-grid cols-3 mn-payload-inputs">
+        <div class="form-field">
+          <label for="${esc(containerId)}-prefix">自定义标题前缀（可选）</label>
+          <input id="${esc(containerId)}-prefix" data-mn-prefix maxlength="40" value="${esc(state.notify_payload.title_prefix || "")}" placeholder="如：高意向线索 / 竞品监测">
+        </div>
+        <div class="form-field">
+          <label for="${esc(containerId)}-max">单次最多展示条数</label>
+          <input id="${esc(containerId)}-max" data-mn-max type="number" min="1" max="20" step="1" inputmode="numeric" value="${state.notify_payload.max_items}">
+          <div class="field-help">1 ~ 20 条，超出自动汇总</div>
+        </div>
+        <div class="form-field">
+          <label for="${esc(containerId)}-limit">单条文案字数上限</label>
+          <input id="${esc(containerId)}-limit" data-mn-limit type="number" min="20" max="300" step="10" inputmode="numeric" value="${state.notify_payload.text_limit}">
+          <div class="field-help">20 ~ 300 字，避免刷屏</div>
+        </div>
+      </div>
+    </div>
+    <div class="mn-preview" aria-live="polite">
+      <div class="mn-preview-head">
+        <span>${ic("i-eye")} 推送样式实时预览（与 Bark / 飞书 / 钉钉 / TG 实收一致）</span>
+        ${preview.hasUrl ? `<span class="mn-preview-tag">${ic("i-link")} 底部附带直达跳转</span>` : `<span class="mn-preview-tag is-mut">不附带外链</span>`}
+      </div>
+      <div class="mn-preview-card">
+        <div class="mn-preview-title" data-mn-prev-title>${esc(preview.title)}</div>
+        <pre class="mn-preview-body" data-mn-prev-body>${esc(preview.body)}</pre>
+        ${preview.hasUrl ? `<div class="mn-preview-link" data-mn-prev-link>${ic("i-link")}<span class="mn-preview-link-label">查看详情</span><span class="mn-preview-link-url">${esc(preview.url)}</span></div>` : ""}
+      </div>
+    </div>` : ""}
+  </div>`;
+
+  const enabledInput = host.querySelector("[data-mn-enabled]");
+  if (enabledInput) {
+    enabledInput.addEventListener("change", () => {
+      state.notify_enabled = Boolean(enabledInput.checked);
+      _renderMonitorNotifyEditor(containerId);
+    });
+  }
+  host.querySelectorAll("[data-mn-ch]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const cid = Number(btn.dataset.mnCh);
+      if (!cid) return;
+      const list = state.notify_channel_ids || [];
+      state.notify_channel_ids = list.includes(cid) ? list.filter(x => x !== cid) : [...list, cid];
+      _renderMonitorNotifyEditor(containerId);
+    });
+  });
+  const clearChBtn = host.querySelector("[data-mn-clear-ch]");
+  if (clearChBtn) {
+    clearChBtn.addEventListener("click", () => {
+      state.notify_channel_ids = [];
+      _renderMonitorNotifyEditor(containerId);
+    });
+  }
+  const manageChBtn = host.querySelector("[data-mn-manage-ch]");
+  if (manageChBtn) {
+    manageChBtn.addEventListener("click", _mnJumpToNotifications);
+  }
+  host.querySelectorAll("[data-mn-field]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.mnField;
+      if (!key) return;
+      const cur = state.notify_payload.fields || [];
+      if (cur.includes(key)) {
+        if (cur.length <= 1) {
+          toast("请至少保留一项通知内容数据字段", "err");
+          return;
+        }
+        state.notify_payload.fields = cur.filter(k => k !== key);
+      } else {
+        const order = (schema.fields || []).map(f => f.key);
+        const set = new Set([...cur, key]);
+        state.notify_payload.fields = order.filter(k => set.has(k));
+      }
+      _renderMonitorNotifyEditor(containerId);
+    });
+  });
+  const resetPayloadBtn = host.querySelector("[data-mn-reset-payload]");
+  if (resetPayloadBtn) {
+    resetPayloadBtn.addEventListener("click", () => {
+      state.notify_payload = {
+        title_prefix: "",
+        max_items: schema.default_max_items || 6,
+        text_limit: schema.default_text_limit || 60,
+        fields: [...(schema.default_fields || [])],
+      };
+      _renderMonitorNotifyEditor(containerId);
+    });
+  }
+  const syncLivePreview = () => {
+    const pv = _mnPreviewText(state);
+    const tEl = host.querySelector("[data-mn-prev-title]");
+    const bEl = host.querySelector("[data-mn-prev-body]");
+    if (tEl) tEl.textContent = pv.title;
+    if (bEl) bEl.textContent = pv.body;
+  };
+  const prefixEl = host.querySelector("[data-mn-prefix]");
+  if (prefixEl) {
+    prefixEl.addEventListener("input", () => {
+      state.notify_payload.title_prefix = prefixEl.value.trim().slice(0, 40);
+      syncLivePreview();
+    });
+  }
+  const maxEl = host.querySelector("[data-mn-max]");
+  if (maxEl) {
+    maxEl.addEventListener("input", () => {
+      const n = Number(maxEl.value);
+      if (Number.isFinite(n) && n >= 1 && n <= 20) {
+        state.notify_payload.max_items = Math.round(n);
+        syncLivePreview();
+      }
+    });
+    maxEl.addEventListener("change", () => {
+      const n = Math.max(1, Math.min(20, Math.round(Number(maxEl.value) || schema.default_max_items || 6)));
+      state.notify_payload.max_items = n;
+      maxEl.value = String(n);
+      syncLivePreview();
+    });
+  }
+  const limitEl = host.querySelector("[data-mn-limit]");
+  if (limitEl) {
+    limitEl.addEventListener("input", () => {
+      const n = Number(limitEl.value);
+      if (Number.isFinite(n) && n >= 20 && n <= 300) {
+        state.notify_payload.text_limit = Math.round(n);
+        syncLivePreview();
+      }
+    });
+    limitEl.addEventListener("change", () => {
+      const n = Math.max(20, Math.min(300, Math.round(Number(limitEl.value) || schema.default_text_limit || 60)));
+      state.notify_payload.text_limit = n;
+      limitEl.value = String(n);
+      syncLivePreview();
+    });
+  }
+}
+
+function mountMonitorNotifyEditor(containerId, kind, initial = {}) {
+  const state = _mnNormalizeState(kind, initial);
+  _MN_STATES.set(containerId, state);
+  _renderMonitorNotifyEditor(containerId);
+  if (!_MN_CHANNELS_LOADED) ensureMonitorNotifyData(false);
+}
+
+function readMonitorNotifyEditor(containerId) {
+  const state = _MN_STATES.get(containerId);
+  if (!state) {
+    return { notify_enabled: true, notify_channel_ids: [], notify_payload: null };
+  }
+  const schema = _mnSchema(state.kind);
+  return {
+    notify_enabled: Boolean(state.notify_enabled),
+    notify_channel_ids: [...(state.notify_channel_ids || [])],
+    notify_payload: {
+      title_prefix: String(state.notify_payload.title_prefix || "").trim().slice(0, 40),
+      max_items: Math.max(1, Math.min(20, Math.round(Number(state.notify_payload.max_items) || schema.default_max_items || 6))),
+      text_limit: Math.max(20, Math.min(300, Math.round(Number(state.notify_payload.text_limit) || schema.default_text_limit || 60))),
+      fields: (state.notify_payload.fields && state.notify_payload.fields.length)
+        ? [...state.notify_payload.fields]
+        : [...(schema.default_fields || [])],
+    },
+  };
+}
+
+function resetMonitorNotifyEditor(containerId, kind) {
+  mountMonitorNotifyEditor(containerId, kind, {
+    platform: typeof PLATFORM !== "undefined" ? PLATFORM : "douyin",
+    notify_enabled: true,
+    notify_channel_ids: [],
+    notify_payload: null,
+  });
+}
+
+function syncMonitorNotifyEditors(markChannelsLoaded = false) {
+  if (markChannelsLoaded) _MN_CHANNELS_LOADED = true;
+  for (const [containerId, state] of _MN_STATES.entries()) {
+    if (!$(containerId)) {
+      _MN_STATES.delete(containerId);
+      continue;
+    }
+    if (["t-notify-cfg", "w-notify-cfg", "d-w-notify-cfg"].includes(containerId) && typeof PLATFORM !== "undefined") {
+      state.platform = PLATFORM;
+    }
+    _renderMonitorNotifyEditor(containerId);
+  }
+}
+
+function initInlineMonitorNotifyEditors() {
+  const pairs = [
+    ["t-notify-cfg", "monitor"],
+    ["w-notify-cfg", "comment"],
+    ["d-w-notify-cfg", "danmaku"],
+  ];
+  for (const [id, kind] of pairs) {
+    if ($(id) && !_MN_STATES.has(id)) {
+      mountMonitorNotifyEditor(id, kind, {
+        platform: typeof PLATFORM !== "undefined" ? PLATFORM : "douyin",
+      });
+    } else if ($(id) && _MN_STATES.has(id)) {
+      const st = _MN_STATES.get(id);
+      if (typeof PLATFORM !== "undefined" && st.platform !== PLATFORM) {
+        st.platform = PLATFORM;
+        _renderMonitorNotifyEditor(id);
+      }
+    }
+  }
+  ensureMonitorNotifyData(false);
+}
+
+function monitorNotifyRowBadge(item) {
+  if (!item) return "";
+  if (item.notify_enabled === false) {
+    return `<div class="mn-row-badge is-muted" title="已关闭此监控的消息通知，仅静默记录">${ic("i-bell")}<span>通知已关闭</span></div>`;
+  }
+  const bound = Array.isArray(item.bound_channels) ? item.bound_channels : [];
+  const ids = Array.isArray(item.notify_channel_ids) ? item.notify_channel_ids : [];
+  const prefix = String(item.notify_payload?.title_prefix || "").trim();
+  if (bound.length > 0) {
+    const names = bound.slice(0, 2).map(c => c.name || c.type).join("、");
+    const extra = bound.length > 2 ? ` 等 ${bound.length} 个` : "";
+    const tip = bound.map(c => (c.name || c.type) + (c.enabled === false ? "(停用)" : "")).join("、");
+    return `<div class="mn-row-badge is-targeted" title="定向推送渠道：${esc(tip)}">${ic("i-bell")}<span>推送：${esc(names)}${extra}${prefix ? ` · ${esc(prefix)}` : ""}</span></div>`;
+  }
+  if (ids.length > 0) {
+    return `<div class="mn-row-badge is-warn" title="指定的通知渠道可能已被删除，请点击「编辑」重新选择">${ic("i-bell")}<span>指定渠道已失效</span></div>`;
+  }
+  if (prefix) {
+    return `<div class="mn-row-badge" title="全部订阅渠道 · 标题前缀：${esc(prefix)}">${ic("i-bell")}<span>前缀：${esc(prefix)}</span></div>`;
+  }
+  return "";
+}
+
 // 13-monitors-contents.js — 主页作品监控目标管理、已捕获内容库检索、批量操作与本地文件定位。
+let _MON_BATCH_MODE = false;
+function toggleMonitorBatchMode(force) {
+  _MON_BATCH_MODE = typeof force === "boolean" ? force : !_MON_BATCH_MODE;
+  const singleWrap = $("t-single-wrap"), batchWrap = $("t-batch-wrap"), btn = $("t-batch-toggle");
+  const aliasInput = $("t-alias"), feedback = $("t-url-feedback");
+  if (singleWrap) singleWrap.hidden = _MON_BATCH_MODE;
+  if (batchWrap) batchWrap.hidden = !_MON_BATCH_MODE;
+  if (btn) {
+    btn.classList.toggle("is-active", _MON_BATCH_MODE);
+    const label = btn.querySelector("span");
+    if (label) label.textContent = _MON_BATCH_MODE ? "返回单条输入" : "多行批量导入";
+  }
+  if (aliasInput) {
+    aliasInput.disabled = _MON_BATCH_MODE;
+    if (_MON_BATCH_MODE) aliasInput.value = "";
+    aliasInput.placeholder = _MON_BATCH_MODE ? "批量导入时跳过管理别名" : "如：体育主号";
+  }
+  if (feedback) {
+    feedback.textContent = _MON_BATCH_MODE
+      ? "每行一条创作者主页链接、分享文案或 ID（最多 100 条），共用下方账号、频率、下载与通知配置，重复项自动跳过"
+      : "支持完整分享文案、主页长链、平台短链或用户 ID";
+  }
+  if (_MON_BATCH_MODE) $("t-urls-batch")?.focus();
+  else $("t-url")?.focus();
+}
 async function addMonitor() {
   const btn = evtBtn() || document.querySelector('button[onclick="addMonitor()"]');
   if (btn?.disabled) return;
-  await withBusy(btn, "识别中", async () => {
-  const normalizedTarget = await normalizeMonitorTarget(null, { quiet: true, toastErrors: true });
-  if (normalizedTarget === null) return;
-  const url_or_secuid = $("t-url").value.trim();
-  if (!url_or_secuid) { toast("请输入创作者主页链接 / 短链 / ID", "err"); return; }
-  if (MONITOR_ACCOUNT_REQUIRED.includes(PLATFORM) && !$("t-acc").value) {
-    const platformName = PF_NAME[PLATFORM] || "当前平台";
-    const available = ACCOUNTS.filter(a => a.status === "active" && (a.has_storage || a.has_creator));
-    if (!available.length) { toast(`请先在「账号矩阵」里完成${platformName}登录`, "err"); switchTab("accounts"); return; }
-    toast(`${platformName}主页作品监控必须选择一个已登录账号`, "err"); return;
+  const platform = PLATFORM;
+  const account = $("t-acc").value;
+  if (MONITOR_ACCOUNT_REQUIRED.includes(platform) && !account) {
+    toast($("t-acc").options.length > 1 ? "请选择监控账号" : "请先在账号矩阵登录" + PF_NAME[platform] + "账号", "err");
+    return;
   }
+  let interval;
+  try { interval = monitorIntervalSeconds("t-interval"); }
+  catch (error) { toast(error.message, "err"); return; }
+  const invalid = checkTaskNumbers(["t-recent-days", "t-min-likes", "t-min-comments"]);
+  if (invalid) { invalid.focus(); return; }
   const downloadMode = $("t-download").value;
-  $("add-msg").textContent = "解析中…";
-  await withBusy(btn, "解析中", async () => {
+  const sharedPayload = {
+    platform: PLATFORM, target_kind: "creator",
+    account_id: PLATFORM === "shipinhao" ? null : ($("t-acc").value ? +$("t-acc").value : null),
+    interval_seconds: interval,
+    initial_backfill_count: !["xhs", "rednote"].includes(PLATFORM)
+      ? ($("t-backfill").value === "" ? null : +$("t-backfill").value) : 0,
+    download_dir: downloadMode === "none" ? "" : $("t-dir").value.trim(),
+    video_quality: QUALITY_PLATFORMS.includes(PLATFORM) && downloadMode !== "none" && downloadMode !== "images" ? $("t-quality").value : "",
+    download_enabled: downloadMode !== "none",
+    media_filter: downloadMode === "none" ? "all" : downloadMode,
+    download_keywords: downloadMode === "none" ? [] : parseDownloadKeywords($("t-dl-keywords")?.value),
+    max_scrolls: +$("t-max-scrolls").value,
+    max_items_per_scan: +$("t-max-items").value,
+    record_media_filter: $("t-record-media").value,
+    recent_days: Math.max(0, +$("t-recent-days").value || 0),
+    min_like_count: Math.max(0, +$("t-min-likes").value || 0),
+    min_comment_count: Math.max(0, +$("t-min-comments").value || 0),
+    include_keywords: parseDanmakuKeywords($("t-include-keywords").value),
+    exclude_keywords: parseDanmakuKeywords($("t-exclude-keywords").value),
+    group_name: getMetaValue("t-group").trim(),
+    tags: parseTags(getMetaValue("t-tags")),
+    ...readMonitorNotifyEditor("t-notify-cfg"),
+  };
+
+  if (_MON_BATCH_MODE) {
+    const rawLines = [...new Set(
+      ($("t-urls-batch")?.value || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+    )];
+    if (!rawLines.length) {
+      toast("请在文本框内每行粘贴一个创作者主页链接、短链或 ID", "err");
+      $("t-urls-batch")?.focus();
+      return;
+    }
+    if (rawLines.length > 100) {
+      toast(`单次批量导入最多 100 条（当前 ${rawLines.length} 条），请分批提交`, "err");
+      return;
+    }
+    $("add-msg").textContent = `正在批量解析 ${rawLines.length} 条主页目标…`;
+    await withBusy(btn, "批量导入中", async () => {
+      try {
+        const r = await api("/api/monitors/batch", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url_or_secuids: rawLines, ...sharedPayload }),
+        });
+        const created = Number(r.created || 0);
+        const dup = Number(r.skipped_duplicate || 0);
+        const failed = Number(r.failed || 0);
+        const failedInputs = Array.isArray(r.errors) ? r.errors.map(e => e.input).filter(Boolean) : [];
+        if ($("t-urls-batch")) $("t-urls-batch").value = failed > 0 ? failedInputs.join("\n") : "";
+        const summary = `新增 ${created} 条` + (dup ? `，跳过重复 ${dup} 条` : "") + (failed ? `，失败 ${failed} 条` : "");
+        $("add-msg").textContent = summary;
+        const firstErr = failed > 0 && r.errors?.[0]?.error ? `（首个失败原因：${r.errors[0].error}）` : "";
+        toast(`批量导入完成：${summary}${firstErr}`, failed && !created ? "err" : (failed ? "info" : "ok"), failed ? 7000 : 4000);
+        if (created > 0) globalThis.CreatorHubWorkbench?.completed?.("monitors");
+      } catch (e) {
+        $("add-msg").textContent = "批量导入失败: " + e.message;
+        toast("批量导入失败:" + e.message, "err");
+      }
+      refreshMonitors();
+    });
+    return;
+  }
+
+  if (!$("t-url").value.trim()) { toast("请输入创作者主页链接 / 短链 / ID", "err"); $("t-url").focus(); return; }
+  await withBusy(btn, "识别中", async () => {
     try {
+      const normalizedTarget = await normalizeMonitorTarget(null, { quiet: true, toastErrors: true });
+      if (!normalizedTarget || platform !== PLATFORM || account !== $("t-acc").value) return;
+      const url_or_secuid = $("t-url").value.trim();
+      $("add-msg").textContent = "解析中…";
       await api("/api/monitors", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          url_or_secuid, platform: PLATFORM, target_kind: "creator",
-          account_id: PLATFORM === "shipinhao" ? null : ($("t-acc").value ? +$("t-acc").value : null),
-          interval_seconds: monitorIntervalSeconds("t-interval"),
-          initial_backfill_count: !["xhs", "rednote"].includes(PLATFORM)
-            ? ($("t-backfill").value === "" ? null : +$("t-backfill").value) : 0,
-          download_dir: downloadMode === "none" ? "" : $("t-dir").value.trim(),
-          video_quality: QUALITY_PLATFORMS.includes(PLATFORM) && downloadMode !== "none" && downloadMode !== "images" ? $("t-quality").value : "",
-          download_enabled: downloadMode !== "none",
-          media_filter: downloadMode === "none" ? "all" : downloadMode,
-          download_keywords: downloadMode === "none" ? [] : parseDownloadKeywords($("t-dl-keywords")?.value),
-          max_scrolls: +$("t-max-scrolls").value,
-          max_items_per_scan: +$("t-max-items").value,
-          record_media_filter: $("t-record-media").value,
-          recent_days: Math.max(0, +$("t-recent-days").value || 0),
-          min_like_count: Math.max(0, +$("t-min-likes").value || 0),
-          min_comment_count: Math.max(0, +$("t-min-comments").value || 0),
-          include_keywords: parseDanmakuKeywords($("t-include-keywords").value),
-          exclude_keywords: parseDanmakuKeywords($("t-exclude-keywords").value),
-          alias: $("t-alias").value.trim(), group_name: getMetaValue("t-group").trim(),
-          tags: parseTags(getMetaValue("t-tags")),
+          url_or_secuid,
+          ...sharedPayload,
+          alias: $("t-alias").value.trim(),
         }),
       });
       ["t-url", "t-dir", "t-alias", "t-dl-keywords"].forEach(id => { if ($(id)) $(id).value = ""; });
       setMetaValue("t-group", ""); setMetaValue("t-tags", "");
+      resetMonitorNotifyEditor("t-notify-cfg", "monitor");
       resetMonitorTargetState();
+      updateTaskSummary();
       $("add-msg").textContent = "已添加 ✓";
       toast("已开始主页作品监控", "ok");
       globalThis.CreatorHubWorkbench?.completed?.("monitors");
     } catch (e) { $("add-msg").textContent = "失败: " + e.message; toast("添加失败:" + e.message, "err"); }
-  });
-  refreshMonitors();
+    refreshMonitors();
   });
 }
 function numericSelectOptions(current, choices, unit = "") {
@@ -16061,8 +17670,10 @@ function monitorIntervalText(seconds) {
   if (left) parts.push(`${left} 秒`);
   return parts.join(" ");
 }
-function monitorIntervalOptions(current, allowGlobal = false) {
-  const choices = [1, 5, 10, 15, 30, 60, 300, 600, 1800, 3600, 21600, 86400]
+const HOME_INTERVALS = [60, 300, 600, 900, 1800, 3600, 21600, 86400];
+function monitorIntervalOptions(current, allowGlobal = false, home = false) {
+  const choices = (home ? HOME_INTERVALS
+    : [1, 5, 10, 15, 30, 60, 300, 600, 1800, 3600, 21600, 86400])
     .map(seconds => [seconds, `每 ${monitorIntervalText(seconds)}`]);
   if (allowGlobal) choices.unshift([0, "跟随全局设置"]);
   const selected = choices.some(([seconds]) => seconds === Number(current)) ? String(current) : "custom";
@@ -16072,7 +17683,7 @@ function monitorIntervalOptions(current, allowGlobal = false) {
 }
 function setupMonitorInterval(id, seconds, allowGlobal = false) {
   const select = $(id);
-  select.innerHTML = monitorIntervalOptions(seconds, allowGlobal);
+  select.innerHTML = monitorIntervalOptions(seconds, allowGlobal, ["t-interval", "em-interval"].includes(id));
   select.dataset.allowGlobalInterval = String(allowGlobal);
   select.insertAdjacentHTML("afterend", `<div id="${id}-custom" class="monitor-interval-custom" hidden>
     <div class="form-field"><label for="${id}-amount">间隔数值</label>
@@ -16105,25 +17716,27 @@ function setupMonitorInterval(id, seconds, allowGlobal = false) {
   amount.addEventListener("input", () => setFieldError(amount, ""));
   sync();
 }
-function monitorIntervalSeconds(id) {
+function monitorIntervalSeconds(id, quiet = false) {
   const select = $(id), custom = select.value === "custom";
   const input = custom ? $(id + "-amount") : select;
+  if (!input && quiet) return null;
   const raw = input.value.trim();
   const scale = custom ? Number($(id + "-unit").value) : 1;
   const seconds = Number(raw) * scale, rounded = Math.round(seconds);
   if (!custom && raw === "0" && select.dataset.allowGlobalInterval === "true") return 0;
   if (!raw || ![1, 60].includes(scale) || !Number.isFinite(seconds)
       || rounded < 1 || rounded > 86400 || Math.abs(seconds - rounded) > 1e-6) {
+    if (quiet) return null;
     const message = "请输入 1–86400 秒的间隔，换算后须为整秒";
     setFieldError(input, message); input.focus();
     uiEditorError(message, input.id);
   }
-  setFieldError(input, "");
+  if (!quiet) setFieldError(input, "");
   return rounded;
 }
 async function editMonitor(id) {
   const item = monitorById(id); if (!item) return;
-  const accounts = _preferCrawlAccounts(ACCOUNTS.filter(a => a.platform === item.platform && a.status !== "invalid"));
+  const accounts = monitorAccounts(item.platform);
   const supportsQuality = QUALITY_PLATFORMS.includes(item.platform);
   const accountOptions = accOptions(accounts, item.account_id ? "保持当前绑定" : "不指定账号", { preferCrawler: true });
   const intervalOptions = monitorIntervalOptions(item.interval_seconds || 300);
@@ -16192,6 +17805,7 @@ async function editMonitor(id) {
         min_comment_count: Math.max(0, +$("em-min-comments").value || 0),
         include_keywords: parseDanmakuKeywords($("em-include-keywords").value),
         exclude_keywords: parseDanmakuKeywords($("em-exclude-keywords").value),
+        ...readMonitorNotifyEditor("em-notify-cfg"),
       };
       if ($("em-backfill")) result.initial_backfill_count = +$("em-backfill").value;
       return result;
@@ -16244,8 +17858,16 @@ async function editMonitor(id) {
           <input id="em-dl-keywords" maxlength="600" placeholder="多个词用逗号分隔，任一命中即下载，不区分大小写">
           <div class="field-help">未命中关键词的作品照常入库元数据（仅记录），不下载媒体。</div></div>
         <div id="em-dir-wrap"><label class="field" for="em-dir">下载目录</label>
-          <input id="em-dir" value="${esc(item.download_dir || "")}" placeholder="留空跟随全局默认"></div>
+          <div class="dir-picker-row is-compact">
+            <input id="em-dir" value="${esc(item.download_dir || "")}" placeholder="留空跟随全局默认" autocomplete="off" spellcheck="false">
+            <button type="button" class="ghost sm dir-pick-btn" onclick="pickDownloadDir('em-dir', { title: '选择监控目标下载目录' })" title="选择外部文件夹"><svg aria-hidden="true"><use href="#i-folder"/></svg><span>选择</span></button>
+          </div></div>
+      </fieldset>
+      <fieldset class="monitor-config-group">
+        <legend>通知渠道与推送内容</legend>
+        <div id="em-notify-cfg"></div>
       </fieldset>`;
+    mountMonitorNotifyEditor("em-notify-cfg", "monitor", item);
     enhanceMetaControl($("em-group"), "group"); enhanceMetaControl($("em-tags"), "tags");
     setMetaValue("em-group", item.group_name || ""); setMetaValue("em-tags", itemTags(item).join(","));
     setupMonitorInterval("em-interval", item.interval_seconds || 300);
@@ -16348,6 +17970,77 @@ function updateMonSelBar() {
   const sa = $("mon-selall");
   if (sa) { sa.checked = allSel; sa.indeterminate = selectedInView > 0 && !allSel; sa.disabled = ids.length === 0; }
 }
+async function monBatchToggle(enabled) {
+  if (!selMon.size) return;
+  const ids = [...selMon];
+  const btn = evtBtn();
+  const label = enabled ? "启用" : "暂停";
+  await withBusy(btn, `${label}中`, async () => {
+    try {
+      const r = await api("/api/monitors/batch-update", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids, enabled: Boolean(enabled) }),
+      });
+      const updated = Number(r.updated || 0);
+      const skipped = Number(r.skipped || 0);
+      const firstErr = skipped && r.errors?.[0]?.error ? `（${r.errors[0].error}）` : "";
+      toast(`已批量${label} ${updated} 个主页监控` + (skipped ? `，跳过 ${skipped} 个${firstErr}` : ""), skipped && !updated ? "err" : "ok", skipped ? 6000 : 3500);
+      await refreshMonitors();
+    } catch (e) { toast(`批量${label}失败:` + e.message, "err"); }
+  });
+}
+async function monBatchReplaceAccount() {
+  if (!selMon.size) return;
+  if (PLATFORM === "shipinhao") {
+    toast("视频号主页监控走本机微信通道，无需切换网页账号", "info");
+    return;
+  }
+  const ids = [...selMon];
+  const required = MONITOR_ACCOUNT_REQUIRED.includes(PLATFORM);
+  const list = monitorAccounts(PLATFORM);
+  if (required && !list.length) {
+    toast(`当前平台暂无可用的${PF_NAME[PLATFORM] || ""}账号，请先在「账号矩阵」中登录`, "err");
+    return;
+  }
+  const placeholder = required
+    ? `请选择新的${PF_NAME[PLATFORM] || ""}账号`
+    : "解绑账号（改为匿名抓取）";
+  const value = await new Promise(res => {
+    _uiResolve = res; _uiCancelVal = null;
+    _uiGetVal = () => {
+      const raw = $("bm-account")?.value || "";
+      if (!raw) {
+        if (required) uiEditorError("请先选择一个可用账号", "bm-account");
+        return { clear_account: true };
+      }
+      return { account_id: +raw };
+    };
+    $("ui-body").innerHTML = `
+      <div>
+        <label class="field" for="bm-account">为选中的 ${ids.length} 个主页作品监控更换抓取账号</label>
+        <select id="bm-account">${accOptions(list, placeholder, { preferCrawler: true })}</select>
+        <p class="field-help" style="margin-top:8px">更换后将按新账号执行后续轮询，已采作品与本地素材保持不变；若目标账号下已存在同一主页监控将自动跳过。</p>
+      </div>`;
+    if (required && list.length) {
+      const preferred = list.find(a => String(a.account_role || "hybrid").toLowerCase() !== "publish") || list[0];
+      $("bm-account").value = String(preferred.id);
+    }
+    enhanceSelect($("bm-account"));
+    _uiOpen("批量更换抓取账号", `将同时修改选中的 ${ids.length} 条主页作品监控的绑定账号。`, {
+      okText: "确认换号", icon: "i-user",
+      submit: payload => api("/api/monitors/batch-update", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids, ...payload }),
+      }),
+    });
+  });
+  if (value === null) return;
+  const updated = Number(value.updated || 0);
+  const skipped = Number(value.skipped || 0);
+  const firstErr = skipped && value.errors?.[0]?.error ? `（${value.errors[0].error}）` : "";
+  toast(`已为 ${updated} 个主页监控更换账号` + (skipped ? `，跳过 ${skipped} 个${firstErr}` : ""), skipped && !updated ? "err" : "ok", skipped ? 6000 : 3500);
+  await refreshMonitors();
+}
 async function monBatchDelete() {
   if (!selMon.size) return;
   const ids = [...selMon];
@@ -16414,11 +18107,15 @@ function monRow(t) {
     : t.enabled
     ? `<span class="pill active">监控中</span>`
     : `<span class="pill paused">已暂停</span>`;
+  const liveScan = window.CreatorHubProgress?.getTask?.("monitor_scan:" + t.id);
+  const scanRunning = _WATCHED_MONITOR_SCANS.has("monitor_scan:" + t.id)
+    || Boolean(liveScan && ["queued", "running"].includes(liveScan.status));
   return `<tr${selected ? ' class="is-selected"' : ""}>
     <td class="task-check-cell"><label class="task-selection" title="选择此主页作品监控"><input type="checkbox" data-id="${t.id}" aria-label="选择主页作品监控 ${esc(plainLabel)}" onchange="monToggleOne(${t.id}, this.checked)"${selected ? " checked" : ""}></label></td>
-    <td><div class="user-cell">${t.avatar ? `<img class="avatar" src="${esc(safeMediaUrl(t.avatar))}" alt="" referrerpolicy="no-referrer">` : `<span class="wb-avatar-fallback" style="width:30px;height:30px;flex:0 0 30px;font-size:13px;border-radius:50%" aria-hidden="true">${esc((plainLabel || "监").replace(/^#/, "").slice(0, 1))}</span>`}<div><span title="${esc(plainLabel)}">${label}</span>${t.alias ? `<div class="alias-line" title="${esc(t.alias)}">${esc(t.alias)}</div>` : ""}${accTag}</div></div></td>
+    <td><div class="user-cell">${t.avatar ? `<img class="avatar" src="${esc(safeMediaUrl(t.avatar))}" alt="" referrerpolicy="no-referrer">` : `<span class="wb-avatar-fallback" style="width:30px;height:30px;flex:0 0 30px;font-size:13px;border-radius:50%" aria-hidden="true">${esc((plainLabel || "监").replace(/^#/, "").slice(0, 1))}</span>`}<div><span title="${esc(plainLabel)}">${label}</span>${t.alias ? `<div class="alias-line" title="${esc(t.alias)}">${esc(t.alias)}</div>` : ""}${accTag}${monitorNotifyRowBadge(t)}</div></div></td>
     <td>${metaChips(t)}</td>
-    <td class="num"><button type="button" class="ghost sm monitor-record-link" data-monitor-records="${t.id}" onclick="showMonitorRecords(${t.id})">查看记录 <span>${t.content_count || 0}</span></button></td>
+    <td class="num"><button type="button" class="ghost sm monitor-record-link" data-monitor-records="${t.id}" onclick="showMonitorRecords(${t.id})">查看记录 <span>${t.content_count || 0}</span></button>
+      ${t.content_count ? `<button type="button" class="ghost sm" onclick="openMediaLibrary('monitor',null,${t.id})" title="查看该监控的本地素材">任务素材</button>` : ""}</td>
     <td class="num">${monitorIntervalText(t.interval_seconds)}</td>
     <td class="wrap" style="max-width:240px">
       <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center"><span class="pill q bare">${downloadLabel}</span>${showQualityPill ? `<span class="pill q bare">${QMAP[t.video_quality] || "默认画质"}</span>` : ""}${monitorStrategySummary(t)}</div>
@@ -16426,7 +18123,7 @@ function monRow(t) {
     <td class="mut">${t.last_scan_at ? new Date(t.last_scan_at + "Z").toLocaleString() : "—"}${t.last_error ? ` <span class="warn-ic" title="${esc(t.last_error)}">${ic("i-info")}</span>` : ""}${isLegacyKeyword || accBlocked ? "" : autoRunHint(t.next_auto_run_at)}</td>
     <td>${statusPill}</td>
     <td class="acttd">
-      ${isLegacyKeyword ? "" : `<button class="ghost sm" onclick="runNow(${t.id})">立即抓取</button>
+      ${isLegacyKeyword ? "" : `<button class="ghost sm"${scanRunning ? " disabled" : ""} onclick="runNow(${t.id})">${scanRunning ? '<span class="spin"></span>后台抓取中' : "立即抓取"}</button>
       <button class="ghost sm" onclick="editMonitor(${t.id})">编辑</button>
       <button class="ghost sm" onclick="toggleMon(${t.id})">${t.enabled ? "暂停" : "启用"}</button>`}
       <button class="ghost sm danger" onclick="delMon(${t.id})">${ic("i-trash")}删除</button>
@@ -16467,6 +18164,7 @@ function renderMonitorRows() {
   updateMonSelBar();
 }
 async function refreshMonitors() {
+  if (typeof initInlineMonitorNotifyEditors === "function") initInlineMonitorNotifyEditors();
   const isCurrent = beginViewRequest("monitors");
   let ts;
   try { ts = await api("/api/monitors?platform=" + PLATFORM); }
@@ -16481,6 +18179,7 @@ async function refreshMonitors() {
   renderMonitorRows();
 }
 const _WATCHED_MONITOR_SCANS = new Set();
+const _WATCHED_CONTENT_DOWNLOADS = new Set();
 function renderInlineDownloadProgHtml(recordId, downloadStatus = "", liveTask = null) {
   const prog = window.CreatorHubProgress;
   const task = liveTask || prog?.getTask?.("download:content:" + recordId);
@@ -16596,41 +18295,54 @@ window.addEventListener("creatorhub:progress:update", e => {
         else toast(`抓取完成,检查 ${r.scanned ?? r.new} 条，筛除 ${r.filtered || 0} 条，新增 ${r.new} 条`, "ok");
       }
     }
+    if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "monitors" && MONITORS.length) {
+      renderMonitorRows();
+    }
     return;
   }
-  if (task.category === "monitor_download" && typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "monitors") {
+  if (task.category === "monitor_download") {
     const recId = Number(task.extra?.record_id || String(task.task_key || "").split(":")[2] || 0);
-    if (!recId) return;
-    syncInlineDownloadPill(recId, task.status);
-    document.querySelectorAll(`[data-dl-prog="${recId}"]`).forEach(slot => {
-      slot.innerHTML = renderInlineDownloadProgHtml(recId, ["queued", "running"].includes(task.status) ? "downloading" : "", task);
-    });
-    if (["completed", "failed", "canceled"].includes(task.status)) {
-      scheduleLiveContentsRefresh(450);
+    if (_WATCHED_CONTENT_DOWNLOADS.has(task.task_key) && ["completed", "failed", "canceled"].includes(task.status)) {
+      _WATCHED_CONTENT_DOWNLOADS.delete(task.task_key);
+      if (task.status === "completed") toast("作品下载完成 ✓", "ok");
+      else if (task.status === "failed") toast("下载失败:" + (task.error || "下载未完成"), "err", 7000);
+    }
+    if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "monitors" && recId) {
+      syncInlineDownloadPill(recId, task.status);
+      document.querySelectorAll(`[data-dl-prog="${recId}"]`).forEach(slot => {
+        slot.innerHTML = renderInlineDownloadProgHtml(recId, ["queued", "running"].includes(task.status) ? "downloading" : "", task);
+      });
+      if (["completed", "failed", "canceled"].includes(task.status)) {
+        scheduleLiveContentsRefresh(450);
+      }
     }
   }
 });
 async function runNow(id) {
   const btn = evtBtn();
-  await withBusy(btn, "发起中", async () => {
-    try {
-      const r = await api("/api/monitors/" + id + "/run-now?async_mode=true", { method: "POST" });
-      if (r.async && r.queued) {
-        if (r.task_key) _WATCHED_MONITOR_SCANS.add(r.task_key);
-        toast(r.already_running ? "该监控正在后台抓取中，可在右上角「活动中心」查看进度" : "已开始后台抓取，可在右上角「活动中心」查看实时进度", "info", 4500);
-        return;
-      }
-      if (r.skipped) toast(r.reason || "本轮已跳过，请查看监控状态", "info", 6000);
-      else if (r.partial) toast(`部分完成：已获取 ${r.captured ?? r.new} 条作品，${r.failed || 0} 条详情失败。${r.error || ""}`, "info", 10000);
-      else if (r.error) toast("抓取未成功:" + r.error, "err", 10000);
-      else if (r.refreshed) toast(`抓取完成，新增 ${r.new} 条记录；已刷新 ${r.refreshed} 条失败记录的访问参数，可在作品记录中手动重试。`, "info", 10000);
-      else if ((r.scanned ?? 0) === 0 && (r.new ?? 0) === 0 && !r.filtered && (r.backfill_count === 0 || monitorById(id)?.initial_backfill_count === 0)) {
-        toast("未抓取到作品：当前「首次历史回填」为“不回填历史(0 条)”，仅监控新建之后的新发布；可在「编辑」中改为“最近 5 条”后重抓。", "info", 8000);
-      }
-      else toast(`抓取完成,检查 ${r.scanned ?? r.new} 条，筛除 ${r.filtered || 0} 条，新增 ${r.new} 条`, "ok");
-      refreshMonitors(); refreshContents();
-    } catch (e) { toast("抓取失败:" + e.message, "err"); }
-  });
+  const restore = btnLoading(btn, "提交中");
+  try {
+    const r = await api("/api/monitors/" + id + "/run-now?async_mode=true", { method: "POST", quiet: true });
+    if (r.async && r.queued) {
+      if (r.task_key) _WATCHED_MONITOR_SCANS.add(r.task_key);
+      renderMonitorRows();
+      toast(r.already_running ? "该监控正在后台抓取中，可在右上角「活动中心」查看进度" : "已开始后台抓取，可在右上角「活动中心」查看实时进度", "info", 4500);
+      return;
+    }
+    if (r.skipped) toast(r.reason || "本轮已跳过，请查看监控状态", "info", 6000);
+    else if (r.partial) toast(`部分完成：已获取 ${r.captured ?? r.new} 条作品，${r.failed || 0} 条详情失败。${r.error || ""}`, "info", 10000);
+    else if (r.error) toast("抓取未成功:" + r.error, "err", 10000);
+    else if (r.refreshed) toast(`抓取完成，新增 ${r.new} 条记录；已刷新 ${r.refreshed} 条失败记录的访问参数，可在作品记录中手动重试。`, "info", 10000);
+    else if ((r.scanned ?? 0) === 0 && (r.new ?? 0) === 0 && !r.filtered && (r.backfill_count === 0 || monitorById(id)?.initial_backfill_count === 0)) {
+      toast("未抓取到作品：当前「首次历史回填」为“不回填历史(0 条)”，仅监控新建之后的新发布；可在「编辑」中改为“最近 5 条”后重抓。", "info", 8000);
+    }
+    else toast(`抓取完成,检查 ${r.scanned ?? r.new} 条，筛除 ${r.filtered || 0} 条，新增 ${r.new} 条`, "ok");
+    refreshMonitors(); refreshContents();
+  } catch (e) {
+    toast("抓取失败:" + e.message, "err");
+  } finally {
+    restore();
+  }
 }
 async function toggleMon(id) { try { await api("/api/monitors/" + id + "/toggle", { method: "POST" }); refreshMonitors(); } catch (e) { toast("操作失败:" + e.message, "err"); } }
 async function delMon(id) { if (await uiConfirm({ title: "删除监控", message: "删除该监控?", okText: "删除", danger: true })) { try { await api("/api/monitors/" + id, { method: "DELETE" }); selMon.delete(id); toast("监控已删除", "ok"); refreshMonitors(); } catch (e) { toast("删除失败:" + e.message, "err"); } } }
@@ -16712,6 +18424,7 @@ function updateContentSelBar() {
   const ids = [...document.querySelectorAll(CONTENT_CBS)].map(cb => +cb.dataset.id).filter(Boolean);
   const allSel = ids.length > 0 && ids.every(id => selContent.has(id));
   const selectedOnPage = ids.filter(id => selContent.has(id)).length;
+  $("content-reuse").hidden = selectedOnPage === n && !CONTENTS.some(r => selContent.has(r.id) && r.download_status === "done" && r.local_path?.trim());
   const btn = $("content-selall-btn"); if (btn) btn.textContent = allSel ? "取消全选" : "全选";
   const sa = $("content-selall"); if (sa) { sa.checked = allSel; sa.indeterminate = selectedOnPage > 0 && !allSel; }
 }
@@ -16780,8 +18493,8 @@ function updateCommentSelBar() {
 }
 async function commentBatchDelete() {
   if (!selComment.size) return;
-  if (!await uiConfirm({ title: "批量删除评论", message: `删除选中的 ${selComment.size} 条评论?`, okText: "删除", danger: true })) return;
-  try { const r = await api("/api/comments/batch-delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: [...selComment] }) }); toast(`已删除 ${r.deleted} 条评论`, "ok"); selComment.clear(); refreshComments(); }
+  if (!await uiConfirm({ title: "批量删除评论", message: `确认删除选中的 ${selComment.size} 条评论吗？已去重游标会保留，不会重复采集旧评论。`, okText: "删除", danger: true })) return;
+  try { const r = await api("/api/comments/batch-delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: [...selComment] }) }); toast(`已删除 ${r.deleted} 条评论（去重游标已保留）`, "ok"); selComment.clear(); refreshComments(); refreshWatches(); }
   catch (e) { toast("批量删除失败:" + e.message, "err"); }
 }
 
@@ -16828,6 +18541,7 @@ function noteCard(r) {
         ${(hasLocal || ((PLATFORM === "twitter" || PLATFORM === "facebook") && r.desc)) ? `<button type="button" class="ghost sm ncard-icon-btn" onclick="openMediaInHubForTranscript('monitor',${r.id})" title="提取文案与AI拆解" aria-label="提取文案">${ic("i-captions")}</button>` : ""}
         ${hasLocal ? `<button type="button" class="ghost sm ncard-icon-btn" onclick="revealContentPath(${r.id},this)" title="打开文件夹" aria-label="打开文件夹">${ic("i-folder")}</button>` : ""}
         ${["failed", "skipped"].includes(r.download_status) ? `<button type="button" class="ghost sm" onclick="retryDl(${r.id})">${r.download_status === "skipped" ? "下载" : "重试"}</button>` : ""}
+        ${hasLocal ? `<button type="button" class="ghost sm" onclick="openMediaLibrary('monitor',${r.id})">复用素材</button>` : ""}
         ${canPickRepost ? `<button type="button" class="ghost sm" onclick="pickRepostTarget(${r.id})">转发</button>` : ""}
         ${(PLATFORM === "xhs" && r.download_status === "done") ? `<button type="button" class="ghost sm" onclick="repostDouyin(${r.id})">发抖音</button>` : ""}
         <button type="button" class="ghost sm danger ncard-icon-btn" onclick="delContent(${r.id})" title="删除" aria-label="删除">${ic("i-trash")}</button>
@@ -17007,6 +18721,7 @@ async function refreshContents(resetPage = false) {
       <td class="content-action-cell acttd">
         <div class="content-action-buttons">
           <button type="button" class="ghost sm content-icon-btn" onclick="openPreview(${r.id})" data-tip="站内预览" title="站内预览" aria-label="预览作品">${ic("i-eye")}</button>
+          ${hasLocal ? `<button type="button" class="ghost sm content-icon-btn" onclick="openMediaLibrary('monitor',${r.id})" title="复用素材" aria-label="复用素材">${ic("i-library")}</button>` : ""}
           ${(hasLocal || ((PLATFORM === "twitter" || PLATFORM === "facebook") && r.desc)) ? `<button type="button" class="ghost sm content-icon-btn" onclick="openMediaInHubForTranscript('monitor',${r.id})" data-tip="提取文案与AI拆解" title="提取文案与AI拆解" aria-label="提取文案">${ic("i-captions")}</button>` : ""}
           ${hasLocal ? `<button type="button" class="ghost sm content-icon-btn local-path-action reveal" onclick="revealContentPath(${r.id},this)" data-tip="在文件夹中显示" title="在文件夹中显示" aria-label="在文件夹中显示">${ic("i-folder")}</button>` : ""}
           ${["failed", "skipped"].includes(r.download_status) ? `<button type="button" class="ghost sm" onclick="retryDl(${r.id})">${r.download_status === "skipped" ? "下载" : "重试"}</button>` : ""}
@@ -17022,14 +18737,32 @@ async function refreshContents(resetPage = false) {
 }
 async function retryDl(id) {
   const btn = evtBtn();
-  await withBusy(btn, "重试中", async () => {
-    try {
-      const result = await api("/api/contents/" + id + "/retry-download", { method: "POST" });
-      if (!result.ok) throw new Error(result.error || "下载未完成");
-      toast("重试成功，作品已下载", "ok");
-    } catch (e) { toast("重试失败:" + e.message, "err", 7000); }
-  });
-  await refreshContents();
+  const restore = btnLoading(btn, "提交中");
+  try {
+    const result = await api("/api/contents/" + id + "/retry-download?async_mode=true", { method: "POST", quiet: true });
+    if (result?.async && result?.queued) {
+      if (result.task_key) _WATCHED_CONTENT_DOWNLOADS.add(result.task_key);
+      syncInlineDownloadPill(id, "queued");
+      document.querySelectorAll(`[data-dl-prog="${id}"]`).forEach(slot => {
+        slot.innerHTML = renderInlineDownloadProgHtml(id, "downloading");
+      });
+      toast(
+        result.already_running
+          ? "该作品正在后台下载队列中，可在右上角「活动中心」查看进度"
+          : "已加入后台下载队列，可在右上角「活动中心」查看实时进度",
+        "info",
+        4000,
+      );
+      return;
+    }
+    if (!result.ok) throw new Error(result.error || "下载未完成");
+    toast("重试成功，作品已下载", "ok");
+    await refreshContents();
+  } catch (e) {
+    toast("重试失败:" + e.message, "err", 7000);
+  } finally {
+    restore();
+  }
 }
 async function delContent(id) {
   if (!await uiConfirm({ title: "删除作品", message: "删除这条作品记录及其已下载的本地文件?", okText: "删除", danger: true })) return;
@@ -17073,6 +18806,15 @@ function openTranscriptSettingsSection() {
 }
 window.openTranscriptSettingsSection = openTranscriptSettingsSection;
 
+// Only record IDs cross the legacy UI boundary. The library resolves local files.
+window.openMediaLibrary = (kind = "", id = null, parent = null) => {
+  const platform = GLOBAL_MODE ? "" : PLATFORM;
+  const ids = Array.isArray(id) ? [...new Set(id.map(Number).filter(i => Number.isSafeInteger(i) && i > 0))] : null;
+  if (ids && (!ids.length || ids.length > 100)) return toast("每次请选择 1–100 条作品", "info");
+  const detail = { kind, id: ids ? null : id, ids, parent, platform };
+  window.dispatchEvent(new CustomEvent("creatorhub:media-library", { detail }));
+};
+
 function openMediaInHubForTranscript(sourceKind, sourceId, { autoExtract = true, presetId = "" } = {}) {
   const sid = Number(sourceId || 0);
   if (!sourceKind || !sid) return;
@@ -17104,10 +18846,9 @@ async function batchExtractFromModule(sourceKind, idsIterable) {
   const presets = TR_ALL_PRESETS.length
     ? TR_ALL_PRESETS
     : [
+        { id: "raw_verbatim", name: "纯原文逐字稿（不改写）" },
         { id: "clean_copy", name: "口播精校纯文案" },
         { id: "viral_breakdown", name: "爆款结构拆解" },
-        { id: "storyboard_script", name: "分镜逐字脚本表" },
-        { id: "cross_platform_rewrite", name: "跨平台二创改写" },
       ];
   const chosenPreset = await uiSelect({
     title: `批量提取文案与 AI 拆解（共 ${ids.length} 条）`,
@@ -17890,7 +19631,7 @@ async function manageTranscriptPresets() {
                 <button type="button" class="ghost sm" data-tp-edit="${idx}">编辑</button>
                 <button type="button" class="ghost sm danger" data-tp-del="${idx}">删除</button>
               </div>
-            </li>`).join("")}</ul>` : `<div class="mut" style="font-size:12px">还没有自定义预设；内置的 ${builtins.length} 套预设（精校文案 / 爆款拆解 / 分镜脚本 / 二创改写）可直接选用。</div>`}
+            </li>`).join("")}</ul>` : `<div class="mut" style="font-size:12px">还没有自定义预设；内置的 ${builtins.length} 套预设（纯原文逐字稿 / 精校文案 / 爆款拆解）可直接选用。</div>`}
         </div>
       </div>`;
     if (editingIndex >= 0 && working[editingIndex]) {
@@ -17978,6 +19719,82 @@ function populateDanmakuFacets() {
   populateWatchRecordSource("danmaku");
 }
 const selDanmakuWatch = new Set();
+const _WATCHED_COMMENT_SCANS = new Set();
+const _WATCHED_DANMAKU_SCANS = new Set();
+function _renderWatchScanBtnHtml(kind, id) {
+  const taskKey = (kind === "danmaku" ? "danmaku_watch_scan:" : "comment_watch_scan:") + id;
+  const live = window.CreatorHubProgress?.getTask?.(taskKey);
+  const running = Boolean(live && ["queued", "running"].includes(live.status));
+  const dataAttr = kind === "danmaku" ? `data-danmaku-scan-btn="${id}"` : `data-watch-scan-btn="${id}"`;
+  const fnName = kind === "danmaku" ? `scanDanmakuWatch(${id})` : `scanWatch(${id})`;
+  if (running) {
+    const tip = esc(live.phase_label || "正在后台抓取中，可在右上角「活动中心」查看进度");
+    return `<button class="ghost sm busy" ${dataAttr} disabled aria-busy="true" title="${tip}"><span class="spin"></span><span>后台抓取中</span></button>`;
+  }
+  return `<button class="ghost sm" ${dataAttr} onclick="${fnName}">立即抓取</button>`;
+}
+function _syncWatchScanBtnDom(kind, id, task) {
+  const attr = kind === "danmaku" ? `data-danmaku-scan-btn="${id}"` : `data-watch-scan-btn="${id}"`;
+  const running = Boolean(task && ["queued", "running"].includes(task.status));
+  document.querySelectorAll(`button[${attr}]`).forEach(btn => {
+    if (running) {
+      btn.disabled = true;
+      btn.classList.add("busy");
+      btn.setAttribute("aria-busy", "true");
+      btn.title = task.phase_label || "正在后台抓取中，可在右上角「活动中心」查看进度";
+      btn.innerHTML = `<span class="spin"></span><span>后台抓取中</span>`;
+    } else {
+      btn.disabled = false;
+      btn.classList.remove("busy");
+      btn.removeAttribute("aria-busy");
+      btn.removeAttribute("title");
+      btn.textContent = "立即抓取";
+    }
+  });
+}
+window.addEventListener("creatorhub:progress:update", e => {
+  const task = e?.detail?.task;
+  if (!task) return;
+  if (task.category === "comment_watch_scan") {
+    const wid = Number(task.extra?.watch_id || String(task.task_key || "").split(":")[1] || 0);
+    if (wid) _syncWatchScanBtnDom("comment", wid, task);
+    if (_WATCHED_COMMENT_SCANS.has(task.task_key) && ["completed", "failed", "canceled", "skipped"].includes(task.status)) {
+      _WATCHED_COMMENT_SCANS.delete(task.task_key);
+      const r = task.extra?.result;
+      if (task.status === "failed") {
+        toast("评论抓取未成功：" + (task.error || task.phase_label || "未知错误"), "err", 8000);
+      } else if (task.status === "skipped") {
+        toast(r?.reason || task.error || task.phase_label || "本轮抓取已跳过", "info", 6000);
+      } else {
+        const added = r?.new_comments ?? 0;
+        const suffix = (!added && r?.hint) ? `（${r.hint}）` : "";
+        toast(`评论抓取完成，新增 ${added} 条${suffix}`, "ok");
+      }
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "comments") {
+        refreshWatches();
+        refreshComments();
+      }
+    }
+  } else if (task.category === "danmaku_watch_scan") {
+    const wid = Number(task.extra?.watch_id || String(task.task_key || "").split(":")[1] || 0);
+    if (wid) _syncWatchScanBtnDom("danmaku", wid, task);
+    if (_WATCHED_DANMAKU_SCANS.has(task.task_key) && ["completed", "failed", "canceled", "skipped"].includes(task.status)) {
+      _WATCHED_DANMAKU_SCANS.delete(task.task_key);
+      const r = task.extra?.result;
+      if (task.status === "failed") {
+        toast("弹幕抓取未成功：" + (task.error || task.phase_label || "未知错误"), "err", 8000);
+      } else if (task.status === "skipped") {
+        toast(r?.reason || task.error || task.phase_label || "本轮抓取已跳过", "info", 6000);
+      } else {
+        toast("弹幕抓取完成，新增 " + (r?.new_danmaku ?? 0) + " 条", "ok");
+      }
+      if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "danmaku") {
+        refreshDanmakuWatches();
+        refreshDanmaku();
+      }
+    }
+  }
+});
 const DANMAKU_WATCH_CBS = '#danmaku-watch-table input[type="checkbox"][data-id]';
 function danmakuWatchToggleOne(id, on) {
   on ? selDanmakuWatch.add(id) : selDanmakuWatch.delete(id);
@@ -18092,7 +19909,7 @@ function danmakuWatchRow(w) {
   const selected = selDanmakuWatch.has(w.id);
   return '<tr' + (selected ? ' class="is-selected"' : '') + '>' +
     '<td class="task-check-cell"><label class="task-selection" title="选择此弹幕监控"><input type="checkbox" data-id="' + w.id + '" aria-label="选择弹幕监控 ' + base + '" onchange="danmakuWatchToggleOne(' + w.id + ', this.checked)"' + (selected ? ' checked' : '') + '></label></td>' +
-    '<td><div class="user-cell">' + avatar + '<div><span title="' + base + '">' + base + "</span>" + alias + accTag + scope + "</div></div></td>" +
+    '<td><div class="user-cell">' + avatar + '<div><span title="' + base + '">' + base + "</span>" + alias + accTag + scope + monitorNotifyRowBadge(w) + "</div></div></td>" +
     "<td>" + metaChips(w) + "</td>" +
     "<td>" + (w.kind === "video" ? "单条视频" : "账号作品") + ' · <span class="mut">' + source + "</span></td>" +
     `<td class="num"><button type="button" class="ghost sm monitor-record-link" data-danmaku-records="${w.id}" onclick="showWatchRecords('danmaku',${w.id})">查看记录 <span>${fmtNum(w.danmaku_count || 0)}</span></button></td>` +
@@ -18100,7 +19917,7 @@ function danmakuWatchRow(w) {
     '<td class="mut">' + (w.last_scan_at ? new Date(w.last_scan_at + "Z").toLocaleString() : "—") + error + (blocked ? "" : autoRunHint(w.next_auto_run_at)) + "</td>" +
     "<td>" + statusPill + "</td>" +
     '<td class="acttd">' +
-      '<button class="ghost sm" onclick="scanDanmakuWatch(' + w.id + ')">立即抓取</button>' +
+      _renderWatchScanBtnHtml("danmaku", w.id) +
       '<button class="ghost sm" onclick="editDanmakuWatch(' + w.id + ')">编辑</button>' +
       '<button class="ghost sm" onclick="toggleDanmakuWatch(' + w.id + ", " + (!w.enabled) + ')">' +
         (w.enabled ? "暂停" : "启用") + "</button>" +
@@ -18165,11 +19982,13 @@ async function addDanmakuWatch() {
           max_records_total: Math.max(0, +$("d-w-total-cap").value || 0),
           group_name: getMetaValue("d-w-group").trim(),
           tags: parseTags(getMetaValue("d-w-tags")),
+          ...readMonitorNotifyEditor("d-w-notify-cfg"),
         }),
       });
       ["d-w-url", "d-w-alias", "d-w-include", "d-w-exclude"].forEach(id => $(id).value = "");
       ["d-w-time-start", "d-w-time-end", "d-w-min-len", "d-w-max-len", "d-w-min-like", "d-w-scan-cap", "d-w-total-cap"].forEach(id => $(id).value = "0");
       setMetaValue("d-w-group", ""); setMetaValue("d-w-tags", "");
+      resetMonitorNotifyEditor("d-w-notify-cfg", "danmaku");
       resetDanmakuTargetState();
       $("d-w-msg").textContent = "已添加 ✓";
       toast("已开始监控弹幕", "ok");
@@ -18183,6 +20002,7 @@ async function addDanmakuWatch() {
   });
 }
 async function refreshDanmakuWatches() {
+  if (typeof initInlineMonitorNotifyEditors === "function") initInlineMonitorNotifyEditors();
   const isCurrent = beginViewRequest("danmaku-watches");
   if (!["douyin", "bilibili"].includes(PLATFORM)) {
     DANMAKU_WATCHES = [];
@@ -18238,6 +20058,7 @@ async function editDanmakuWatch(id) {
       min_like_count: Math.max(0, +$("edw-min-like").value || 0),
       max_records_per_scan: Math.max(0, +$("edw-scan-cap").value || 0),
       max_records_total: Math.max(0, +$("edw-total-cap").value || 0),
+      ...readMonitorNotifyEditor("edw-notify-cfg"),
     });
     $("ui-body").innerHTML = `
       <fieldset class="monitor-config-group"><legend>扫描范围</legend>
@@ -18267,7 +20088,11 @@ async function editDanmakuWatch(id) {
         </div>
         <div><label class="field" for="edw-include">包含关键词</label><input id="edw-include" value="${esc((item.include_keywords || []).join(","))}" placeholder="逗号分隔，命中任一项才保留"></div>
         <div><label class="field" for="edw-exclude">排除关键词</label><input id="edw-exclude" value="${esc((item.exclude_keywords || []).join(","))}" placeholder="逗号分隔，命中任一项则丢弃"></div>
+      </fieldset>
+      <fieldset class="monitor-config-group"><legend>通知渠道与推送内容</legend>
+        <div id="edw-notify-cfg"></div>
       </fieldset>`;
+    mountMonitorNotifyEditor("edw-notify-cfg", "danmaku", item);
     setupMonitorInterval("edw-interval", item.interval_seconds || 0, true);
     ["edw-interval", "edw-recent", "edw-days", "edw-depth", "edw-probe"].forEach(key => {
       const el = $(key); if (el) enhanceSelect(el);
@@ -18291,14 +20116,38 @@ async function editDanmakuWatch(id) {
 }
 async function scanDanmakuWatch(id) {
   const btn = evtBtn();
-  toast("抓取中…正在加载视频弹幕", "info", 7000);
-  await withBusy(btn, "抓取中", async () => {
-    try {
-      const result = await api("/api/danmaku-watches/" + id + "/scan-now", { method: "POST" });
-      toast("弹幕抓取完成,新增 " + (result.new_danmaku ?? 0) + " 条", "ok");
-    } catch (e) { toast("抓取失败:" + e.message, "err"); }
-  });
-  refreshDanmakuWatches(); refreshDanmaku();
+  if (btn?.disabled) return;
+  const restore = btnLoading(btn, "发起中");
+  let queuedBg = false;
+  try {
+    const result = await api("/api/danmaku-watches/" + id + "/scan-now?async_mode=true", {
+      method: "POST",
+      quiet: true,
+    });
+    if (result && result.async && result.queued) {
+      queuedBg = true;
+      if (result.task_key) _WATCHED_DANMAKU_SCANS.add(result.task_key);
+      _syncWatchScanBtnDom("danmaku", id, {
+        status: "running",
+        phase_label: "正在后台加载视频弹幕…",
+      });
+      toast(
+        result.already_running
+          ? "该弹幕监控已在后台抓取中，可在右上角「活动中心」查看进度"
+          : "已转入后台抓取弹幕，可在右上角「活动中心」查看实时进度",
+        "info",
+        4200,
+      );
+      return;
+    }
+    toast("弹幕抓取完成，新增 " + (result.new_danmaku ?? 0) + " 条", "ok");
+    refreshDanmakuWatches();
+    refreshDanmaku();
+  } catch (e) {
+    toast("抓取失败:" + e.message, "err");
+  } finally {
+    if (!queuedBg) restore();
+  }
 }
 async function toggleDanmakuWatch(id, on) {
   try {
@@ -18452,14 +20301,74 @@ async function clearDanmaku() {
 
 // ─── 评论监控(独立) ───
 const SRC = { public: "公开", creator: "创作中心" };
+let _WATCH_BATCH_MODE = false;
+function _formatCommentAgeBadge(mins) {
+  const m = Number(mins || 0);
+  if (!Number.isFinite(m) || m <= 0) return "";
+  if (m % 1440 === 0) return `${m / 1440}天内`;
+  if (m % 60 === 0) return `${m / 60}小时内`;
+  return `${m}分钟内`;
+}
+function _watchFilterSummaryHtml(w) {
+  const parts = [];
+  if (w.baseline_only) parts.push("首扫基线");
+  const ageText = _formatCommentAgeBadge(w.max_comment_age_minutes);
+  if (ageText) parts.push(ageText);
+  if (w.comment_scope === "top_only") parts.push("仅主评");
+  else if (w.comment_scope === "reply_only") parts.push("仅回复");
+  if (w.exclude_author_self) parts.push("排作者");
+  const inc = Array.isArray(w.include_keywords) ? w.include_keywords : [];
+  const exc = Array.isArray(w.exclude_keywords) ? w.exclude_keywords : [];
+  if (inc.length) parts.push(`含词(${inc.length})`);
+  if (exc.length) parts.push(`排词(${exc.length})`);
+  if (!parts.length) return "";
+  const fullTip = [
+    w.baseline_only ? "首次扫描仅建立基线" : "",
+    ageText ? `仅保留发表于 ${ageText} 的评论` : "",
+    w.comment_scope === "top_only" ? "仅采集一级主评论" : (w.comment_scope === "reply_only" ? "仅采集二级回复" : ""),
+    w.exclude_author_self ? "排除作者本人评论/回复" : "",
+    inc.length ? `包含关键词：${inc.join("、")}` : "",
+    exc.length ? `排除关键词：${exc.join("、")}` : "",
+  ].filter(Boolean).join(" · ");
+  return `<div class="mut" style="font-size:11px;margin-top:2px" title="${esc(fullTip)}">过滤：${esc(parts.join(" · "))}</div>`;
+}
+function toggleWatchBatchMode(force) {
+  _WATCH_BATCH_MODE = typeof force === "boolean" ? force : !_WATCH_BATCH_MODE;
+  const singleWrap = $("w-single-wrap"), batchWrap = $("w-batch-wrap"), btn = $("w-batch-toggle");
+  const aliasInput = $("w-alias"), feedback = $("w-url-feedback");
+  if (singleWrap) singleWrap.hidden = _WATCH_BATCH_MODE;
+  if (batchWrap) batchWrap.hidden = !_WATCH_BATCH_MODE;
+  if (btn) {
+    btn.classList.toggle("is-active", _WATCH_BATCH_MODE);
+    const label = btn.querySelector("span");
+    if (label) label.textContent = _WATCH_BATCH_MODE ? "返回单条输入" : "多行批量导入";
+  }
+  if (aliasInput) {
+    aliasInput.disabled = _WATCH_BATCH_MODE;
+    if (_WATCH_BATCH_MODE) aliasInput.value = "";
+    aliasInput.placeholder = _WATCH_BATCH_MODE ? "批量导入时跳过管理别名" : "如：618活动评论";
+  }
+  if (feedback) {
+    feedback.textContent = _WATCH_BATCH_MODE
+      ? "每行一条链接、分享文案或 ID（最多 100 条），共用下方账号、频率、过滤与通知配置，重复项自动跳过"
+      : "支持完整分享文案、作品链接、创作者主页、平台短链或 ID";
+  }
+  if (_WATCH_BATCH_MODE) $("w-urls-batch")?.focus();
+  else $("w-url")?.focus();
+}
+function _readWatchFilterForm() {
+  return {
+    baseline_only: ($("w-baseline-only")?.value || "0") === "1",
+    max_comment_age_minutes: Math.max(0, +($("w-max-age")?.value || 0) || 0),
+    comment_scope: $("w-comment-scope")?.value || "all",
+    exclude_author_self: Boolean($("w-exclude-author")?.checked),
+    include_keywords: parseDanmakuKeywords($("w-include-keywords")?.value || ""),
+    exclude_keywords: parseDanmakuKeywords($("w-exclude-keywords")?.value || ""),
+  };
+}
 async function addWatch() {
   const btn = evtBtn() || document.querySelector('button[onclick="addWatch()"]');
   if (btn?.disabled) return;
-  await withBusy(btn, "识别中", async () => {
-  const normalizedTarget = await normalizeWatchTarget(null, { quiet: true, toastErrors: true });
-  if (normalizedTarget === null) return;
-  const url_or_id = $("w-url").value.trim();
-  if (!url_or_id) { toast("请粘贴作品链接 / 账号主页 / ID", "err"); return; }
   const kind = $("w-kind").value;
   const mode = PLATFORM === "douyin" && kind !== "video" ? $("w-mode").value : "public";
   if (mode === "creator" && !$("w-acc").value) {
@@ -18471,6 +20380,67 @@ async function addWatch() {
     if (!available.length) { toast("请先在「账号矩阵」里完成" + platformName + "登录", "err"); switchTab("accounts"); return; }
     toast(platformName + "评论监控必须选择一个已登录账号", "err"); return;
   }
+  let intervalSeconds;
+  try { intervalSeconds = monitorIntervalSeconds("w-interval"); }
+  catch (e) { toast(e.message, "err"); return; }
+  const filterFields = _readWatchFilterForm();
+
+  if (_WATCH_BATCH_MODE) {
+    const rawLines = [...new Set(
+      ($("w-urls-batch")?.value || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+    )];
+    if (!rawLines.length) {
+      toast("请在文本框内每行粘贴一个作品链接、主页链接或 ID", "err");
+      $("w-urls-batch")?.focus();
+      return;
+    }
+    if (rawLines.length > 100) {
+      toast(`单次批量导入最多 100 条（当前 ${rawLines.length} 条），请分批提交`, "err");
+      return;
+    }
+    $("w-msg").textContent = `正在批量解析 ${rawLines.length} 条目标…`;
+    await withBusy(btn, "批量导入中", async () => {
+      try {
+        const r = await api("/api/comment-watches/batch", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url_or_ids: rawLines,
+            platform: PLATFORM, kind, mode,
+            account_id: PLATFORM === "shipinhao" ? null : ($("w-acc").value ? +$("w-acc").value : null),
+            interval_seconds: intervalSeconds,
+            recent_works: kind === "video" ? 0 : +$("w-recent").value,
+            recent_days: kind === "video" ? 0 : +$("w-days").value,
+            max_scrolls: +$("w-depth").value,
+            ...filterFields,
+            group_name: getMetaValue("w-group").trim(),
+            tags: parseTags(getMetaValue("w-tags")),
+            ...readMonitorNotifyEditor("w-notify-cfg"),
+          }),
+        });
+        const created = Number(r.created || 0);
+        const dup = Number(r.skipped_duplicate || 0);
+        const failed = Number(r.failed || 0);
+        const failedInputs = Array.isArray(r.errors) ? r.errors.map(e => e.input).filter(Boolean) : [];
+        if ($("w-urls-batch")) $("w-urls-batch").value = failed > 0 ? failedInputs.join("\n") : "";
+        const summary = `新增 ${created} 条` + (dup ? `，跳过重复 ${dup} 条` : "") + (failed ? `，失败 ${failed} 条` : "");
+        $("w-msg").textContent = summary;
+        const firstErr = failed > 0 && r.errors?.[0]?.error ? `（首个失败原因：${r.errors[0].error}）` : "";
+        toast(`批量导入完成：${summary}${firstErr}`, failed && !created ? "err" : (failed ? "info" : "ok"), failed ? 7000 : 4000);
+        if (created > 0) globalThis.CreatorHubWorkbench?.completed?.("comments");
+      } catch (e) {
+        $("w-msg").textContent = "批量导入失败: " + e.message;
+        toast("批量导入失败:" + e.message, "err");
+      }
+      refreshWatches();
+    });
+    return;
+  }
+
+  await withBusy(btn, "识别中", async () => {
+  const normalizedTarget = await normalizeWatchTarget(null, { quiet: true, toastErrors: true });
+  if (normalizedTarget === null) return;
+  const url_or_id = $("w-url").value.trim();
+  if (!url_or_id) { toast("请粘贴作品链接 / 账号主页 / ID", "err"); return; }
   $("w-msg").textContent = "解析中…";
   await withBusy(btn, "解析中", async () => {
     try {
@@ -18480,16 +20450,19 @@ async function addWatch() {
           url_or_id, platform: PLATFORM, kind,
           mode,
           account_id: PLATFORM === "shipinhao" ? null : ($("w-acc").value ? +$("w-acc").value : null),
-          interval_seconds: monitorIntervalSeconds("w-interval"),
+          interval_seconds: intervalSeconds,
           recent_works: kind === "video" ? 0 : +$("w-recent").value,
           recent_days: kind === "video" ? 0 : +$("w-days").value,
           max_scrolls: +$("w-depth").value,
+          ...filterFields,
           alias: $("w-alias").value.trim(), group_name: getMetaValue("w-group").trim(),
           tags: parseTags(getMetaValue("w-tags")),
+          ...readMonitorNotifyEditor("w-notify-cfg"),
         }),
       });
       ["w-url", "w-alias"].forEach(id => $(id).value = "");
       setMetaValue("w-group", ""); setMetaValue("w-tags", "");
+      resetMonitorNotifyEditor("w-notify-cfg", "comment");
       resetWatchTargetState();
       $("w-msg").textContent = "已添加 ✓"; toast("已开始监控评论", "ok");
       globalThis.CreatorHubWorkbench?.completed?.("comments");
@@ -18547,6 +20520,81 @@ function updateWatchSelBar() {
   const sa = $("watch-selall");
   if (sa) { sa.checked = allSel; sa.indeterminate = selectedInView > 0 && !allSel; sa.disabled = ids.length === 0; }
 }
+async function watchBatchToggle(enabled) {
+  if (!selWatch.size) return;
+  const ids = [...selWatch];
+  const btn = evtBtn();
+  const label = enabled ? "启用" : "暂停";
+  await withBusy(btn, `${label}中`, async () => {
+    try {
+      const r = await api("/api/comment-watches/batch-update", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids, enabled: Boolean(enabled) }),
+      });
+      const updated = Number(r.updated || 0);
+      const skipped = Number(r.skipped || 0);
+      const firstErr = skipped && r.errors?.[0]?.error ? `（${r.errors[0].error}）` : "";
+      toast(`已批量${label} ${updated} 个评论监控` + (skipped ? `，跳过 ${skipped} 个${firstErr}` : ""), skipped && !updated ? "err" : "ok", skipped ? 6000 : 3500);
+      await refreshWatches();
+    } catch (e) { toast(`批量${label}失败:` + e.message, "err"); }
+  });
+}
+async function watchBatchReplaceAccount() {
+  if (!selWatch.size) return;
+  if (PLATFORM === "shipinhao") {
+    toast("视频号评论监控走本机微信通道，无需切换网页账号", "info");
+    return;
+  }
+  const ids = [...selWatch];
+  const selectedRows = WATCHES.filter(w => selWatch.has(w.id));
+  const hasCreator = selectedRows.some(w => w.mode === "creator");
+  const allCreator = selectedRows.length > 0 && selectedRows.every(w => w.mode === "creator");
+  const required = WATCH_ACCOUNT_REQUIRED.includes(PLATFORM) || hasCreator;
+  const allActive = ACCOUNTS.filter(a => a.platform === PLATFORM && a.status === "active"
+    && (!WATCH_ACCOUNT_REQUIRED.includes(PLATFORM) || a.has_storage || a.has_creator));
+  const list = allCreator
+    ? allActive.filter(a => a.has_creator)
+    : _preferCrawlAccounts(allActive.filter(a => hasCreator || String(a.account_role || "hybrid").toLowerCase() !== "publish"));
+  if (required && !list.length) {
+    toast(`当前平台暂无可用的${allCreator ? "创作者" : "采集/混合"}账号，请先在「账号矩阵」中登录`, "err");
+    return;
+  }
+  const placeholder = required
+    ? `请选择新的${PF_NAME[PLATFORM] || ""}账号`
+    : "解绑账号（改为匿名公开抓取）";
+  const value = await new Promise(res => {
+    _uiResolve = res; _uiCancelVal = null;
+    _uiGetVal = () => {
+      const raw = $("bw-account")?.value || "";
+      if (!raw) {
+        if (required) uiEditorError("请先选择一个可用账号", "bw-account");
+        return { clear_account: true };
+      }
+      return { account_id: +raw };
+    };
+    $("ui-body").innerHTML = `
+      <div>
+        <label class="field" for="bw-account">为选中的 ${ids.length} 个评论监控更换抓取账号</label>
+        <select id="bw-account">${accOptions(list, placeholder, { preferCrawler: !allCreator })}</select>
+        <p class="field-help" style="margin-top:8px">更换后将立即按新账号执行后续轮询，历史评论记录与去重游标完整保留。</p>
+      </div>`;
+    if (required && list.length) $("bw-account").value = String(list[0].id);
+    enhanceSelect($("bw-account"));
+    _uiOpen("批量更换抓取账号", `将同时修改选中的 ${ids.length} 条评论监控的绑定账号。`, {
+      okText: "确认换号", icon: "i-user",
+      submit: payload => api("/api/comment-watches/batch-update", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids, ...payload }),
+      }),
+    });
+  });
+  if (value === null) return;
+  const updated = Number(value.updated || 0);
+  const skipped = Number(value.skipped || 0);
+  const firstErr = skipped && value.errors?.[0]?.error ? `（${value.errors[0].error}）` : "";
+  toast(`已为 ${updated} 个评论监控更换账号` + (skipped ? `，跳过 ${skipped} 个${firstErr}` : ""), skipped && !updated ? "err" : "ok", skipped ? 6000 : 3500);
+  await refreshWatches();
+}
 async function watchBatchDelete() {
   if (!selWatch.size) return;
   const ids = [...selWatch];
@@ -18579,7 +20627,7 @@ function watchRow(w) {
   const selected = selWatch.has(w.id);
   return `<tr${selected ? ' class="is-selected"' : ""}>
     <td class="task-check-cell"><label class="task-selection" title="选择此评论监控"><input type="checkbox" data-id="${w.id}" aria-label="选择评论监控 ${base}" onchange="watchToggleOne(${w.id}, this.checked)"${selected ? " checked" : ""}></label></td>
-    <td><div class="user-cell">${w.avatar ? `<img class="avatar" src="${esc(safeMediaUrl(w.avatar))}" referrerpolicy="no-referrer">` : `<span class="wb-avatar-fallback" style="width:30px;height:30px;flex:0 0 30px;font-size:13px;border-radius:50%" aria-hidden="true">${esc((watchBaseName(w) || "评").slice(0, 1))}</span>`}<div><span title="${base}">${base}</span>${w.alias ? `<div class="alias-line" title="${esc(w.alias)}">${esc(w.alias)}</div>` : ""}${accTag}</div></div></td>
+    <td><div class="user-cell">${w.avatar ? `<img class="avatar" src="${esc(safeMediaUrl(w.avatar))}" referrerpolicy="no-referrer">` : `<span class="wb-avatar-fallback" style="width:30px;height:30px;flex:0 0 30px;font-size:13px;border-radius:50%" aria-hidden="true">${esc((watchBaseName(w) || "评").slice(0, 1))}</span>`}<div><span title="${base}">${base}</span>${w.alias ? `<div class="alias-line" title="${esc(w.alias)}">${esc(w.alias)}</div>` : ""}${accTag}${_watchFilterSummaryHtml(w)}${monitorNotifyRowBadge(w)}</div></div></td>
     <td>${metaChips(w)}</td>
     <td>${kindLabel} · <span class="mut">${srcLabel}</span></td>
     <td class="num"><button type="button" class="ghost sm monitor-record-link" data-comment-records="${w.id}" onclick="showWatchRecords('comment',${w.id})">查看记录 <span>${fmtNum(w.comment_count || 0)}</span></button></td>
@@ -18588,7 +20636,7 @@ function watchRow(w) {
     <td class="mut">${w.last_scan_at ? new Date(w.last_scan_at + "Z").toLocaleString() : "—"}${w.last_error ? ` <span class="warn-ic" title="${esc(w.last_error)}">${ic("i-info")}</span>` : ""}${blocked ? "" : autoRunHint(w.next_auto_run_at)}</td>
     <td>${statusPill}</td>
     <td class="acttd">
-      <button class="ghost sm" onclick="scanWatch(${w.id})">立即抓取</button>
+      ${_renderWatchScanBtnHtml("comment", w.id)}
       <button class="ghost sm" onclick="editWatchMeta(${w.id})">编辑</button>
       <button class="ghost sm" onclick="toggleWatch(${w.id}, ${!w.enabled})">${w.enabled ? "暂停" : "启用"}</button>
       <button class="ghost sm danger" onclick="delWatch(${w.id})">${ic("i-trash")}删除</button>
@@ -18614,6 +20662,7 @@ function renderWatchRows() {
   updateWatchSelBar();
 }
 async function refreshWatches() {
+  if (typeof initInlineMonitorNotifyEditors === "function") initInlineMonitorNotifyEditors();
   const isCurrent = beginViewRequest("watches");
   const ws = await api("/api/comment-watches?platform=" + PLATFORM);
   if (!isCurrent()) return;
@@ -18647,6 +20696,11 @@ async function editWatchMeta(id) {
     [0, "跟随全局设置"], [3, "浅层抓取"], [6, "标准抓取"],
     [12, "深度抓取"], [20, "最大抓取"],
   ]);
+  const ageOptions = numericSelectOptions(item.max_comment_age_minutes || 0, [
+    [0, "不限时间"], [15, "仅保留 15 分钟内"], [30, "仅保留 30 分钟内"],
+    [60, "仅保留 1 小时内"], [180, "仅保留 3 小时内"], [360, "仅保留 6 小时内"],
+    [1440, "仅保留 24 小时内"], [4320, "仅保留 3 天内"], [10080, "仅保留 7 天内"],
+  ], " 分钟内");
   const value = await new Promise(res => {
     _uiResolve = res; _uiCancelVal = null;
     _uiGetVal = () => ({
@@ -18661,6 +20715,13 @@ async function editWatchMeta(id) {
       recent_works: $("ew-recent") ? +$("ew-recent").value : item.recent_works || 0,
       recent_days: $("ew-days") ? +$("ew-days").value : item.recent_days || 0,
       max_scrolls: $("ew-depth") ? +$("ew-depth").value : item.max_scrolls || 0,
+      baseline_only: ($("ew-baseline-only")?.value || "0") === "1",
+      max_comment_age_minutes: Math.max(0, +($("ew-max-age")?.value || 0) || 0),
+      comment_scope: $("ew-comment-scope")?.value || "all",
+      exclude_author_self: Boolean($("ew-exclude-author")?.checked),
+      include_keywords: parseDanmakuKeywords($("ew-include-keywords")?.value || ""),
+      exclude_keywords: parseDanmakuKeywords($("ew-exclude-keywords")?.value || ""),
+      ...readMonitorNotifyEditor("ew-notify-cfg"),
     });
     $("ui-body").innerHTML = `
       <fieldset class="monitor-config-group">
@@ -18689,7 +20750,33 @@ async function editWatchMeta(id) {
         </div>` : ""}
         ${item.platform === "xhs" ? "" : `<div><label class="field" for="ew-depth">评论区抓取深度</label>
           <select id="ew-depth">${depthOptions}</select></div>`}
+      </fieldset>
+      <fieldset class="monitor-config-group">
+        <legend>评论过滤与基线策略</legend>
+        <div class="form-grid cols-auto">
+          <div><label class="field" for="ew-baseline-only">首次扫描策略</label>
+            <select id="ew-baseline-only"><option value="0">入库历史评论（默认）</option><option value="1">仅建立基线（不入库旧评）</option></select></div>
+          <div><label class="field" for="ew-max-age">评论发表时效</label>
+            <select id="ew-max-age">${ageOptions}</select></div>
+          <div><label class="field" for="ew-comment-scope">评论层级</label>
+            <select id="ew-comment-scope"><option value="all">全部（主评 + 回复）</option><option value="top_only">仅一级主评论</option><option value="reply_only">仅二级回复</option></select></div>
+        </div>
+        <label class="switch-row" for="ew-exclude-author" style="margin:10px 0">
+          <input type="checkbox" id="ew-exclude-author"${item.exclude_author_self ? " checked" : ""}>
+          <span class="switch-copy"><b>排除作者本人评论/回复</b><span>自动忽略创作者自己在评论区发表的评论或回复。</span></span>
+        </label>
+        <div class="row">
+          <div><label class="field" for="ew-include-keywords">必须包含关键词</label>
+            <input id="ew-include-keywords" maxlength="600" value="${esc((item.include_keywords || []).join(", "))}" placeholder="逗号分隔，命中任一项才保留"></div>
+          <div><label class="field" for="ew-exclude-keywords">排除关键词</label>
+            <input id="ew-exclude-keywords" maxlength="600" value="${esc((item.exclude_keywords || []).join(", "))}" placeholder="逗号分隔，命中任一项则忽略"></div>
+        </div>
+      </fieldset>
+      <fieldset class="monitor-config-group">
+        <legend>通知渠道与推送内容</legend>
+        <div id="ew-notify-cfg"></div>
       </fieldset>`;
+    mountMonitorNotifyEditor("ew-notify-cfg", "comment", item);
     enhanceMetaControl($("ew-group"), "group"); enhanceMetaControl($("ew-tags"), "tags");
     setMetaValue("ew-group", item.group_name || ""); setMetaValue("ew-tags", itemTags(item).join(","));
     setupMonitorInterval("ew-interval", item.interval_seconds || 600);
@@ -18710,7 +20797,11 @@ async function editWatchMeta(id) {
     if ($("ew-recent")) $("ew-recent").value = String(item.recent_works || 0);
     if ($("ew-days")) $("ew-days").value = String(item.recent_days || 0);
     if ($("ew-depth")) $("ew-depth").value = String(item.max_scrolls || 0);
-    ["ew-interval", "ew-account", "ew-mode", "ew-recent", "ew-days", "ew-depth"]
+    if ($("ew-baseline-only")) $("ew-baseline-only").value = item.baseline_only ? "1" : "0";
+    if ($("ew-max-age")) $("ew-max-age").value = String(item.max_comment_age_minutes || 0);
+    if ($("ew-comment-scope")) $("ew-comment-scope").value = item.comment_scope || "all";
+    ["ew-interval", "ew-account", "ew-mode", "ew-recent", "ew-days", "ew-depth",
+      "ew-baseline-only", "ew-max-age", "ew-comment-scope"]
       .forEach(key => { const el = $(key); if (el) enhanceSelect(el); });
     _uiOpen("编辑评论监控", "监控对象保持不变。更换作品或创作者，请新建评论监控。", {
       okText: "保存修改", wide: true, icon: "i-msg",
@@ -18724,12 +20815,41 @@ async function editWatchMeta(id) {
 }
 async function scanWatch(id) {
   const btn = evtBtn();
-  toast("抓取中…正在拉取评论区", "info", 7000);
-  await withBusy(btn, "抓取中", async () => {
-    try { const r = await api("/api/comment-watches/" + id + "/scan-now", { method: "POST" }); toast(`评论抓取完成,新增 ${r.new_comments ?? 0} 条`, "ok"); }
-    catch (e) { toast("抓取失败:" + e.message, "err"); }
-  });
-  refreshWatches(); refreshComments();
+  if (btn?.disabled) return;
+  const restore = btnLoading(btn, "发起中");
+  let queuedBg = false;
+  try {
+    const r = await api("/api/comment-watches/" + id + "/scan-now?async_mode=true", {
+      method: "POST",
+      quiet: true,
+    });
+    if (r && r.async && r.queued) {
+      queuedBg = true;
+      if (r.task_key) _WATCHED_COMMENT_SCANS.add(r.task_key);
+      _syncWatchScanBtnDom("comment", id, {
+        status: "running",
+        phase_label: r.is_adspower
+          ? "正在通过 AdsPower 浏览器后台拉取评论区…"
+          : "正在后台拉取评论区…",
+      });
+      const msg = r.already_running
+        ? "该评论监控已在后台抓取中，可在右上角「活动中心」查看实时进度"
+        : r.is_adspower
+          ? "已转入后台通过 AdsPower 浏览器抓取，不影响页面操作（右上角「活动中心」可看进度）"
+          : "已转入后台抓取评论，可在右上角「活动中心」查看实时进度";
+      toast(msg, "info", 4500);
+      return;
+    }
+    const added = r.new_comments ?? 0;
+    const suffix = (!added && r.hint) ? `（${r.hint}）` : "";
+    toast(`评论抓取完成，新增 ${added} 条${suffix}`, "ok");
+    refreshWatches();
+    refreshComments();
+  } catch (e) {
+    toast("抓取失败:" + e.message, "err");
+  } finally {
+    if (!queuedBg) restore();
+  }
 }
 async function toggleWatch(id, on) { try { await api("/api/comment-watches/" + id, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: on }) }); refreshWatches(); } catch (e) { toast("操作失败:" + e.message, "err"); } }
 async function delWatch(id) {
@@ -18840,13 +20960,31 @@ async function refreshComments(resetPage = false) {
   updateCommentSelBar(); renderCommentPager(meta);
 }
 async function delComment(id) {
-  if (!await uiConfirm({ title: "删除评论记录", message: "确认删除这条评论记录吗？", okText: "删除", danger: true })) return;
-  try { await api("/api/comments/" + id, { method: "DELETE" }); toast("评论记录已删除", "ok"); selComment.delete(id); refreshComments(); }
+  if (!await uiConfirm({ title: "删除评论记录", message: "确认删除这条评论记录吗？已去重游标会保留，不会重复采集旧评论。", okText: "删除", danger: true })) return;
+  try { await api("/api/comments/" + id, { method: "DELETE" }); toast("评论记录已删除", "ok"); selComment.delete(id); refreshComments(); refreshWatches(); }
   catch (e) { toast("删除失败:" + e.message, "err"); }
 }
 async function clearComments() {
-  if (!await uiConfirm({ title: "清空评论", message: "清空所有评论记录?", okText: "清空", danger: true })) return;
-  try { const r = await api("/api/comments", { method: "DELETE" }); toast(`已清空 ${r.deleted} 条评论`, "ok"); refreshComments(); }
+  const pfName = (typeof PF_NAME !== "undefined" && PF_NAME[PLATFORM]) || PLATFORM;
+  const scopedWatch = COMMENT_SRC ? watchById(Number(COMMENT_SRC)) : null;
+  const scopeLabel = scopedWatch
+    ? `监控「${watchBaseName(scopedWatch)}」的评论记录`
+    : `当前平台（${pfName}）的全部评论记录`;
+  if (!await uiConfirm({
+    title: "清空评论记录",
+    message: `确认清空${scopeLabel}吗？其他平台的数据不受影响；已去重游标会自动保留，清空后不会重复采集或重推旧评论。`,
+    okText: "清空",
+    danger: true,
+  })) return;
+  try {
+    const params = new URLSearchParams({ platform: PLATFORM });
+    if (COMMENT_SRC && /^\d+$/.test(String(COMMENT_SRC))) params.set("watch_id", String(COMMENT_SRC));
+    const r = await api("/api/comments?" + params.toString(), { method: "DELETE" });
+    selComment.clear();
+    toast(`已清空 ${r.deleted} 条评论（去重游标已保留）`, "ok");
+    refreshComments(true);
+    refreshWatches();
+  }
   catch (e) { toast("清空失败:" + e.message, "err"); }
 }
 
@@ -19173,51 +21311,22 @@ async function loadBiliPartitions(accountId) {
 }
 function populatePubAcc() {
   const sel = $("pub-acc"); if (!sel) return;
-  // 小红书发布需创作者号;其余平台有登录态即可(走浏览器自动化)
-  const list = PLATFORM === "xhs" ? ACCOUNTS.filter(a => a.has_creator) : ACCOUNTS;
-  const ph = list.length ? "选择发布账号"
-    : (PLATFORM === "kuaishou" ? "请先完成「快手扫码登录」"
-      : PLATFORM === "douyin" ? "请先完成「抖音扫码/创作者登录」"
-      : PLATFORM === "tiktok" ? "请先完成「TikTok 登录」"
-      : PLATFORM === "bilibili" ? "请先完成「哔哩哔哩扫码登录」"
-      : PLATFORM === "instagram" ? "请先完成「Instagram 登录」"
-      : PLATFORM === "twitter" ? "请先完成「Twitter 登录」"
-      : PLATFORM === "facebook" ? "请先完成「Facebook 登录」"
-      : PLATFORM === "youtube" ? "请先完成「YouTube 登录」"
-      : PLATFORM === "rednote" ? "请先完成「海外小红书创作者登录」"
-      : "请先完成「小红书创作者登录」");
-  sel.innerHTML = accOptions(list, ph);
-  if (list.length) sel.value = String(list[0].id);
+  const list = ACCOUNTS.filter(a => a.status === "active" && a.account_role !== "crawler" && a.has_publish_session);
+  const ph = list.length ? "选择发布账号" : ACCOUNTS.length && ACCOUNTS.every(a => a.account_role === "crawler")
+    ? "当前只有采集号，请添加发布号或混合号"
+    : "请先完成" + (PF_NAME[PLATFORM] || "当前平台") + "发布登录或授权";
+  const previous = sel.value;
+  syncAccountOptions(sel, list, ph, { defaultId: list[0]?.id });
   if (!sel._biliBound) {
     sel._biliBound = true;
     sel.addEventListener("change", () => {
       if (PLATFORM === "bilibili" && sel.value) loadBiliPartitions(sel.value);
       if (PLATFORM === "shipinhao" && sel.value) loadChannelsPublishMeta(sel.value);
-      refreshDouyinPublishAccess();
     });
   }
+  if (sel.value === previous) return;
   if (PLATFORM === "bilibili" && sel.value) loadBiliPartitions(sel.value);
   if (PLATFORM === "shipinhao" && sel.value) loadChannelsPublishMeta(sel.value);
-  refreshDouyinPublishAccess();
-}
-let douyinAccessRequest = 0;
-async function refreshDouyinPublishAccess() {
-  const status = $("pub-douyin-access");
-  if (!status) return;
-  const request = ++douyinAccessRequest;
-  const accountId = $("pub-acc")?.value || "";
-  status.hidden = PLATFORM !== "douyin" || !accountId;
-  if (status.hidden) return;
-  status.textContent = "正在核对抖音发布通道…";
-  const query = new URLSearchParams({account_ids: accountId});
-  try {
-    const access = (await api("/api/publish/douyin-access?" + query))[accountId];
-    if (request !== douyinAccessRequest) return;
-    status.textContent = access?.channel === "browser"
-      ? "发布通道：创作中心浏览器" : (access?.reason || "暂无可用发布通道");
-  } catch (_) {
-    if (request === douyinAccessRequest) status.textContent = "暂时无法核对抖音发布通道";
-  }
 }
 let pubFilesDT = new DataTransfer();
 let pubCoverFile = null;
@@ -19426,10 +21535,13 @@ function renderPubUploadProgress(info) {
 function cancelPubUpload() {
   if (PUB_UPLOAD_ABORT) { try { PUB_UPLOAD_ABORT.abort(); } catch (_) {} }
 }
+function instagramMediaType(files) {
+  return files.length === 1 && /\.(mp4|mov|m4v|webm)$/i.test(files[0].name) ? "video" : "images";
+}
 function publishFormPayload(opts = {}) {
   const saveAsDraft = Boolean(opts && opts.saveAsDraft);
   const tiktok = PLATFORM === "tiktok", bili = PLATFORM === "bilibili", ig = PLATFORM === "instagram", tw = PLATFORM === "twitter", fb = PLATFORM === "facebook", yt = PLATFORM === "youtube", sh = PLATFORM === "shipinhao";
-  const mediaType = $("pub-type").value;
+  const mediaType = ig && $("pub-files").files.length ? instagramMediaType($("pub-files").files) : $("pub-type").value;
   const publishAction = $("pub-action")?.value === "draft" ? "draft" : "publish";
   let biliOptions, igOptions, twOptions, fbOptions, ytOptions, channelsOptions;
   if (bili) {
@@ -19461,8 +21573,9 @@ function publishFormPayload(opts = {}) {
   }
   if (fb) {
     const targetType = $("pub-fb-target")?.value || "profile";
-    const groupUrl = ($("pub-fb-group-url")?.value || "").trim();
-    const pageId = ($("pub-fb-page-id")?.value || "").trim();
+    const groupUrl = targetType === "group" ? ($("pub-fb-group-url")?.value || "").trim() : "";
+    const pageId = targetType !== "profile" ? ($("pub-fb-page-id")?.value || "").trim() : "";
+    const privacy = targetType === "profile" ? $("pub-fb-privacy")?.value : "public";
     if (!saveAsDraft && targetType === "group" && !groupUrl) {
       throw new Error("发布到 Facebook 群组时请填写目标群组链接或群组 ID");
     }
@@ -19470,7 +21583,7 @@ function publishFormPayload(opts = {}) {
       target_type: targetType,
       page_id: pageId,
       group_url: groupUrl,
-      privacy: $("pub-fb-privacy")?.value || "public",
+      privacy: privacy === "only_me" ? "private" : privacy || "public",
       first_comment: ($("pub-fb-first-comment")?.value || "").trim(),
     };
   }
@@ -19531,7 +21644,8 @@ function publishFormPayload(opts = {}) {
     title: $("pub-title").value.trim(), desc: $("pub-desc").value,
     topics: $("pub-topics").value.trim(), scheduled_at: scheduleToApi($("pub-when").value || null),
     location: $("pub-location") ? $("pub-location").value.trim() : "",
-    visibility: yt ? ($("pub-yt-visibility")?.value || "public") : fb ? (($("pub-fb-privacy")?.value || "public") === "only_me" ? "private" : ($("pub-fb-privacy")?.value || "public")) : bili ? ($("pub-bili-visibility")?.value || "public") : (tiktok ? $("pub-tk-visibility").value : $("pub-visibility") ? $("pub-visibility").value : "public"),
+    visibility: yt ? ytOptions.visibility : fb ? fbOptions.privacy : bili ? ($("pub-bili-visibility")?.value || "public")
+      : tiktok ? $("pub-tk-visibility").value : ig || tw || sh ? "public" : $("pub-visibility")?.value || "public",
     allow_save: $("pub-allowsave") ? $("pub-allowsave").value !== "0" : true,
     allow_comment: bili ? ($("pub-bili-close-reply")?.value !== "1") : ig ? ($("pub-ig-comment")?.value !== "0") : tw ? (($("pub-tw-reply-perm")?.value || "everyone") !== "mentioned") : (tiktok ? $("pub-tk-comment").value !== "0" : true),
     allow_duet: tiktok ? $("pub-tk-duet").value !== "0" : true,
@@ -19550,7 +21664,7 @@ async function addPublish(opts = {}) {
   if (!acc) { toast("请选择" + (PF_NAME[PLATFORM] || "发布") + "账号", "err"); return; }
   const files = Array.from($("pub-files").files);
   const coverSnap = pubCoverFile;
-  const hasText = Boolean($("pub-title").value.trim() || $("pub-desc").value.trim() || $("pub-topics").value.trim());
+  const hasText = Boolean($("pub-title").value.trim() || $("pub-desc").value.trim());
   const ytThumbText = PLATFORM === "youtube" ? ($("pub-yt-thumbnail")?.value || "").trim() : "";
   if (saveAsDraft) {
     if (!files.length && !coverSnap && !ytThumbText && !hasText) {
@@ -19596,10 +21710,30 @@ async function addPublish(opts = {}) {
         coverPath = await uploadSingleCoverFile(coverSnap);
       }
       const paths = PUB_UPLOAD_CACHE.paths;
-      await api("/api/publish", {
+      if (paths.length !== files.length) throw new Error("上传文件数量不完整，请重新选择素材");
+      const submission = {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...body, media_paths: paths, cover_path: coverPath, save_as_draft: saveAsDraft }),
-      });
+      };
+      $("pub-msg").textContent = "正在预检…";
+      const preview = await api("/api/publish/preflight", submission);
+      const row = preview.rows[0];
+      const notes = row.issues.map(it => it.area + "：" + it.message).join("；");
+      if (!preview.ok) throw new Error(notes || "预检未通过");
+      if (!saveAsDraft || notes) {
+        const when = saveAsDraft ? "仅存本地，不执行" : row.scheduled_at
+          ? new Date(row.scheduled_at).toLocaleString("zh-CN", { timeZone: row.timezone }) + " · " + row.timezone
+          : "尽快执行";
+        const vis = row.platform_default_visibility ? "沿用平台设置"
+          : ({ public: "公开", private: "仅自己", friends: "仅好友", unlisted: "不公开列出" })[row.visibility];
+        const accepted = await uiConfirm({
+          title: "发布前预检 · " + (PF_NAME[row.platform] || row.platform),
+          message: [row.name + " #" + row.account_id, row.media_count + " 个素材", vis, when, row.title, notes].filter(Boolean).join(" · "),
+          okText: saveAsDraft ? "确认存草稿" : body.publish_action === "draft" ? "确认推送平台草稿" : "确认入队发布",
+        });
+        if (!accepted) { $("pub-msg").textContent = "已取消，保留表单内容"; return; }
+      }
+      await api("/api/publish", submission);
       // A late response must not erase edits made during a slow upload.
       let unchanged = false;
       try { unchanged = JSON.stringify(publishFormPayload({ saveAsDraft })) === JSON.stringify(body) &&
@@ -19643,40 +21777,112 @@ async function addPublish(opts = {}) {
 const PUB_ST = { draft: "本地草稿", pending: "排队中", publishing: "发布中", uncertain: "结果待确认", done: "已发布", failed: "失败", canceled: "已取消" };
 const PUB_PILL = { draft: "draft", pending: "pending", publishing: "downloading", uncertain: "downloading", done: "done", failed: "failed", canceled: "invalid" };
 const PUB_SELECTED_TASKS = new Set();
+let PUB_PAGE = 1, PUB_PAGE_SIZE = 10, PUB_CURRENT_PAGE_IDS = [];
 function pubIsRemovableTask(t) {
   return Boolean(t && !["publishing", "uncertain"].includes(t.status));
 }
+function pubSyncPlatformFilterOptions() {
+  const sel = $("pub-platform-filter");
+  if (!sel) return;
+  const wrap = sel.closest(".cs") || sel;
+  wrap.style.display = GLOBAL_MODE ? "" : "none";
+  if (!GLOBAL_MODE) {
+    if (sel.value) { sel.value = ""; sel._csSync?.(); }
+    return;
+  }
+  const allRows = Array.isArray(PUBLISH_TASKS) ? PUBLISH_TASKS : [];
+  const counts = {};
+  for (const t of allRows) {
+    if (t.platform) counts[t.platform] = (counts[t.platform] || 0) + 1;
+  }
+  const cur = sel.value || "";
+  const pfs = Object.keys(PF_NAME).filter(k => counts[k] > 0 || k === cur);
+  const nextHtml = `<option value="">全部平台（${allRows.length}）</option>` + pfs.map(k => `<option value="${esc(k)}">${esc(PF_NAME[k] || k)}（${counts[k] || 0}）</option>`).join("");
+  if (sel.dataset.optsKey !== nextHtml) {
+    sel.dataset.optsKey = nextHtml;
+    sel.innerHTML = nextHtml;
+    sel.value = cur;
+    sel._csSync?.();
+  }
+}
+function pubSetStatusFilter(st) {
+  const sel = $("pub-status-filter");
+  if (!sel) return;
+  sel.value = st || "";
+  sel._csSync?.();
+  renderPublishRows(true);
+}
+function renderPubStatusSummary() {
+  const box = $("pub-status-summary");
+  if (!box) return;
+  const allRows = Array.isArray(PUBLISH_TASKS) ? PUBLISH_TASKS : [];
+  if (!allRows.length) { box.innerHTML = ""; return; }
+  const cur = $("pub-status-filter")?.value || "";
+  const counts = { "": allRows.length, draft: 0, pending: 0, publishing: 0, done: 0, failed: 0, uncertain: 0 };
+  for (const t of allRows) {
+    if (t.status in counts) counts[t.status]++;
+  }
+  const items = [
+    { v: "", label: "全部", n: counts[""] },
+    { v: "draft", label: "草稿", n: counts.draft, tone: "draft" },
+    { v: "pending", label: "排队", n: counts.pending, tone: "warn" },
+    { v: "publishing", label: "执行中", n: counts.publishing, tone: "info" },
+    { v: "done", label: "已发布", n: counts.done, tone: "ok" },
+    { v: "failed", label: "失败", n: counts.failed, tone: "err" },
+    { v: "uncertain", label: "待核对", n: counts.uncertain, tone: "warn" },
+  ].filter(it => it.v === "" || it.n > 0 || it.v === cur);
+  box.innerHTML = items.map(it =>
+    `<button type="button" class="pub-stat-chip${it.v === cur ? " is-active" : ""}${it.tone ? ` tone-${it.tone}` : ""}" onclick="pubSetStatusFilter(${jsArg(it.v)})"><span>${it.label}</span><b class="num">${it.n}</b></button>`
+  ).join("");
+}
+function pubHasFilters() {
+  return Boolean($("pub-status-filter")?.value || (GLOBAL_MODE && $("pub-platform-filter")?.value)
+    || $("pub-task-search")?.value.trim());
+}
 function pubFilteredRows() {
   const filter = $("pub-status-filter")?.value || "";
+  const pfFilter = GLOBAL_MODE ? ($("pub-platform-filter")?.value || "") : "";
   const query = ($("pub-task-search")?.value || "").trim().toLocaleLowerCase();
   const allRows = Array.isArray(PUBLISH_TASKS) ? PUBLISH_TASKS : [];
+  const exactIds = /^#\d+(?:,\d+)*$/.test(query) ? new Set(query.slice(1).split(",").map(Number)) : null;
   return allRows.filter(t => {
+    if (pfFilter && t.platform !== pfFilter) return false;
     if (filter && t.status !== filter) return false;
     if (!query) return true;
+    if (exactIds) return exactIds.has(t.id);
     const accObj = (typeof findAnyAccount === "function" && findAnyAccount(t.account_id)) || ACCOUNTS.find(a => a.id === t.account_id);
     const accName = accObj ? (accObj.alias || accObj.nickname || "") : "";
     const pfName = PF_NAME[t.platform] || t.platform || "";
     const stName = pubStatusLabel(t);
-    return [t.title, t.desc, t.topics, accName, pfName, stName, t.error].filter(Boolean).join(" ").toLocaleLowerCase().includes(query);
+    return [t.title, t.desc, t.topics, accName, pfName, stName, t.error, t.blocked_reason].filter(Boolean).join(" ").toLocaleLowerCase().includes(query);
   });
 }
 function syncPubSelectionBar() {
-  const allRows = Array.isArray(PUBLISH_TASKS) ? PUBLISH_TASKS : [];
+  const allRows = pubFilteredRows();
   const validIds = new Set(allRows.filter(pubIsRemovableTask).map(t => t.id));
   for (const id of [...PUB_SELECTED_TASKS]) { if (!validIds.has(id)) PUB_SELECTED_TASKS.delete(id); }
-  const bar = $("pub-sel-bar"), info = $("pub-sel-info"), delBtn = $("pub-sel-delete-btn");
+  const bar = $("pub-sel-bar"), info = $("pub-sel-info"), delBtn = $("pub-sel-delete-btn"), enqBtn = $("pub-sel-enqueue-btn");
   if (bar) bar.hidden = PUB_SELECTED_TASKS.size === 0;
-  if (info) info.textContent = `已选择 ${PUB_SELECTED_TASKS.size} 条发布记录`;
+  const draftSelected = allRows.filter(t => PUB_SELECTED_TASKS.has(t.id) && t.status === "draft" && !t.schedule_needs_confirmation);
+  if (info) info.textContent = `已选择 ${PUB_SELECTED_TASKS.size} 条发布记录${draftSelected.length ? `（含 ${draftSelected.length} 条本地草稿）` : ""}`;
+  if (enqBtn) {
+    enqBtn.hidden = draftSelected.length === 0;
+    enqBtn.innerHTML = `${ic("i-send")}批量入队（${draftSelected.length}）`;
+  }
   if (delBtn) delBtn.innerHTML = `${ic("i-trash")}批量删除${PUB_SELECTED_TASKS.size ? `（${PUB_SELECTED_TASKS.size}）` : ""}`;
   const clearBtn = $("pub-clear-btn");
-  if (clearBtn) clearBtn.disabled = validIds.size === 0;
+  if (clearBtn) {
+    const filtered = pubHasFilters();
+    clearBtn.disabled = filtered || validIds.size === 0;
+    clearBtn.title = filtered ? "筛选中请勾选需要清理的记录，再使用批量删除" : "按状态清理当前平台范围的记录";
+  }
   const allChk = $("pub-check-all");
   if (allChk) {
-    const visibleRemovable = pubFilteredRows().filter(pubIsRemovableTask);
-    const chosen = visibleRemovable.filter(t => PUB_SELECTED_TASKS.has(t.id)).length;
-    allChk.disabled = visibleRemovable.length === 0;
-    allChk.checked = visibleRemovable.length > 0 && chosen === visibleRemovable.length;
-    allChk.indeterminate = chosen > 0 && chosen < visibleRemovable.length;
+    const pageRemovable = PUB_CURRENT_PAGE_IDS.filter(id => validIds.has(id));
+    const chosen = pageRemovable.filter(id => PUB_SELECTED_TASKS.has(id)).length;
+    allChk.disabled = pageRemovable.length === 0;
+    allChk.checked = pageRemovable.length > 0 && chosen === pageRemovable.length;
+    allChk.indeterminate = chosen > 0 && chosen < pageRemovable.length;
   }
 }
 function onPubTaskSelect(id, checked) {
@@ -19687,14 +21893,45 @@ function onPubTaskSelect(id, checked) {
   syncPubSelectionBar();
 }
 function toggleSelectAllPubTasks(checked) {
-  pubFilteredRows().filter(pubIsRemovableTask).forEach(t => {
-    if (checked) PUB_SELECTED_TASKS.add(t.id); else PUB_SELECTED_TASKS.delete(t.id);
+  const allRows = Array.isArray(PUBLISH_TASKS) ? PUBLISH_TASKS : [];
+  const validIds = new Set(allRows.filter(pubIsRemovableTask).map(t => t.id));
+  PUB_CURRENT_PAGE_IDS.filter(id => validIds.has(id)).forEach(id => {
+    if (checked) PUB_SELECTED_TASKS.add(id); else PUB_SELECTED_TASKS.delete(id);
   });
   renderPublishRows();
 }
 function clearPubSelection() {
   PUB_SELECTED_TASKS.clear();
   renderPublishRows();
+}
+async function batchEnqueueSelectedPubTasks() {
+  const allRows = pubFilteredRows();
+  const drafts = allRows.filter(t => PUB_SELECTED_TASKS.has(t.id) && t.status === "draft" && !t.schedule_needs_confirmation);
+  if (!drafts.length) { toast("所选记录中没有可入队的本地草稿", "info"); return; }
+  const toPlatform = drafts.filter(t => t.publish_action === "draft").length;
+  const destinations = [drafts.length > toPlatform && `正式发布 ${drafts.length - toPlatform} 条`,
+    toPlatform > 0 && `存入平台草稿箱 ${toPlatform} 条`].filter(Boolean).join("，");
+  if (!await uiConfirm({
+    title: `批量入队 ${drafts.length} 条本地草稿`,
+    message: `${destinations}。任务将按预约时间与账号风控间隔自动执行，确认入队吗？`,
+    okText: "确认入队",
+  })) return;
+  const btn = $("pub-sel-enqueue-btn");
+  let okCnt = 0, failCnt = 0;
+  await withBusy(btn, "入队中", async () => {
+    for (const d of drafts) {
+      try {
+        await api("/api/publish/" + d.id + "/enqueue", { method: "POST" });
+        PUB_SELECTED_TASKS.delete(d.id);
+        okCnt++;
+      } catch (_) {
+        failCnt++;
+      }
+    }
+  });
+  toast(failCnt ? `已入队 ${okCnt} 条，${failCnt} 条未成功` : `已批量入队 ${okCnt} 条草稿 ✓`, failCnt ? "info" : "ok");
+  await refreshPublish();
+  refreshTaskQueueBadge();
 }
 function pubStatusLabel(t) {
   if (!t) return "";
@@ -19727,11 +21964,14 @@ async function enqueuePublish(id) {
   });
   refreshPublish();
 }
-async function editPublish(id) {
-  const task = PUBLISH_TASKS.find(x => x.id === id); if (!task) return;
-  const accounts = (ALL_ACCOUNTS.length ? ALL_ACCOUNTS : ACCOUNTS).filter(a => a.platform === task.platform);
-  const accountOptions = accounts.map(a =>
-    `<option value="${a.id}">${esc(a.nickname)}${a.has_creator ? " · 创作号" : ""}</option>`
+async function editPublish(id, fromQueue = null) {
+  const task = fromQueue?.task || PUBLISH_TASKS.find(x => x.id === id); if (!task) return;
+  const pool = fromQueue?.accounts || (ALL_ACCOUNTS.length ? ALL_ACCOUNTS : ACCOUNTS);
+  const accounts = pool.filter(a => a.platform === task.platform && a.account_role !== "crawler" && a.status === "active"
+    && a.has_publish_session);
+  if (fromQueue && !accounts.length) return suggestQueueLogin(task.platform, "发布");
+  const accountOptions = '<option value="" disabled>请选择发布账号</option>' + accounts.map(a =>
+    `<option value="${a.id}">${esc(a.alias || a.nickname || "账号")} #${a.id}${a.has_creator ? " · 创作号" : ""}</option>`
   ).join("");
   const isLocalDraft = task.status === "draft" && !task.schedule_needs_confirmation;
   let epCoverRemoved = false;
@@ -19740,6 +21980,15 @@ async function editPublish(id) {
     _uiResolve = res; _uiCancelVal = null;
     const curBili = task.bili_options || {};
     const curSh = task.channels_options || {};
+    const fb = task.fb_options || {};
+    const yt = task.yt_options || {};
+    const fbProfile = task.platform === "facebook" && (fb.target_type || "profile") === "profile" && !fb.page_id && !fb.group_url;
+    const visChoices = task.visibility_options || (["douyin", "kuaishou"].includes(task.platform)
+      ? ["public", "friends", "private"] : ["xhs", "rednote"].includes(task.platform) ? ["public", "private"] : []);
+    const visLabels = { public: "公开", friends: "好友可见", unlisted: "不公开（凭链接查看）", private: "仅自己可见" };
+    const nestedVis = task.platform === "youtube" ? (yt.publish_as_private ? "private" : yt.visibility)
+      : fbProfile ? (["only_me", "self"].includes(fb.privacy) ? "private" : fb.privacy)
+        : task.platform === "bilibili" && curBili.is_only_self ? "private" : null;
     const curShPolicy = curSh.mount_strict === false ? "lenient" : (curSh.fallback_draft_on_mount_fail ? "fallback_draft" : "strict");
     _uiGetVal = () => ({
       account_id: +$("ep-account").value,
@@ -19749,12 +21998,12 @@ async function editPublish(id) {
       scheduled_at: $("ep-when").value || null,
       publish_action: $("ep-action") ? $("ep-action").value : (task.publish_action || "publish"),
       keep_draft: $("ep-save-mode") ? $("ep-save-mode").value === "draft" : false,
-      location: $("ep-location") ? $("ep-location").value.trim() : "",
-      ...($("ep-visibility") ? { visibility: $("ep-visibility").value } : {}),
-      allow_save: $("ep-allowsave") ? $("ep-allowsave").value !== "0" : true,
-      allow_comment: $("ep-tk-comment") ? $("ep-tk-comment").value !== "0" : true,
-      allow_duet: $("ep-tk-duet") ? $("ep-tk-duet").value !== "0" : true,
-      allow_stitch: $("ep-tk-stitch") ? $("ep-tk-stitch").value !== "0" : true,
+      ...($("ep-location") && { location: $("ep-location").value.trim() }),
+      ...($("ep-visibility") && { visibility: $("ep-visibility").value }),
+      ...($("ep-allowsave") && { allow_save: $("ep-allowsave").value !== "0" }),
+      ...($("ep-tk-comment") && { allow_comment: $("ep-tk-comment").value !== "0" }),
+      ...($("ep-tk-duet") && { allow_duet: $("ep-tk-duet").value !== "0" }),
+      ...($("ep-tk-stitch") && { allow_stitch: $("ep-tk-stitch").value !== "0" }),
       ...(task.platform === "bilibili" ? {
         bili_options: {
           ...curBili,
@@ -19779,7 +22028,8 @@ async function editPublish(id) {
       } : {}),
     });
     const editCap = task.platform === "facebook" ? 5000 : task.platform === "twitter" ? (task.tw_options?.long_text ? 4000 : 280) : task.platform === "instagram" ? 2200 : task.platform === "youtube" ? 100 : task.platform === "bilibili" ? 80 : task.platform === "rednote" ? 40 : task.platform === "douyin" ? 30 : task.platform === "shipinhao" ? 16 : 20;
-    const showVisOpts = ["douyin", "xhs", "rednote", "kuaishou"].includes(task.platform);
+    const showVisOpts = visChoices.length > 1 && !["tiktok", "bilibili"].includes(task.platform)
+      && (task.platform !== "facebook" || fbProfile);
     const mediaAccept = task.media_type === "video"
       ? (task.platform === "instagram" ? "video/*,image/*" : "video/*")
       : (task.platform === "instagram" ? "image/*,video/*" : "image/*");
@@ -19811,20 +22061,29 @@ async function editPublish(id) {
       </div>
       <div>
         <label class="field" for="ep-cover-file">自定义封面（JPG / PNG / WEBP，可选）</label>
-        <div class="ep-cover-row">
-          ${task.has_cover ? `<img id="ep-cover-img" class="ep-cover-preview" src="${esc(task.cover_url || (`/api/publish/${task.id}/cover`))}?t=${Date.now()}" alt="当前封面" title="点击预览" onclick="openPubCoverPreview(${task.id}, ${jsArg(task.title || '自定义封面')})">` : `<img id="ep-cover-img" class="ep-cover-preview" style="display:none" alt="封面预览">`}
+        <div class="ep-cover-row" id="ep-cover-drop">
+          <div class="ep-cover-thumb-wrap">
+            ${task.has_cover ? `<img id="ep-cover-img" class="ep-cover-preview" src="${esc(task.cover_url || (`/api/publish/${task.id}/cover`))}?t=${Date.now()}" alt="当前封面" title="点击预览" onclick="openPubCoverPreview(${task.id}, ${jsArg(task.title || '自定义封面')})" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='grid'">` : `<img id="ep-cover-img" class="ep-cover-preview" style="display:none" alt="封面预览">`}
+            <span class="ep-cover-ph" id="ep-cover-ph" style="${task.has_cover ? "display:none" : ""}">${ic("i-image")}</span>
+          </div>
           <div class="ep-cover-meta">
             <b id="ep-cover-name">${task.has_cover ? esc(task.cover_name || "已设置自定义封面") : "未设置自定义封面（使用平台默认）"}</b>
-            <div class="row" style="gap:8px;flex-wrap:wrap">
-              <input type="file" id="ep-cover-file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" style="max-width:220px;font-size:12px">
-              <button type="button" class="ghost sm danger" id="ep-cover-clear" style="${task.has_cover ? "" : "display:none"}">移除封面</button>
-            </div>
+            <small class="mut">支持点击选择或拖拽 JPG / PNG / WEBP 图片到此</small>
+          </div>
+          <div class="ep-cover-acts">
+            <input type="file" id="ep-cover-file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" hidden>
+            <button type="button" class="ghost sm" id="ep-cover-pick">${ic("i-image")}<span>${task.has_cover ? "更换封面" : "选择封面"}</span></button>
+            <button type="button" class="ghost sm danger" id="ep-cover-clear" style="${task.has_cover ? "" : "display:none"}">移除</button>
           </div>
         </div>
       </div>
       <div>
         <label class="field" for="ep-media-files">${task.media_count ? `替换媒体附件（当前已附 ${task.media_count} 个；留空则保持不变）` : "补充媒体附件（当前无附件，入队发布前请先上传）"}</label>
-        <input type="file" id="ep-media-files" accept="${mediaAccept}" ${mediaMulti ? "multiple" : ""}>
+        <div class="filepick ep-media-drop" id="ep-media-drop">
+          <input type="file" id="ep-media-files" class="filepick-input" accept="${mediaAccept}" ${mediaMulti ? "multiple" : ""} aria-label="选择替换媒体附件">
+          <div class="filepick-cta">${ic("i-download")}<span><b>点击选择</b> 或拖拽${task.media_type === "video" ? "视频" : "图片/素材"}文件到此${task.media_count ? "替换原附件" : ""}</span></div>
+          <div class="filepick-list" id="ep-media-list"></div>
+        </div>
       </div>
       ${task.platform === "shipinhao" ? `<fieldset class="publish-permissions">
         <legend>视频号合集、链接挂载与发布设置</legend>
@@ -19870,7 +22129,7 @@ async function editPublish(id) {
       ${showVisOpts ? `<fieldset class="publish-permissions">
         <legend>互动与权限</legend>
         <div class="publish-permission"><label class="field" for="ep-visibility">谁可以看</label>
-          <select id="ep-visibility"><option value="public">公开</option>${task.platform !== "xhs" ? '<option value="friends">好友可见</option>' : ''}<option value="private">仅自己可见</option></select></div>
+          <select id="ep-visibility">${visChoices.map(v => `<option value="${esc(v)}">${esc(visLabels[v] || v)}</option>`).join("")}</select></div>
         ${task.platform === "douyin" ? `<div class="publish-permission"><label class="field" for="ep-allowsave">保存权限</label>
           <select id="ep-allowsave"><option value="1">允许他人保存</option><option value="0">不允许</option></select></div>` : ""}
       </fieldset>` : ""}
@@ -19885,11 +22144,6 @@ async function editPublish(id) {
         <div class="publish-permission"><label class="field" for="ep-tk-stitch">Stitch</label>
           <select id="ep-tk-stitch"><option value="1">允许</option><option value="0">关闭</option></select></div>
       </fieldset>` : ""}
-      ${task.platform === "youtube" ? `<fieldset class="publish-permissions">
-        <legend>YouTube 发布设置</legend>
-        <div class="publish-permission"><label class="field" for="ep-visibility">视频可见范围</label>
-          <select id="ep-visibility"><option value="public">公开</option><option value="unlisted">不公开列出</option><option value="private">私享</option></select></div>
-      </fieldset>` : ""}
       ${task.platform === "bilibili" ? `<fieldset class="publish-permissions">
         <legend>哔哩哔哩投稿设置</legend>
         <div class="publish-permission"><label class="field" for="ep-bili-tid">分区 tid</label>
@@ -19901,13 +22155,19 @@ async function editPublish(id) {
         <div class="publish-permission"><label class="field" for="ep-visibility">可见范围</label>
           <select id="ep-visibility"><option value="public">公开可见</option><option value="private">仅自己可见</option></select></div>
       </fieldset>` : ""}`;
-    $("ep-account").value = task.account_id ? String(task.account_id) : "";
+    $("ep-account").value = accounts.some(a => a.id === task.account_id) ? String(task.account_id) : "";
     $("ep-when").value = localDateTimeValue(task.scheduled_at);
     if ($("ep-action")) $("ep-action").value = task.publish_action === "draft" ? "draft" : "publish";
-    if ($("ep-save-mode")) $("ep-save-mode").value = isLocalDraft ? "draft" : "enqueue";
-    if ($("ep-visibility")) {
-      const youtubeVisibility = task.yt_options?.publish_as_private ? "private" : task.yt_options?.visibility;
-      $("ep-visibility").value = (task.platform === "youtube" ? youtubeVisibility : "") || task.visibility || "public";
+    if ($("ep-save-mode")) $("ep-save-mode").value = isLocalDraft || fromQueue ? "draft" : "enqueue";
+    const visSelect = $("ep-visibility");
+    if (visSelect) {
+      const conflict = nestedVis && task.visibility && nestedVis !== task.visibility;
+      visSelect.value = conflict ? "" : nestedVis || task.visibility || "";
+      if (!visSelect.value) {
+        const pending = new Option("请重新确认可见范围", "", true, true);
+        pending.disabled = true;
+        visSelect.prepend(pending);
+      }
     }
     if ($("ep-allowsave")) $("ep-allowsave").value = task.allow_save === false ? "0" : "1";
     if ($("ep-tk-comment")) $("ep-tk-comment").value = task.allow_comment === false ? "0" : "1";
@@ -19929,44 +22189,116 @@ async function editPublish(id) {
     if ($("ep-sh-mount-policy")) $("ep-sh-mount-policy").value = curShPolicy;
     const epCoverInput = $("ep-cover-file");
     const epCoverImg = $("ep-cover-img");
+    const epCoverPh = $("ep-cover-ph");
     const epCoverName = $("ep-cover-name");
     const epCoverClear = $("ep-cover-clear");
+    const epCoverPick = $("ep-cover-pick");
+    const epCoverDrop = $("ep-cover-drop");
+    let epPickedCoverFile = null;
+    const applyEpCoverFile = f => {
+      if (!f) return;
+      epPickedCoverFile = f;
+      epCoverRemoved = false;
+      if (epPreviewBlobUrl) URL.revokeObjectURL(epPreviewBlobUrl);
+      epPreviewBlobUrl = URL.createObjectURL(f);
+      if (epCoverImg) { epCoverImg.src = epPreviewBlobUrl; epCoverImg.style.display = ""; epCoverImg.onclick = null; }
+      if (epCoverPh) epCoverPh.style.display = "none";
+      if (epCoverName) epCoverName.textContent = `新封面：${f.name}`;
+      if (epCoverPick) { const sp = epCoverPick.querySelector("span"); if (sp) sp.textContent = "更换封面"; }
+      if (epCoverClear) epCoverClear.style.display = "";
+    };
+    if (epCoverPick && epCoverInput) epCoverPick.addEventListener("click", () => epCoverInput.click());
     if (epCoverInput) {
-      epCoverInput.addEventListener("change", () => {
-        const f = epCoverInput.files && epCoverInput.files[0];
-        if (!f) return;
-        epCoverRemoved = false;
-        if (epPreviewBlobUrl) URL.revokeObjectURL(epPreviewBlobUrl);
-        epPreviewBlobUrl = URL.createObjectURL(f);
-        if (epCoverImg) { epCoverImg.src = epPreviewBlobUrl; epCoverImg.style.display = ""; epCoverImg.onclick = null; }
-        if (epCoverName) epCoverName.textContent = `新封面：${f.name}`;
-        if (epCoverClear) epCoverClear.style.display = "";
+      epCoverInput.addEventListener("change", () => applyEpCoverFile(epCoverInput.files && epCoverInput.files[0]));
+    }
+    if (epCoverDrop) {
+      epCoverDrop.addEventListener("dragover", e => { e.preventDefault(); epCoverDrop.classList.add("drag"); });
+      epCoverDrop.addEventListener("dragleave", e => { if (!epCoverDrop.contains(e.relatedTarget)) epCoverDrop.classList.remove("drag"); });
+      epCoverDrop.addEventListener("drop", e => {
+        e.preventDefault(); epCoverDrop.classList.remove("drag");
+        const f = [...(e.dataTransfer?.files || [])].find(x => /^image\/(jpeg|png|webp)$/i.test(x.type) || /\.(jpe?g|png|webp)$/i.test(x.name));
+        if (f) applyEpCoverFile(f);
       });
     }
     if (epCoverClear) {
       epCoverClear.addEventListener("click", () => {
         epCoverRemoved = true;
+        epPickedCoverFile = null;
         if (epCoverInput) epCoverInput.value = "";
         if (epCoverImg) epCoverImg.style.display = "none";
+        if (epCoverPh) epCoverPh.style.display = "";
         if (epCoverName) epCoverName.textContent = "已移除自定义封面（保存后生效）";
+        if (epCoverPick) { const sp = epCoverPick.querySelector("span"); if (sp) sp.textContent = "选择封面"; }
         epCoverClear.style.display = "none";
+      });
+    }
+    const epMediaInput = $("ep-media-files");
+    const epMediaDrop = $("ep-media-drop");
+    const epMediaList = $("ep-media-list");
+    let epPickedMediaFiles = [];
+    const epMediaBlobUrls = [];
+    const renderEpMediaList = () => {
+      while (epMediaBlobUrls.length) URL.revokeObjectURL(epMediaBlobUrls.pop());
+      if (!epMediaList) return;
+      if (!epPickedMediaFiles.length) { epMediaList.innerHTML = ""; return; }
+      epMediaList.innerHTML = epPickedMediaFiles.map((f, idx) => {
+        let thumb = `<span class="fp-ph">${ic(f.type?.startsWith("video/") ? "i-film" : "i-image")}</span>`;
+        if (f.type?.startsWith("image/")) {
+          const u = URL.createObjectURL(f);
+          epMediaBlobUrls.push(u);
+          thumb = `<img src="${u}" alt="">`;
+        }
+        return `<span class="fp-chip">${thumb}<span title="${esc(f.name)}">${esc(f.name)}</span><button type="button" data-ep-rm="${idx}" aria-label="移除 ${esc(f.name)}">${ic("i-x")}</button></span>`;
+      }).join("");
+      epMediaList.querySelectorAll("[data-ep-rm]").forEach(btn => {
+        btn.addEventListener("click", e => {
+          e.preventDefault(); e.stopPropagation();
+          const i = Number(btn.dataset.epRm);
+          epPickedMediaFiles.splice(i, 1);
+          if (!epPickedMediaFiles.length && epMediaInput) epMediaInput.value = "";
+          renderEpMediaList();
+        });
+      });
+    };
+    if (epMediaInput) {
+      epMediaInput.addEventListener("change", () => {
+        const picked = Array.from(epMediaInput.files || []);
+        if (picked.length) { epPickedMediaFiles = mediaMulti ? picked : picked.slice(0, 1); renderEpMediaList(); }
+      });
+    }
+    if (epMediaDrop) {
+      epMediaDrop.addEventListener("dragover", e => { e.preventDefault(); epMediaDrop.classList.add("drag"); });
+      epMediaDrop.addEventListener("dragleave", e => { if (!epMediaDrop.contains(e.relatedTarget)) epMediaDrop.classList.remove("drag"); });
+      epMediaDrop.addEventListener("drop", e => {
+        e.preventDefault(); epMediaDrop.classList.remove("drag");
+        const dropped = Array.from(e.dataTransfer?.files || []);
+        if (dropped.length) { epPickedMediaFiles = mediaMulti ? dropped : dropped.slice(0, 1); renderEpMediaList(); }
       });
     }
     ["ep-account", "ep-action", "ep-save-mode", "ep-visibility", "ep-allowsave", "ep-tk-comment", "ep-tk-duet", "ep-tk-stitch", "ep-bili-copyright", "ep-sh-link-type", "ep-sh-mark-tag", "ep-sh-original", "ep-sh-mount-policy"].forEach(key => { const el = $(key); if (el) enhanceSelect(el); });
     enhanceDateTime($("ep-when"));
-    _uiOpen(isLocalDraft ? "编辑本地草稿" : "编辑发布任务", `当前已附 ${task.media_count || 0} 个媒体文件。可调整文案、自定义封面、草稿/发布模式与附件。`, {
+    _uiOpen(fromQueue ? "修正发布任务 #" + id : isLocalDraft ? "编辑本地草稿" : "编辑发布任务",
+      fromQueue ? "默认仅保存到本地。请先核对平台是否已发布，确定需要重试后再选择「保存并加入执行队列」。"
+        : `当前已附 ${task.media_count || 0} 个媒体文件。可调整文案、自定义封面、草稿/发布模式与附件。`, {
       okText: "保存修改", wide: true, icon: "i-send",
       submit: async value => {
         if (!value.account_id) uiEditorError("请选择发布账号", "ep-account");
+        if ($("ep-visibility") && !value.visibility) uiEditorError("请重新选择可见范围", "ep-visibility");
         const payload = { ...value, scheduled_at: scheduleToApi(value.scheduled_at) };
-        const newCoverFile = epCoverInput && epCoverInput.files && epCoverInput.files[0];
+        if (value.visibility && nestedVis && value.visibility !== nestedVis) {
+          if (task.platform === "youtube") payload.yt_options = { ...yt, visibility: value.visibility, publish_as_private: false };
+          if (fbProfile) payload.fb_options = { ...fb, privacy: value.visibility };
+        }
+        if (fromQueue) payload.retry_failed = true;
+        const newCoverFile = epPickedCoverFile || (epCoverInput && epCoverInput.files && epCoverInput.files[0]);
         if (newCoverFile) {
           payload.cover_path = await uploadSingleCoverFile(newCoverFile);
         } else if (epCoverRemoved) {
           payload.cover_path = "";
         }
-        const newMediaFiles = Array.from(($("ep-media-files") && $("ep-media-files").files) || []);
+        const newMediaFiles = epPickedMediaFiles.length ? epPickedMediaFiles : Array.from((epMediaInput && epMediaInput.files) || []);
         if (newMediaFiles.length) {
+          if (task.platform === "instagram") payload.media_type = instagramMediaType(newMediaFiles);
           const fd = new FormData();
           for (const f of newMediaFiles) fd.append("files", f);
           const up = await api("/api/publish/upload", { method: "POST", body: fd });
@@ -19980,7 +22312,8 @@ async function editPublish(id) {
   });
   if (epPreviewBlobUrl) { URL.revokeObjectURL(epPreviewBlobUrl); epPreviewBlobUrl = ""; }
   if (value === null) return;
-  toast(value.keep_draft ? "本地草稿已保存" : "发布任务已更新", "ok"); refreshPublish();
+  toast(value.keep_draft ? "本地草稿已保存" : "发布任务已更新", "ok");
+  if (!fromQueue) refreshPublish();
 }
 function renderPublishStepsHtml(steps = []) {
   if (!Array.isArray(steps) || !steps.length) return "";
@@ -20030,25 +22363,38 @@ if (typeof window !== "undefined") {
   });
 }
 
-function renderPublishRows() {
+function renderPublishRows(resetPage = false) {
   const tbody = $("pub-table");
   if (!tbody) return;
+  if (resetPage) {
+    PUB_PAGE = 1;
+    PUB_SELECTED_TASKS.clear();
+  }
+  pubSyncPlatformFilterOptions();
+  renderPubStatusSummary();
   const filter = $("pub-status-filter")?.value || "";
+  const pfFilter = GLOBAL_MODE ? ($("pub-platform-filter")?.value || "") : "";
   const query = ($("pub-task-search")?.value || "").trim();
   const allRows = Array.isArray(PUBLISH_TASKS) ? PUBLISH_TASKS : [];
   const rows = pubFilteredRows();
+  const pages = Math.max(1, Math.ceil(rows.length / PUB_PAGE_SIZE));
+  if (PUB_PAGE > pages) PUB_PAGE = pages;
+  const start = (PUB_PAGE - 1) * PUB_PAGE_SIZE;
+  const pageRows = rows.slice(start, start + PUB_PAGE_SIZE);
+  PUB_CURRENT_PAGE_IDS = pageRows.map(t => t.id);
   if ($("tb-pub")) $("tb-pub").textContent = allRows.length;
   if ($("pub-task-count")) {
     $("pub-task-count").textContent = !allRows.length
       ? ""
-      : (query || filter)
-        ? `显示 ${fmtNum(rows.length)} / ${fmtNum(allRows.length)} 条`
+      : (query || filter || pfFilter)
+        ? `筛选 ${fmtNum(rows.length)} / ${fmtNum(allRows.length)} 条`
         : `共 ${fmtNum(allRows.length)} 条`;
   }
-  tbody.innerHTML = rows.map(t => {
+  tbody.innerHTML = pageRows.map(t => {
     const accObj = (typeof findAnyAccount === "function" && findAnyAccount(t.account_id)) || ACCOUNTS.find(a => a.id === t.account_id);
     const pubAcc = accObj ? (accObj.alias || accObj.nickname || `账号 #${t.account_id}`) : (t.account_id ? `账号 #${t.account_id}` : "—");
-    const pfBadge = GLOBAL_MODE ? `<span class="mx-mini-pf inline" style="margin-right:6px">${esc(PF_NAME[t.platform] || t.platform)}</span>` : "";
+    const pfColor = (typeof PF_BRAND_COLOR !== "undefined" && PF_BRAND_COLOR[t.platform]) || "#64748b";
+    const pfBadge = GLOBAL_MODE ? `<span class="mx-mini-pf inline pub-pf-pill" style="--pf-c:${pfColor}">${esc(PF_NAME[t.platform] || t.platform)}</span>` : "";
     const liveTask = window.CreatorHubProgress?.getTask?.(`publish:${t.id}`);
     const stageText = String(liveTask?.phase_label || t.live_stage || "执行中，请等待结果");
     const stepsHtml = t.status === "publishing"
@@ -20062,8 +22408,7 @@ function renderPublishRows() {
     }
     if (t.has_cover) {
       const coverSrc = esc(t.cover_url || `/api/publish/${t.id}/cover`);
-      metaBadges.push(`<img class="pub-cover-thumb" src="${coverSrc}" alt="自定义封面" title="点击预览自定义封面" onclick="openPubCoverPreview(${t.id}, ${jsArg(t.title || '自定义封面')})">`);
-      metaBadges.push(`<span class="pub-badge-mini cover" title="${esc(t.cover_name || '已设置自定义封面')}">自定义封面</span>`);
+      metaBadges.push(`<button type="button" class="pub-cover-chip" title="点击预览自定义封面：${esc(t.cover_name || '')}" onclick="openPubCoverPreview(${t.id}, ${jsArg(t.title || '自定义封面')})"><img class="pub-cover-thumb" src="${coverSrc}" alt="" loading="lazy" onerror="this.style.display='none'"><span>自定义封面</span></button>`);
     }
     if (t.platform === "shipinhao" && t.channels_options) {
       const ch = t.channels_options;
@@ -20083,10 +22428,10 @@ function renderPublishRows() {
       }
     }
     const mediaCell = isLocalDraft && !(t.media_count || 0) && t.platform !== "twitter" && t.platform !== "facebook"
-      ? `<span class="mut">未选素材（草稿）</span>`
+      ? `<span class="pub-media-tag is-empty">未选素材</span>`
       : ((t.platform === "twitter" || t.platform === "facebook") && !(t.media_count || 0)
-        ? "纯文本"
-        : `${t.media_type === "video" ? "视频" : "图文"} · <span class="mut num">${t.media_count || 0}</span>`);
+        ? `<span class="pub-media-tag">纯文本</span>`
+        : `<span class="pub-media-tag">${t.media_type === "video" ? "视频" : "图文"} <b class="num">${t.media_count || 0}</b></span>`);
     const openInCreatorBrowser = Boolean(
       isPlatformDraft
       || ["kuaishou", "shipinhao", "tiktok"].includes(t.platform)
@@ -20094,28 +22439,39 @@ function renderPublishRows() {
     );
     const resultLink = t.result_url
       ? (openInCreatorBrowser
-        ? ` <a href="javascript:void(0)" onclick="openPubInBrowser(${Number(t.account_id)}, ${jsArg(t.result_url)}, ${jsArg(t.platform)}, ${jsArg(t.publish_action || 'publish')})">${isPlatformDraft ? "打开草稿箱" : "查看"}</a>`
-        : ` <a href="${esc(safeHttpUrl(t.result_url))}" target="_blank" rel="noopener noreferrer">查看</a>`)
+        ? `<a class="pub-ext-link" href="javascript:void(0)" onclick="openPubInBrowser(${Number(t.account_id)}, ${jsArg(t.result_url)}, ${jsArg(t.platform)}, ${jsArg(t.publish_action || 'publish')})">${isPlatformDraft ? "打开草稿箱" : "查看"}</a>`
+        : `<a class="pub-ext-link" href="${esc(safeHttpUrl(t.result_url))}" target="_blank" rel="noopener noreferrer">查看</a>`)
       : "";
+    const cleanErr = cleanLogText(t.error || "");
+    const cleanBlocked = cleanLogText(t.blocked_reason || "");
+    const statusNoteHtml = t.status === "publishing"
+      ? `<div class="pub-row-note is-info" id="pub-stage-${t.id}">${esc(stageText)}</div>${stepsHtml}`
+      : (t.status === "pending" && cleanBlocked
+        ? `<div class="pub-row-note is-warn" title="${esc(cleanBlocked)}（点击展开/收起）" onclick="this.classList.toggle('is-expanded')">${esc(cleanBlocked)}</div>`
+        : (t.status === "failed" && cleanErr
+          ? `<div class="pub-row-note is-err" title="${esc(cleanErr)}（点击展开/收起）" onclick="this.classList.toggle('is-expanded')">${esc(cleanErr)}</div>`
+          : ""));
     const runLabel = isPlatformDraft ? "立即存草稿" : "立即发布";
     const selectable = pubIsRemovableTask(t);
     const checked = PUB_SELECTED_TASKS.has(t.id);
-    return `<tr data-pub-id="${t.id}"${checked ? ' class="is-selected"' : ""}>
+    const titleStr = t.title || "(无标题)";
+    return `<tr data-pub-id="${t.id}"${query.startsWith("#") ? ' data-located="true" tabindex="-1"' : ""}${checked ? ' class="is-selected"' : ""}>
     <td class="task-check-cell"><input type="checkbox" ${selectable ? "" : "disabled"} ${checked ? "checked" : ""} onchange="onPubTaskSelect(${t.id}, this.checked)" aria-label="选择发布任务 #${t.id}"></td>
-    <td class="wrap" style="max-width:250px"><b>${esc(t.title || "(无标题)")}</b>${metaBadges.length ? `<div class="pub-meta-badges">${metaBadges.join("")}</div>` : ""}</td>
-    <td>${pfBadge}${esc(pubAcc)}</td>
+    <td class="pub-title-cell"><div class="pub-title-main" title="${esc(titleStr)}">${esc(titleStr)}</div>${metaBadges.length ? `<div class="pub-meta-badges">${metaBadges.join("")}</div>` : ""}</td>
+    <td class="pub-acc-cell"><div class="pub-acc-wrap">${pfBadge}<span class="pub-acc-name" title="${esc(pubAcc)}">${esc(pubAcc)}</span></div></td>
     <td>${mediaCell}</td>
-    <td>${t.source_platform ? esc(PF_NAME[t.source_platform] || t.source_platform) + " 转发" : "手动"}</td>
-    <td class="mut num">${t.scheduled_at ? new Date(t.scheduled_at).toLocaleString() : "尽快"}${t.next_allowed_at ? `<div class="mut" title="预约保持不变，同时等待风控间隔结束">风控最早 ${esc(riskTime(t.next_allowed_at))}</div>` : ""}</td>
-    <td><span class="pill ${pubStatusPill(t)}">${pubStatusLabel(t)}</span>${t.error ? ` <span class="warn-ic" title="${esc(t.error)}">${ic("i-info")}</span>` : ""}${resultLink}${t.status === "publishing" ? `<div class="mut" id="pub-stage-${t.id}" style="margin-top:4px;white-space:normal;max-width:240px">${esc(stageText)}</div>${stepsHtml}` : (t.status === "pending" && t.blocked_reason ? `<div class="mut" style="margin-top:4px;white-space:normal;max-width:220px;color:var(--warn)">${esc(t.blocked_reason)}</div>` : "")}</td>
-    <td class="acttd">
-      ${isLocalDraft ? `<button class="ghost sm" onclick="enqueuePublish(${t.id})">${isPlatformDraft ? "加入草稿队列" : "入队发布"}</button>` : ""}
-      ${(isLocalDraft || ["pending", "failed"].includes(t.status)) ? `<button class="ghost sm" onclick="runPublish(${t.id})">${runLabel}</button>` : ""}
-      ${["draft", "pending", "failed", "canceled"].includes(t.status) ? `<button class="ghost sm" onclick="editPublish(${t.id})">${t.schedule_needs_confirmation ? "确认预约时间" : "编辑"}</button>` : ""}
-      ${t.status === "uncertain" ? `<button class="ghost sm" onclick="resolveTaskResult('publishes',${t.id})">核对结果</button>` : t.status === "publishing" ? "" : `<button class="ghost sm danger" onclick="delPublish(${t.id})">${ic("i-trash")}删除</button>`}
-    </td></tr>`;
-  }).join("") || empty(8, (query || filter) ? "没有匹配的发布任务" : "暂无发布任务", "i-send",
-      (query || filter) ? "可调整搜索关键词或切换状态筛选"
+    <td><span class="pub-src-text">${t.source_platform ? esc(PF_NAME[t.source_platform] || t.source_platform) + " 转发" : "手动"}</span></td>
+    <td class="pub-time-cell mut num"><div>${t.scheduled_at ? new Date(t.scheduled_at).toLocaleString(undefined, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "尽快"}</div>${t.next_allowed_at ? `<div class="pub-risk-eta" title="预约保持不变，同时等待风控间隔结束 · ${esc(riskTime(t.next_allowed_at))}">风控 ${esc(riskTime(t.next_allowed_at))}</div>` : ""}</td>
+    <td class="pub-status-cell"><div class="pub-status-row"><span class="pill ${pubStatusPill(t)}">${pubStatusLabel(t)}</span>${cleanErr && t.status !== "failed" ? `<span class="warn-ic" title="${esc(cleanErr)}">${ic("i-info")}</span>` : ""}${resultLink}</div>${statusNoteHtml}</td>
+    <td class="acttd"><div class="pub-row-actions">
+      ${t.media_count ? `<button type="button" class="ghost sm" onclick="openMediaLibrary('publish',${t.id})">复用素材</button>` : ""}
+      ${isLocalDraft ? `<button type="button" class="ghost sm pub-act-primary" onclick="enqueuePublish(${t.id})">${isPlatformDraft ? "入草稿队列" : "入队发布"}</button>` : ""}
+      ${(isLocalDraft || ["pending", "failed"].includes(t.status)) ? `<button type="button" class="ghost sm" onclick="runPublish(${t.id})">${runLabel}</button>` : ""}
+      ${["draft", "pending", "failed", "canceled"].includes(t.status) ? `<button type="button" class="ghost sm" onclick="editPublish(${t.id})">${t.schedule_needs_confirmation ? "确认预约" : "编辑"}</button>` : ""}
+      ${t.status === "uncertain" ? `<button type="button" class="ghost sm pub-act-primary" onclick="resolveTaskResult('publishes',${t.id})">核对结果</button>` : t.status === "publishing" ? "" : `<button type="button" class="ghost sm pub-icon-del" onclick="delPublish(${t.id})" title="删除发布任务" aria-label="删除发布任务 #${t.id}">${ic("i-trash")}</button>`}
+    </div></td></tr>`;
+  }).join("") || empty(8, (query || filter || pfFilter) ? "没有匹配的发布任务" : "暂无发布任务", "i-send",
+      (query || filter || pfFilter) ? "可调整搜索关键词、平台或状态筛选"
       : PLATFORM === "kuaishou" ? "上传图集/视频加入队列或存为本地草稿(发布到快手创作平台)"
       : PLATFORM === "douyin" ? "上传图集/视频加入队列或存为本地草稿(发布到抖音创作平台)"
       : PLATFORM === "tiktok" ? "上传单个视频加入队列或存为本地草稿(发布到 TikTok Studio)"
@@ -20125,7 +22481,42 @@ function renderPublishRows() {
       : PLATFORM === "facebook" ? "编写纯文本帖子，或上传最多 20 图 / 单个视频加入队列(发布到 Facebook 主页/公共主页/群组/Story)"
       : PLATFORM === "youtube" ? "上传视频或 Shorts 加入队列(通过 YouTube Studio 自动完成填写与发布)"
       : "上传图集/视频加入队列、存为本地草稿，或在作品列表一键跨平台转发");
+  if (typeof renderRichPager === "function") {
+    renderRichPager($("pub-pager"), {
+      page: PUB_PAGE,
+      pages,
+      total: rows.length,
+      pageSize: PUB_PAGE_SIZE,
+      pageSizes: [10, 20, 50],
+      unitLabel: "条",
+      ariaLabel: "发布记录分页导航",
+      onPage: p => { PUB_PAGE = p; renderPublishRows(); },
+      onPageSize: sz => { PUB_PAGE_SIZE = sz; PUB_PAGE = 1; renderPublishRows(); },
+    });
+  }
   syncPubSelectionBar();
+}
+
+function openPublishRecords(ids, platform = "") {
+  const target = String(ids || "");
+  if (!GLOBAL_MODE && platform && platform !== PLATFORM) switchPlatform(platform);
+  switchTab("publish", true);
+  for (const name of ["pub-platform-filter", "pub-status-filter"]) {
+    const control = $(name);
+    if (control) { control.value = ""; control._csSync?.(); }
+  }
+  $("pub-task-search").value = /^\d+(?:,\d+)*$/.test(target) ? "#" + target : "";
+  renderPublishRows(true);
+  requestAnimationFrame(() => {
+    if (CURRENT_TAB !== "publish") return;
+    window.CreatorHubWorkbench?.showSection?.("publish", "records");
+    refreshPublish().then(() => {
+      if (CURRENT_TAB !== "publish") return;
+      const row = $("pub-table")?.querySelector("tr[data-located]");
+      row?.focus({ preventScroll: true });
+      row?.scrollIntoView({ block: "center" });
+    }).catch(e => toast("发布记录加载失败：" + e.message, "err"));
+  });
 }
 
 async function refreshPublish() {
@@ -20201,7 +22592,7 @@ async function delPublish(id) {
   } catch (e) { toast("删除失败:" + e.message, "err"); }
 }
 async function batchDeleteSelectedPubTasks() {
-  const allRows = Array.isArray(PUBLISH_TASKS) ? PUBLISH_TASKS : [];
+  const allRows = pubFilteredRows();
   const selected = allRows.filter(t => PUB_SELECTED_TASKS.has(t.id) && pubIsRemovableTask(t));
   if (!selected.length) { toast("请先勾选要清理的发布记录", "info"); return; }
   const ids = selected.map(t => t.id);
@@ -20225,6 +22616,10 @@ async function batchDeleteSelectedPubTasks() {
   } catch (e) { toast("批量删除失败:" + e.message, "err"); }
 }
 async function openPubClearModal() {
+  if (pubHasFilters()) {
+    toast("请先清空搜索与筛选，或勾选需要清理的记录使用批量删除", "info");
+    return;
+  }
   const allRows = Array.isArray(PUBLISH_TASKS) ? PUBLISH_TASKS : [];
   const removable = allRows.filter(pubIsRemovableTask);
   if (!removable.length) {
@@ -20464,12 +22859,10 @@ async function openRepost(id, target) {
   const rec = CONTENTS.find(r => r.id === id);
   // 拉取目标平台可发布账号:小红书需创作号;其余平台需任一登录态
   const all = await api("/api/accounts?platform=" + target);
-  const accs = target === "xhs"
-    ? all.filter(a => a.has_creator)
-    : all.filter(a => a.has_storage || a.has_creator);
+  const accs = all.filter(a => a.account_role !== "crawler" && a.has_publish_session);
   if (!accs.length) {
     const loginHint = target === "xhs"
-      ? "请先在小红书账号页完成「创作者登录」(发布用)"
+      ? "请先在小红书账号页完成登录"
       : target === "rednote"
         ? "请先在海外小红书账号页完成登录"
         : target === "shipinhao"
@@ -20522,17 +22915,9 @@ async function openRepost(id, target) {
   $("rp-msg").dataset.tone = "neutral";
   $("rp-msg").setAttribute("role", "status");
   $("rp-src").textContent = rec ? `来源:${rec.media_type === "images" ? "图集" : "视频"} · ${esc((rec.desc || "(无描述)").slice(0, 30))}` : "";
-  $("rp-publish-opts").style.display = isDy || isYt ? "flex" : "none";
-  $("rp-save-permission").style.display = isDy ? "" : "none";
-  const visibilitySelect = $("rp-visibility");
-  for (const option of visibilitySelect.options) {
-    if (option.value === "friends") option.hidden = option.disabled = !isDy;
-    if (option.value === "unlisted") option.hidden = option.disabled = !isYt;
-  }
-  visibilitySelect.value = "public";
-  visibilitySelect._csSync?.();
-  $("rp-allowsave").value = "1";
-  $("rp-allowsave")._csSync?.();
+  // 抖音发布设置(可见性 / 保存权限)仅目标为抖音时显示
+  if ($("rp-dy-opts")) $("rp-dy-opts").style.display = isDy ? "flex" : "none";
+  if (isDy) { if ($("rp-visibility")) $("rp-visibility").value = "public"; if ($("rp-allowsave")) $("rp-allowsave").value = "1"; }
   // 视频号转发合集/链接挂载设置
   if ($("rp-sh-opts")) $("rp-sh-opts").style.display = isChannels ? "grid" : "none";
   if (isChannels) {
@@ -20553,16 +22938,13 @@ async function openRepost(id, target) {
 let RP_MEDIA = [];         // 可编辑图集:[{url, idx}](idx=原始序号,提交时回传)
 let RP_MEDIA_LEN = 0;      // 原始图片总数(判断是否被编辑过)
 let RP_IS_VIDEO = false;
-let RP_MEDIA_REVISION = null;
 async function renderRepostThumbs(id) {
   const box = $("rp-thumbs"); if (!box) return;
   RP_MEDIA = []; RP_MEDIA_LEN = 0; RP_IS_VIDEO = false;
-  RP_MEDIA_REVISION = null;
   box.style.display = "none"; box.innerHTML = "";
   try {
     const d = await api("/api/contents/" + id + "/media");
     if (REPOST_ID !== id) return;   // 弹窗已切换/关闭
-    RP_MEDIA_REVISION = d.media_revision || null;
     const vid = (d.medias || []).find(m => m.kind === "video");
     if (d.media_type === "video" && (d.local_url || vid)) {
       RP_IS_VIDEO = true;
@@ -20570,9 +22952,9 @@ async function renderRepostThumbs(id) {
       box.style.display = "flex";
       return;
     }
-    RP_MEDIA = (d.medias || []).filter(m => m.kind === "image")
-      .map((m, i) => ({ url: m.url, idx: m.index ?? i }));
-    if (!RP_MEDIA.length && d.cover_url) RP_MEDIA = [{ url: d.cover_url, idx: 0 }];
+    const imgs = (d.medias || []).filter(m => m.kind === "image").map(m => m.url);
+    const all = imgs.length ? imgs : (d.cover_url ? [d.cover_url] : []);
+    RP_MEDIA = all.map((u, i) => ({ url: u, idx: i }));
     RP_MEDIA_LEN = RP_MEDIA.length;
     rpDrawThumbs();
   } catch (e) { /* 预览失败不影响转发 */ }
@@ -20662,10 +23044,9 @@ async function submitRepost(opts = {}) {
     desc: $("rp-desc").value,
     topics: $("rp-topics").value.trim(),
     scheduled_at: $("rp-when").value,
-    visibility: ["douyin", "youtube"].includes(REPOST_TARGET) ? $("rp-visibility").value : "public",
-    allow_save: $("rp-allowsave") ? $("rp-allowsave").value !== "0" : true,
+    visibility: REPOST_TARGET === "douyin" ? $("rp-visibility")?.value || "public" : "public",
+    allow_save: REPOST_TARGET !== "douyin" || $("rp-allowsave")?.value !== "0",
     media_order: rpMediaOrder(),
-    media_revision: RP_MEDIA_REVISION,
     cover_path: "",
     publish_action: publishAction,
     save_as_draft: saveAsDraft,
@@ -21019,8 +23400,8 @@ function onAcKind() {
 }
 function populateAcAccount() {
   const sel = $("ac-acc"); if (!sel) return;
-  sel.innerHTML = accOptions(ACCOUNTS, `请选择${PF_NAME[PLATFORM] || "当前平台"}账号(必选)`);
-  if (ACCOUNTS.length) sel.value = String(ACCOUNTS[0].id);
+  const usable = ACCOUNTS.filter(a => a.status === "active");
+  syncAccountOptions(sel, usable, `请选择${PF_NAME[PLATFORM] || "当前平台"}账号(必选)`, { defaultId: usable[0]?.id });
   syncAcCreatePolicySummary();
   csSyncAll();
 }
@@ -21372,10 +23753,14 @@ async function previewRule(id) {
   const rule = AC_RULES.find(x => x.id === id);
   toast("正在试跑预览（不会写入队列或发送评论），可能需十余秒…", "info", 8000);
   let res = null;
-  await withBusy(btn, "预览中", async () => {
-    try { res = await api(`/api/comment-rules/${id}/preview?limit=8`, { method: "POST" }); }
-    catch (e) { toast("预览失败：" + e.message, "err", 7000); }
-  });
+  const restore = btnLoading(btn, "预览中");
+  try {
+    res = await api(`/api/comment-rules/${id}/preview?limit=8`, { method: "POST", quiet: true });
+  } catch (e) {
+    toast("预览失败：" + e.message, "err", 7000);
+  } finally {
+    restore();
+  }
   if (!res) return;
   if (!res.ok) { toast("预览未通过：" + (res.error || "未知原因"), "err", 8000); return; }
 
@@ -21431,10 +23816,54 @@ async function previewRule(id) {
   if (!action || !items.length) return;
   await runRule(id, action === "draft");
 }
+const _WATCHED_AC_RUNS = new Set();
+window.addEventListener("creatorhub:progress:update", e => {
+  const task = e?.detail?.task;
+  if (!task || task.category !== "comment_rule") return;
+  if (task.extra?.kind === "task_send" && typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "autocomment") {
+    renderCommentTaskRows();
+  }
+  if (!["completed", "failed", "canceled", "skipped", "waiting_user"].includes(task.status)) return;
+  if (_WATCHED_AC_RUNS.has(task.task_key)) {
+    _WATCHED_AC_RUNS.delete(task.task_key);
+    const r = task.extra?.result;
+    if (task.extra?.kind === "rule_run") {
+      if (task.status === "failed" || (r && !r.ok)) {
+        toast("未生成:" + (task.error || r?.error || ""), "err", 7000);
+      } else if (r && r.created > 0) {
+        toast(`已生成 ${r.created} 条${r.manual_only ? "人工发布草稿" : r.review ? "待审草稿" : "待发任务"}（发现 ${r.candidates} 个目标）`, "ok", 6000);
+      } else if (r) {
+        toast(`发现 ${r.candidates || 0} 个目标，生成 0 条` + (r.note ? `：${r.note}` : ""), "info", 9000);
+      }
+    } else if (task.extra?.kind === "task_send") {
+      if (task.status === "completed") {
+        toast("评论已发送 ✓", "ok", 6000);
+      } else if (task.status === "waiting_user") {
+        toast("评论已提交，结果待人工核对：" + (task.error || ""), "info", 7000);
+      } else if (task.status === "failed") {
+        toast("未成功:" + (task.error || r?.error || "发送失败"), "err", 7000);
+      }
+    }
+  }
+  if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "autocomment") {
+    refreshCommentRules();
+    refreshCommentTasks();
+  }
+});
 async function runRule(id, asDraft = false) {
-  toast(asDraft ? "正在生成草稿待审…" : "正在正式执行规则…", "info", 8000);
   try {
-    const r = await api(`/api/comment-rules/${id}/run-now${asDraft ? "?as_draft=true" : ""}`, { method: "POST" });
+    const r = await api(`/api/comment-rules/${id}/run-now?async_mode=true${asDraft ? "&as_draft=true" : ""}`, { method: "POST", quiet: true });
+    if (r && r.async && r.queued) {
+      if (r.task_key) _WATCHED_AC_RUNS.add(r.task_key);
+      toast(
+        r.already_running
+          ? "该评论规则正在后台执行中，可在顶栏「活动中心」查看进度"
+          : (asDraft ? "已开始后台扫描并生成评论草稿，可在顶栏「活动中心」查看进度" : "已开始后台执行评论规则，可在顶栏「活动中心」查看进度"),
+        "info",
+        4500,
+      );
+      return;
+    }
     if (!r.ok) toast("未生成:" + (r.error || ""), "err", 7000);
     else if (r.created > 0) toast(`已生成 ${r.created} 条${r.manual_only ? "人工发布草稿" : r.review ? "待审草稿" : "待发任务"}（发现 ${r.candidates} 个目标）`, "ok", 6000);
     else toast(`发现 ${r.candidates} 个目标，生成 0 条` + (r.note ? `：${r.note}` : ""), "info", 9000);
@@ -21562,6 +23991,9 @@ function renderCommentTaskRows() {
     const accName = (ACCOUNTS.find(a => a.id === t.account_id) || {}).nickname || (t.account_id ? `账号 #${t.account_id}` : "");
     const [srcLabel, srcCls] = AC_SRC_META[t.content_source] || (t.content_source ? [t.content_source, ""] : ["", ""]);
     const hasContent = Boolean((t.content || "").trim());
+    const liveSend = window.CreatorHubProgress?.getTask?.("comment_task_send:" + t.id);
+    const sendRunning = _WATCHED_AC_RUNS.has("comment_task_send:" + t.id)
+      || Boolean(liveSend && ["queued", "running"].includes(liveSend.status));
     return `<tr data-ac-id="${t.id}"${checked ? ' class="is-selected"' : ""}>
     <td class="task-check-cell"><input type="checkbox" ${selectable ? "" : "disabled"} ${checked ? "checked" : ""} onchange="onAcTaskSelect(${t.id}, this.checked)" aria-label="选择任务 #${t.id}"></td>
     <td class="wrap"><div class="ac-task-pair">
@@ -21581,7 +24013,7 @@ function renderCommentTaskRows() {
       ${isDraft && hasContent ? `<button class="sm" onclick="approveTask(${t.id})">通过</button>` : ""}
       ${editable ? `<button class="ghost sm" onclick="regenerateTask(${t.id})">AI 重写</button>` : ""}
       ${editable ? `<button class="ghost sm" onclick="editTaskContent(${t.id})">编辑</button>` : ""}
-      ${canSend && hasContent ? `<button class="ghost sm" onclick="runTask(${t.id})">立即发</button>` : ""}
+      ${canSend && hasContent ? `<button class="ghost sm"${sendRunning ? " disabled" : ""} onclick="runTask(${t.id})">${sendRunning ? '<span class="spin"></span>后台发送中' : "立即发"}</button>` : ""}
       ${editable ? `<button class="ghost sm" onclick="cancelTask(${t.id})">${isDraft ? "弃用" : "取消"}</button>` : ""}
       ${t.status === "uncertain" ? `<button class="ghost sm" onclick="resolveTaskResult('comments',${t.id})">核对结果</button>` : t.status !== "doing" ? `<button class="ghost sm danger" onclick="delTask(${t.id})">${ic("i-trash")}删除</button>` : ""}
     </td></tr>`;
@@ -21645,12 +24077,29 @@ async function editTaskContent(id) {
 }
 async function runTask(id) {
   const btn = evtBtn();
-  toast("发送中…正在开浏览器发评论(有头窗口会弹出)", "info", 8000);
-  await withBusy(btn, "发送中", async () => {
-    try { const r = await api("/api/comment-tasks/" + id + "/run-now", { method: "POST" }); toast(r.ok ? "已发送 ✓" : "未成功:" + (r.error || ""), r.ok ? "ok" : "err", 7000); }
-    catch (e) { toast("发送失败:" + e.message, "err"); }
-  });
-  refreshCommentTasks();
+  const restore = btnLoading(btn, "提交中");
+  try {
+    const r = await api("/api/comment-tasks/" + id + "/run-now?async_mode=true", { method: "POST", quiet: true });
+    if (r && r.async && r.queued) {
+      if (r.task_key) _WATCHED_AC_RUNS.add(r.task_key);
+      renderCommentTaskRows();
+      toast(
+        r.already_running
+          ? "该评论正在后台发送中，可在顶栏「活动中心」查看进度"
+          : "已开始后台发送评论（如需有头浏览器会自动弹出），可在顶栏「活动中心」查看进度",
+        "info",
+        4800,
+      );
+      return;
+    }
+    toast(r.ok ? "已发送 ✓" : "未成功:" + (r.error || ""), r.ok ? "ok" : "err", 7000);
+    refreshCommentTasks();
+  } catch (e) {
+    toast("发送失败:" + e.message, "err");
+    refreshCommentTasks();
+  } finally {
+    restore();
+  }
 }
 async function cancelTask(id) {
   try { await api("/api/comment-tasks/" + id + "/cancel", { method: "POST" }); AC_SELECTED_TASKS.delete(id); toast("已取消", "ok"); refreshCommentTasks(); }
@@ -21955,7 +24404,8 @@ function renderTaskQueueProgressHtml(item, liveTask = null) {
     return `<div class="queue-progress-cell"><div class="queue-progress-meta">${esc(p?.phase_label || (item.status === "canceled" ? "已取消" : item.status === "skipped" ? "已跳过" : "100% · 已完成"))}</div></div>`;
   }
   if (st === "failed") {
-    return `<div class="queue-progress-cell"><div class="queue-progress-meta" style="color:var(--danger)">${esc(p?.phase_label || "执行中断")}</div></div>`;
+    if (!p?.phase_label || item.status === "uncertain" || item.status === "partial") return "";
+    return `<div class="queue-progress-cell"><div class="queue-progress-meta" style="color:var(--danger)">${esc(p.phase_label)}</div></div>`;
   }
   if (p && p.determinate && Number.isFinite(Number(p.percent)) && Number(p.percent) > 0) {
     const pct = Math.max(0, Math.min(100, Math.round(Number(p.percent))));
@@ -21967,16 +24417,134 @@ function renderTaskQueueProgressHtml(item, liveTask = null) {
   return `<div class="queue-progress-cell"><div class="queue-progress-meta">${esc(p?.phase_label || "等待调度")}</div></div>`;
 }
 
+function diagnoseQueueTask(queueType, id, platform = "", title = "") {
+  const detail = { task_type: queueType, id: Number(id), platform: platform || "", title: title || "" };
+  window.__creatorHubPendingDiagnose = detail;
+  window.dispatchEvent(new CustomEvent("creatorhub:assistant:diagnose", { detail }));
+  switchTab("agent", true);
+}
+
+function toggleQueueNoteExpand(el) {
+  if (!el) return;
+  el.classList.toggle("is-expanded");
+}
+
+async function suggestQueueLogin(platform, purpose) {
+  const approved = await uiConfirm({
+    title: "暂无可用" + purpose + "账号",
+    message: "请先登录" + (PF_NAME[platform] || "同平台") + "的" + purpose + "号或混合号。",
+    okText: "去账号矩阵",
+  });
+  if (!approved) return;
+  if (GLOBAL_MODE || PLATFORM !== platform) switchPlatform(platform);
+  switchTab("accounts", true);
+}
+
+async function resumeQueuedCollection(item, button) {
+  const original = Number(item.account_id || 0);
+  let accountId = 0;
+  if (collectionRequiresAccount(item.platform)) {
+    const accounts = await withBusy(button, "读取中", () => api("/api/accounts?platform=" + encodeURIComponent(item.platform)));
+    const choices = collectionAccounts(item.platform, accounts);
+    if (!choices.length) return suggestQueueLogin(item.platform, "采集");
+    const available = choices.some(a => a.id === original);
+    const options = choices.map(a => ({ value: String(a.id),
+      label: (a.alias || a.nickname || "账号") + " #" + a.id + (a.id === original ? " · 原账号" : "") }));
+    if (!available) options.unshift({ value: "", label: "请选择新的采集账号", disabled: true });
+    const choice = await uiSelect({
+      title: "继续采集 #" + item.id + " · " + PF_NAME[item.platform],
+      hint: "保留已有作品和评论。换号将更新任务绑定；沿用原账号时会同步并关闭其验证窗口。",
+      options, value: available ? String(original) : "", okText: "确认续跑",
+    });
+    if (!choice) return;
+    accountId = Number(choice);
+  } else if (!await uiConfirm({ title: "继续采集 #" + item.id, message: "使用本机微信继续采集，保留已有结果。", okText: "确认续跑" })) return;
+  await withBusy(button, "提交中", () => api("/api/collections/" + item.id + "/retry", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ original_account_id: original, account_id: accountId }),
+  }));
+  toast("采集已重新排队，已有结果会自动去重", "ok");
+}
+
+async function recoverQueueItem(button, changeAccount = false) {
+  const item = TASK_QUEUE_PAGE_ITEMS.get(button.closest("tr").dataset.queueKey);
+  if (!item?.help || item.status === "uncertain" || button.disabled) return;
+  const action = changeAccount && item.help.can_change
+    ? (item.queue_type === "collections" ? "resume" : "edit") : item.help.action;
+  if (action === "login") return relogin(item.account_id, item.help.login.scope);
+  if (action === "risk") {
+    openTaskQueueSource("risk-control", null, item.platform);
+    globalThis.CreatorHubWorkbench?.showSection?.("risk-control", "status");
+    return;
+  }
+  try {
+    if (action === "resume") await resumeQueuedCollection(item, button);
+    else if (action === "edit") {
+      const filter = "?platform=" + encodeURIComponent(item.platform);
+      const [tasks, accounts] = await withBusy(button, "读取中", () =>
+        Promise.all([api("/api/publish" + filter), api("/api/accounts" + filter)]));
+      const task = tasks.find(t => t.id === item.id && t.status === "failed");
+      if (!task) throw new Error("发布任务状态已变化，请重新查看");
+      await editPublish(item.id, { task, accounts });
+    } else if (action === "download") {
+      const path = item.queue_type === "collection_downloads"
+        ? `/api/collections/${item.parent_id}/contents/${item.id}/download?async_mode=true`
+        : `/api/contents/${item.id}/retry-download?async_mode=true`;
+      const restore = btnLoading(button, "提交中");
+      let result;
+      try {
+        result = await api(path, { method: "POST", quiet: true });
+      } finally {
+        restore();
+      }
+      if (result?.async && result?.queued) {
+        if (result.task_key && item.queue_type !== "collection_downloads" && typeof _WATCHED_CONTENT_DOWNLOADS !== "undefined") {
+          _WATCHED_CONTENT_DOWNLOADS.add(result.task_key);
+        }
+        toast(
+          result.already_running
+            ? "该任务已在后台下载队列中，可在顶栏「活动中心」查看进度"
+            : "已加入后台下载队列，可在顶栏「活动中心」查看实时进度",
+          "info",
+          4200,
+        );
+      } else {
+        if (!result?.ok) throw new Error(result?.error || "下载未完成");
+        toast("下载完成，可在素材库复用", "ok");
+      }
+    }
+  } catch (e) { toast(e.message, "err", 6000); }
+  finally {
+    if (CURRENT_TAB === "queue") await refreshTaskQueue();
+    await refreshTaskQueueBadge({ quiet: true });
+  }
+}
+
 function taskQueueRow(item) {
-  const stateMeta = TASK_QUEUE_STATE_META[item.state] || [item.state || "未知", "skipped"];
   const rawStatus = TASK_QUEUE_RAW_STATUS[item.status] || item.status || "未知";
+  const stateMeta = ["uncertain", "partial"].includes(item.status)
+    ? [rawStatus, "pending"]
+    : TASK_QUEUE_STATE_META[item.state] || [item.state || "未知", "skipped"];
   const account = item.account_name || (item.account_id ? `账号 #${item.account_id}` : item.platform === "shipinhao" ? "本机微信客户端" : "未绑定账号");
-  const scheduled = item.scheduled_at ? `<b>计划 ${taskQueueDate(item.scheduled_at)}${item.schedule_needs_confirmation ? "（待确认时区）" : ""}</b>` : "";
+  const pfColor = (typeof PF_BRAND_COLOR !== "undefined" && PF_BRAND_COLOR[item.platform]) || "#64748b";
+  const pfName = PF_NAME[item.platform] || item.platform || "其他";
+  const scheduled = item.scheduled_at ? `<b>计划 ${taskQueueDate(item.scheduled_at)}${item.schedule_needs_confirmation ? "（待确认）" : ""}</b>` : `<b class="is-asap">尽快执行</b>`;
   const created = item.created_at ? `<small>创建 ${taskQueueDate(item.created_at)}</small>` : "";
-  const nextAllowed = item.next_allowed_at ? `<small>最早继续：${taskQueueDate(item.next_allowed_at)}</small>` : "";
-  const reason = item.blocked_reason || item.error || "—";
-  const reasonClass = item.error && !item.blocked_reason ? " has-error" : "";
-  const signal = item.blocked_signal ? `<small>信号：${esc(item.blocked_signal)}</small>` : "";
+  const rawReason = cleanLogText(item.blocked_reason || item.error || "");
+  const hasError = Boolean(item.error && !item.blocked_reason);
+  const hasWarn = Boolean(item.blocked_reason || item.next_allowed_at || item.blocked_signal);
+  const noteParts = [];
+  if (rawReason && rawReason !== "—") noteParts.push(esc(rawReason));
+  if (item.blocked_signal) noteParts.push(`<span class="q-note-meta">信号：${esc(item.blocked_signal)}</span>`);
+  if (item.next_allowed_at) noteParts.push(`<span class="q-note-meta">最早继续：${taskQueueDate(item.next_allowed_at)}</span>`);
+  const noteClass = hasError ? "is-err" : hasWarn ? "is-warn" : "";
+  const help = item.help || {};
+  const noteHtml = help.reason
+    ? noteParts.length ? `<details class="queue-reason"><summary>${esc(help.reason)}</summary><div>${noteParts.join(" · ")}</div></details>`
+      : `<div class="queue-reason">${esc(help.reason)}</div>`
+    : noteParts.length
+    ? `<div class="q-note ${noteClass}" title="点击展开或收起完整说明" onclick="toggleQueueNoteExpand(this)"><span class="q-note-text">${noteParts.join(" · ")}</span></div>`
+    : "";
   const stopKey = `${item.queue_type}:${Number(item.id)}`;
   const progKey = queueProgressTaskKey(item);
   const liveTask = progKey ? window.CreatorHubProgress?.getTask?.(progKey) : null;
@@ -21988,28 +24556,50 @@ function taskQueueRow(item) {
     : !["publishing", "doing", "uncertain"].includes(item.status);
   const selectable = canStop || canDelete;
   const stuckBadge = item.stuck ? `<span class="queue-stuck-tag">已卡死</span>` : "";
+  const sourceLbl = taskQueueSourceLabel(item.source_tab);
+  const canDiagnose = ["failed", "blocked"].includes(item.state) || item.status === "uncertain" || item.stuck;
+  const diagnoseSupported = ["collections", "publishes", "comments", "actions"].includes(item.queue_type);
+  const showRawStatus = item.status !== "failed" && rawStatus && rawStatus !== stateMeta[0];
+  const recoveryLabel = { login: help.login?.action, resume: "续跑", edit: "修正", download: "重试下载", risk: "检查限制" }[help.action];
   const actionsHtml = [
     item.status === "uncertain"
-      ? `<button type="button" class="ghost sm" onclick="resolveTaskResult(${jsArg(item.queue_type)},${Number(item.id)})">核对结果</button>`
-      : "",
-    canStop
-      ? `<button type="button" class="ghost sm" onclick="stopSingleTaskQueueItem(${jsArg(item.queue_type)},${Number(item.id)})">停止</button>`
+      ? `<button type="button" class="ghost sm pub-act-primary" onclick="resolveTaskResult(${jsArg(item.queue_type)},${Number(item.id)})">核对</button>`
+      : recoveryLabel ? `<button type="button" class="ghost sm pub-act-primary" onclick="recoverQueueItem(this)">${esc(recoveryLabel)}</button>`
+      : canStop && item.state !== "failed"
+        ? `<button type="button" class="ghost sm" onclick="stopSingleTaskQueueItem(${jsArg(item.queue_type)},${Number(item.id)})">停止</button>`
+        : "",
+    help.can_change
+      ? `<button type="button" class="ghost sm" onclick="recoverQueueItem(this,true)">换账号</button>`
+      : `<button type="button" class="ghost sm" title="前往${esc(sourceLbl)}" onclick="openTaskQueueSource(${jsArg(item.source_tab)},${Number(item.parent_id || item.id)},${jsArg(item.platform || "")})">查看</button>`,
+    canDiagnose && diagnoseSupported
+      ? `<button type="button" class="ghost sm q-icon-ai" title="交给 AI 助手深度诊断原因与修复步骤" aria-label="AI 诊断任务 #${Number(item.id)}" onclick="diagnoseQueueTask(${jsArg(item.queue_type)},${Number(item.id)},${jsArg(item.platform || "")},${jsArg(item.title || "")})"><svg><use href="#i-sparkles"/></svg></button>`
       : "",
     canDelete
-      ? `<button type="button" class="ghost sm danger" onclick="deleteSingleTaskQueueItem(${jsArg(item.queue_type)},${Number(item.id)})" title="删除任务" aria-label="删除任务">删除</button>`
+      ? `<button type="button" class="ghost sm pub-icon-del" onclick="deleteSingleTaskQueueItem(${jsArg(item.queue_type)},${Number(item.id)})" title="删除任务" aria-label="删除任务"><svg><use href="#i-trash"/></svg></button>`
       : "",
-    `<button type="button" class="ghost sm" onclick="openTaskQueueSource(${jsArg(item.source_tab)})">${esc(taskQueueSourceLabel(item.source_tab))}</button>`,
   ].filter(Boolean).join("");
   return `<tr data-queue-key="${esc(stopKey)}"${progKey ? ` data-progress-key="${esc(progKey)}"` : ""}>
     <td class="task-check-cell"><input type="checkbox" class="queue-select" data-queue-type="${esc(item.queue_type)}" data-task-id="${Number(item.id)}" aria-label="选择任务 ${Number(item.id)}" onchange="toggleTaskQueueItem(this)"${selectable ? "" : " disabled"}${TASK_QUEUE_SELECTED.has(stopKey) ? " checked" : ""}></td>
-    <td><span class="pill q bare">${esc(item.queue_label)}</span><small class="mut" style="display:block;margin-top:5px">${esc(PF_NAME[item.platform] || item.platform || "—")}</small></td>
-    <td><div class="queue-copy"><b title="${esc(item.title)}">${esc(item.title)}</b>${item.detail ? `<small title="${esc(item.detail)}">${esc(item.detail)}</small>` : ""}</div></td>
-    <td><div class="queue-account"><b>${esc(account)}</b>${item.account_id ? `<small>ID ${Number(item.account_id)}</small>` : ""}</div></td>
-    <td><div class="queue-time">${scheduled || "尽快执行"}${created}</div></td>
-    <td><span class="pill ${stateMeta[1]}">${esc(stateMeta[0])}</span><small class="mut" style="display:block;margin-top:5px">${esc(rawStatus)}</small>${stuckBadge}</td>
-    <td class="queue-col-progress" data-queue-prog-cell="${esc(progKey || stopKey)}">${renderTaskQueueProgressHtml(item, liveTask)}</td>
-    <td><div class="queue-reason${reasonClass}">${esc(reason)}${signal}${nextAllowed}</div></td>
-    <td class="acttd"><div class="queue-row-actions">${actionsHtml}</div></td>
+    <td class="q-col-task">
+      <div class="q-meta-strip">
+        <span class="mx-mini-pf inline pub-pf-pill" style="--pf-c:${pfColor}">${esc(pfName)}</span>
+        <span class="q-type-tag" data-qtype="${esc(item.queue_type)}">${esc(item.queue_label)}</span>
+        <span class="q-id-tag">#${Number(item.id)}</span>
+      </div>
+      <div class="queue-copy"><b title="${esc(item.title)}">${esc(item.title)}</b>${item.detail ? `<small title="${esc(item.detail)}">${esc(item.detail)}</small>` : ""}</div>
+    </td>
+    <td class="q-col-account"><div class="queue-account"><b title="${esc(account)}">${esc(account)}</b>${item.account_id ? `<small>ID ${Number(item.account_id)}</small>` : ""}</div></td>
+    <td class="q-col-state">
+      <div class="q-state-top">
+        <span class="pill ${stateMeta[1]}">${esc(stateMeta[0])}</span>
+        ${showRawStatus ? `<span class="q-raw-status">${esc(rawStatus)}</span>` : ""}
+        ${stuckBadge}
+      </div>
+      <div class="q-prog-slot" data-queue-prog-cell="${esc(progKey || stopKey)}">${renderTaskQueueProgressHtml(item, liveTask)}</div>
+      ${noteHtml}
+    </td>
+    <td class="q-col-time"><div class="queue-time">${scheduled}${created}</div></td>
+    <td class="acttd q-col-action"><div class="queue-row-actions">${actionsHtml}</div></td>
   </tr>`;
 }
 
@@ -22017,7 +24607,7 @@ window.addEventListener("creatorhub:progress:update", e => {
   const task = e?.detail?.task;
   if (!task || !task.task_key) return;
   if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB !== "queue") return;
-  const cells = document.querySelectorAll(`#queue-table td[data-queue-prog-cell]`);
+  const cells = document.querySelectorAll(`#queue-table [data-queue-prog-cell]`);
   for (const cell of cells) {
     if (cell.dataset.queueProgCell === task.task_key) {
       cell.innerHTML = renderTaskQueueProgressHtml({ title: task.title, state: task.status, status: task.status, next_allowed_at: task.next_allowed_at }, task);
@@ -22403,13 +24993,20 @@ function renderTaskQueuePager(data) {
   TASK_QUEUE_PAGE = Math.max(1, Number(data.page || 1));
   TASK_QUEUE_PAGE_SIZE = Math.max(1, Number(data.page_size || TASK_QUEUE_PAGE_SIZE));
   TASK_QUEUE_PAGES = Math.max(1, Number(data.pages || 1));
-  $("queue-page-info").textContent = `第 ${TASK_QUEUE_PAGE} / ${TASK_QUEUE_PAGES} 页 · 共 ${fmtNum(data.total || 0)} 条`;
-  $("queue-first").disabled = TASK_QUEUE_PAGE <= 1;
-  $("queue-prev").disabled = TASK_QUEUE_PAGE <= 1;
-  $("queue-next").disabled = TASK_QUEUE_PAGE >= TASK_QUEUE_PAGES;
-  $("queue-last").disabled = TASK_QUEUE_PAGE >= TASK_QUEUE_PAGES;
-  if ($("queue-page-size")) $("queue-page-size").value = String(TASK_QUEUE_PAGE_SIZE);
-  pager.hidden = Number(data.total || 0) <= TASK_QUEUE_PAGE_SIZE && TASK_QUEUE_PAGES <= 1;
+  const total = Number(data.total || 0);
+  if (typeof renderRichPager === "function") {
+    renderRichPager(pager, {
+      page: TASK_QUEUE_PAGE,
+      pages: TASK_QUEUE_PAGES,
+      total,
+      pageSize: TASK_QUEUE_PAGE_SIZE,
+      pageSizes: [10, 20, 50, 100],
+      unitLabel: "条",
+      ariaLabel: "任务队列分页导航",
+      onPage: p => goTaskQueuePage(p),
+      onPageSize: sz => setTaskQueuePageSize(sz),
+    });
+  }
 }
 
 function renderTaskQueueSummary(summary = {}) {
@@ -22461,14 +25058,14 @@ async function refreshTaskQueue(resetPage = false) {
     }
     const html = data.items?.length
       ? data.items.map(taskQueueRow).join("")
-      : empty(9, "当前筛选范围内没有任务", "i-inbox", GLOBAL_MODE ? "切换状态或平台范围后再查看" : "切换任务状态或队列类型后再查看");
+      : empty(6, "当前筛选范围内没有任务", "i-inbox", GLOBAL_MODE ? "切换状态或平台范围后再查看" : "切换任务状态或队列类型后再查看");
     setHtmlIfChanged(body, html);
     updateTaskQueueSelection();
     renderTaskQueueSummary(data.summary || {});
     renderTaskQueuePager(data);
   } catch (e) {
     if (!isCurrent()) return;
-    setHtmlIfChanged(body, empty(9, "任务队列加载失败", "i-info", e.message || "请稍后重试"));
+    setHtmlIfChanged(body, empty(6, "任务队列加载失败", "i-info", e.message || "请稍后重试"));
     if (CURRENT_TAB === "queue") toast("任务队列加载失败：" + e.message, "err");
   } finally {
     TASK_QUEUE_LOADING = false;
@@ -22614,9 +25211,18 @@ function setTaskQueuePageSize(value) {
   refreshTaskQueue(true);
 }
 
-function openTaskQueueSource(tab) {
+async function openTaskQueueSource(tab, id, platform) {
   if (!PAGE_META[tab]) return;
+  if (tab === "publish") return openPublishRecords(id, platform);
+  if (SINGLE_PF_ONLY_TABS.includes(tab) && platform && (GLOBAL_MODE || PLATFORM !== platform)) switchPlatform(platform);
   switchTab(tab, true);
+  if (tab === "collections" && id) {
+    await refreshCollections();
+    if (CURRENT_TAB === tab && PLATFORM === platform && COLLECTION_JOBS.some(j => j.id === id)) {
+      await openCollectionResults(id);
+    }
+  }
+  if (tab === "monitors") globalThis.CreatorHubWorkbench?.showSection?.("monitors", "records");
 }
 
 function esc(s) { return (s || "").toString().replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
@@ -22692,15 +25298,11 @@ GLOBAL_MODE = (() => { try { const g = localStorage.getItem("dym-global"); retur
 if ($("queue-platform") && GLOBAL_MODE) $("queue-platform").value = "all";
 
 // restore last-selected section (default: 总览);旧版四个独立页已并入「账号管理」
-const VALID_TABS = ["overview", "media-hub", "remix-studio", "accounts", "risk-control", "queue", "feed-collections", "collections", "monitors", "comments", "danmaku", "hub", "growth-monitor", "tiktok-tools", "youtube-tools", "publish", "autocomment", "share-download", "notifications", "settings"];
+const VALID_TABS = ["overview", "agent", "media-hub", "accounts", "risk-control", "queue", "feed-collections", "collections", "monitors", "comments", "danmaku", "hub", "growth-monitor", "tiktok-tools", "youtube-tools", "publish", "autocomment", "share-download", "link-convert", "notifications", "settings"];
 const LEGACY_HUB_TABS = ["myworks", "following", "fans", "dm"];
 switchTab((() => {
   try {
     const hashTab = decodeURIComponent(location.hash.replace(/^#/, ""));
-    if (hashTab === "agent" || (!hashTab && localStorage.getItem("dym-tab") === "agent")) {
-      window.CreatorHubOpenAssistant = true;
-      return "overview";
-    }
     const candidate = VALID_TABS.includes(hashTab)
       ? hashTab
       : (() => {
@@ -22709,6 +25311,7 @@ switchTab((() => {
           return VALID_TABS.includes(t) ? t : "overview";
         })();
     if (GLOBAL_MODE && SINGLE_PF_ONLY_TABS.includes(candidate)) return "overview";
+    if (candidate === "link-convert" && !["xhs", "rednote"].includes(PLATFORM)) return "overview";
     return candidate;
   } catch (e) { return "overview"; }
 })());
@@ -22717,8 +25320,15 @@ applyPlatformUI();
 updateTaskQueuePlatformLabel();
 
 setupMonitorInterval("t-interval", 300);
+for (const id of ["col-keywords", "t-url"]) {
+  const fields = $(id).closest(".stack");
+  fields.addEventListener("input", updateTaskSummary);
+  fields.addEventListener("change", updateTaskSummary);
+}
+updateTaskSummary();
 setupMonitorInterval("w-interval", 600);
 setupMonitorInterval("d-w-interval", 0, true);
+if (typeof initInlineMonitorNotifyEditors === "function") initInlineMonitorNotifyEditors();
 onTypeChange(); bindPubFilePicker(); onPubType(); populateWatchAccount(); applyDanmakuForm(); resetAcReviewDefaultForPlatform(PLATFORM); onAcMode(); if (CURRENT_TAB !== "settings") loadSettings({ full: false, quiet: true }); refreshAccounts({ quiet: true }); refreshNavBadges({ quiet: true }); window.CreatorHubProgress?.start?.(); if (CURRENT_TAB === "accounts") { refreshTaskQueueBadge({ quiet: true }); POLL_TIMER = setTimeout(loop, POLL_DELAY); } else { loop(); }
 enhanceAllSelects();   // 把所有原生 <select> 升级为美化下拉
 if (typeof syncShareHistoryPlatformControl === "function") syncShareHistoryPlatformControl();
@@ -22737,11 +25347,6 @@ controlEnhancer.observe(document.body, { childList: true, subtree: true });
 // shell 交互：浏览器前进/后退、平台键盘切换、长页面返回顶部。
 window.addEventListener("hashchange", () => {
   const tab = decodeURIComponent(location.hash.replace(/^#/, ""));
-  if (tab === "agent") {
-    history.replaceState(null, "", "#" + CURRENT_TAB);
-    window.dispatchEvent(new Event("creatorhub:assistant:open"));
-    return;
-  }
   if (VALID_TABS.includes(tab) && tab !== CURRENT_TAB) {
     switchTab(tab);
     globalThis.CreatorHubWorkbench?.restoreScroll?.();
@@ -22801,6 +25406,7 @@ function launchPlatformLogin(pf, mode = "main") {
 
 // Narrow bridge for React islands; business mutations remain in their original handlers.
 window.CreatorHubBridge = {
+  parseCollectionKeywords, taskSummary, monitorIntervalText, homeIntervals: HOME_INTERVALS,
   selectPlatform: switchPlatform,
   getContext: () => ({ tab: CURRENT_TAB, platform: PLATFORM, scope: GLOBAL_MODE ? "all" : PLATFORM, globalMode: GLOBAL_MODE }),
   getAgentContext() {
@@ -22810,6 +25416,7 @@ window.CreatorHubBridge = {
       task: job ? { task_type: "collections", id: job.id, platform: job.platform, status: job.status } : null };
   },
   navigate: switchTab,
+  openPublishRecords,
   openAccount: openAccountHub,
   openAggregatedDm,
   launchPlatformLogin,
@@ -22839,8 +25446,8 @@ window.CreatorHubBridge = {
   async retry() {
     const refreshers = {
       overview: [refreshOverviewSummary, refreshOverviewChart, refreshTaskQueueBadge, () => window.dispatchEvent(new Event("creatorhub:matrix:refresh"))],
+      agent: [() => window.dispatchEvent(new Event("creatorhub:assistant:refresh"))],
       "media-hub": [() => window.dispatchEvent(new Event("creatorhub:matrix:refresh"))],
-      "remix-studio": [() => window.dispatchEvent(new Event("creatorhub:remix:refresh"))],
       accounts: [refreshAccounts, refreshBrowserRuntimes, refreshProxies, () => window.dispatchEvent(new Event("creatorhub:matrix:refresh"))],
       monitors: [refreshMonitors, refreshContents], comments: [refreshWatches, refreshComments],
       danmaku: [refreshDanmakuWatches, refreshDanmaku], collections: [refreshCollections],

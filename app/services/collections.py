@@ -16,8 +16,10 @@ from app.models import KeywordCollectionComment, KeywordCollectionContent, Keywo
 from app.platforms.channels import resolve_channels_creator
 from app.platforms.rednote import build_rednote_note_url
 from app.risk import RiskController
+from app.services import download_paths as download_paths_service
 from app.services import metadata as metadata_service
 from app.services import thumb_cache
+from app.services.task_rules import TASK_PLATFORMS, collection_keywords as _collection_keywords
 
 
 # ─────────── 十一平台关键词采集 ───────────
@@ -48,7 +50,7 @@ def _validated_collection_input(body: KeywordCollectionIn) \
         -> tuple[str, list[str], str, str, dict]:
     """校验创建/编辑共用的关键词采集配置并返回规范化值。"""
     platform = body.platform.strip().lower()
-    if platform not in {"douyin", "xhs", "rednote", "kuaishou", "shipinhao", "tiktok", "bilibili", "instagram", "twitter", "facebook", "youtube"}:
+    if platform not in TASK_PLATFORMS:
         raise HTTPException(400, "关键词采集仅支持抖音、小红书、海外小红书、快手、视频号、TikTok、哔哩哔哩、Instagram、Twitter、Facebook 或 YouTube")
     source_type = body.source_type.strip().lower() or "keyword"
     if source_type != "keyword":
@@ -87,12 +89,12 @@ def _validated_collection_input(body: KeywordCollectionIn) \
     quality = body.video_quality.strip() or "highest"
     if quality not in metadata_service.QUALITY_CHOICES:
         raise HTTPException(400, f"画质取值无效: {quality}")
-    download_dir = body.download_dir.strip()
-    if download_dir:
-        try:
-            Path(download_dir).expanduser().mkdir(parents=True, exist_ok=True)
-        except Exception as exc:
-            raise HTTPException(400, f"下载目录不可用: {exc}")
+    try:
+        download_dir, _ = download_paths_service.ensure_writable_download_dir(
+            body.download_dir, allow_empty=True, collapse_default=False
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     options = {
         "source_type": "keyword",
         "source_ref": "",
@@ -123,21 +125,6 @@ async def _resolve_channels_creator_target(raw_input: str):
             ),
         )
     return res
-
-
-def _collection_keywords(values: list[str]) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in values:
-        # API 调用者也可把多行或逗号分隔内容放进一个数组项。
-        expanded = str(raw or "").replace("，", ",").replace("\r", "\n")
-        for line in expanded.replace("\n", ",").split(","):
-            value = line.strip()
-            key = value.casefold()
-            if value and key not in seen:
-                seen.add(key)
-                out.append(value)
-    return out
 
 
 def _collection_verification_keyword(
@@ -463,7 +450,7 @@ def _collection_content_dict(row: KeywordCollectionContent) -> dict:
     )
     return {
         "id": row.id, "job_id": row.job_id, "platform": row.platform,
-        "keyword": row.keyword, "aweme_id": row.aweme_id, "desc": row.desc,
+        "keyword": "、".join(row.source_keywords), "aweme_id": row.aweme_id, "desc": row.desc,
         "author_name": row.author_name, "author_id": row.author_id,
         "media_type": row.media_type, "create_time": row.create_time,
         "cover_url": cover_api_url,
@@ -493,7 +480,7 @@ def _collection_comment_dict(row: KeywordCollectionComment, content=None) -> dic
         "reply_to": row.reply_to,
     }
     if content is not None:
-        payload["source_keyword"] = content.keyword or ""
+        payload["source_keyword"] = "、".join(content.source_keywords)
         payload["source_desc"] = content.desc or ""
         payload["source_author"] = content.author_name or ""
         payload["source_url"] = _collection_content_url(content)

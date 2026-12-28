@@ -17,7 +17,7 @@ from app.platforms.kuaishou import flatten_ks_comments, parse_ks_comment
 from app.platforms.rednote import RednoteApiError, flatten_rednote_comments, parse_rednote_comment
 from app.platforms.tiktok import TikTokNativeClient, parse_tiktok_comment
 from app.platforms.xhs import XhsApiError
-from app.risk import OperationKind, RiskCategory, classify_platform_error
+from app.risk import OperationKind, RiskCategory, classify_platform_error, is_xhs_family_hard_risk
 from app.transport_matrix import douyin_client_environment, resolve_transport
 
 
@@ -35,7 +35,8 @@ class WorkSyncMixin:
             result = await self._guarded_read_dict(
                 account_id, OperationKind.READ_HEAVY, key,
                 lambda: self._sync_work_comments_locked(
-                    account_id, platform, item_id, xsec_token))
+                    account_id, platform, item_id, xsec_token),
+                interactive_read=True)
             # A risk-deferred read used to return only ok/skipped/reason.  The
             # work-comments UI then rendered "undefined" as a successful count.
             # Keep one stable response contract for completed and deferred runs.
@@ -321,7 +322,11 @@ class WorkSyncMixin:
                             )
                         source = "api"
                     except Exception as exc:
-                        if configured_mode == "api":
+                        if (
+                            configured_mode == "api"
+                            or classify_platform_error(exc)[0] == RiskCategory.AUTH
+                            or is_xhs_family_hard_risk(exc)
+                        ):
                             raise
                         error = str(exc)
                 if configured_mode == "browser" or (configured_mode == "hybrid" and not fresh and (rcli is None or error)):

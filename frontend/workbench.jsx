@@ -8,12 +8,11 @@ import { AgentAssistant } from "./agent";
 import { MatrixOverviewCommand } from "./matrix/overview-command";
 import { AccountMatrixCenter } from "./matrix/account-matrix";
 import { MediaHubGallery } from "./matrix/media-hub";
-import { VideoRemixStudio } from "./matrix/remix-studio";
-import { RemixSettingsPage } from "./matrix/remix-setup-modal";
 import { HubMatrixDashboard } from "./matrix/hub-matrix";
 import { WorkGrowthMonitor } from "./matrix/growth-monitor";
 import { FeedCollectionsCenter } from "./matrix/feed-collections";
 import { MatrixBatchPublisher } from "./matrix/matrix-publish";
+import { LinkConverterStudio } from "./matrix/link-converter";
 import { PF_MAP } from "./matrix/constants";
 
 const $ = id => document.getElementById(id);
@@ -35,8 +34,8 @@ document.querySelectorAll("main > [data-panel]").forEach(panel => {
 });
 
 const composerSpecs = {
-  monitors: ["t-url", "新建主页作品监控", "粘贴创作者主页链接或 ID，选择账号与下载策略（单条作品请前往「链接下载」）。"],
-  collections: ["col-keywords", "新建关键词采集", "输入关键词并设置采集上限与筛选条件，提交后在列表查看进度。"],
+  monitors: ["t-url", "新建主页作品监控", "定期检查主页更新，发现新作品时可自动下载。"],
+  collections: ["col-keywords", "新建关键词采集", "按关键词查找作品，可同时采集评论或下载媒体。"],
   comments: ["w-url", "新建评论监控", "粘贴单条作品或创作者主页链接，将自动识别对象类型并持续收集评论。"],
   danmaku: ["d-w-url", "新建弹幕监控", "粘贴视频或账号主页链接，自动识别对象类型并保留视频时间点弹幕。"],
   autocomment: ["ac-templates", "新建评论规则", "规则默认关闭，先试跑、检查文案，再手动启用。"],
@@ -61,13 +60,12 @@ const composers = Object.fromEntries(Object.entries(composerSpecs).map(([key, [f
   return [key, { key, field, title, description, node }];
 }));
 // Ask for target/account/execution first; optional filing metadata comes later.
-for (const key of ["monitors", "comments", "danmaku"]) {
+for (const key of ["comments", "danmaku"]) {
   const node = composers[key].node, stack = node.querySelector(".stack");
   const optional = [node.querySelector(".meta-fields")].filter(Boolean);
-  if (key === "monitors") optional.unshift($("t-dir").closest(".form-field") || $("t-dir").parentElement);
   if (!stack || !optional.length) continue;
   const details = document.createElement("details"); details.className = "collection-advanced wb-optional";
-  const summary = document.createElement("summary"); summary.textContent = key === "monitors" ? "备注、分组与存储位置（可选）" : "备注、分组与标签（可选）";
+  const summary = document.createElement("summary"); summary.textContent = "备注、分组与标签（可选）";
   const body = document.createElement("div"); body.className = "collection-advanced-body stack";
   body.append(...optional); details.append(summary, body);
   const before = [...stack.children].find(el => el.matches("details,.form-actions"));
@@ -77,7 +75,7 @@ for (const key of ["monitors", "comments", "danmaku"]) {
 // Configuration is progressively disclosed; the search/record tools stay first.
 const groupSpecs = {
   accounts: [["accounts", "账号矩阵"], ["runtime", "浏览器内核"], ["adspower", "AdsPower"], ["proxies", "代理池"]],
-  settings: [["appearance", "外观与体验"], ["downloads", "下载设置"], ["ai", "AI 文案"], ["transcript", "文案提取"], ["remix", "视频二创"], ["engine", "采集与运行"], ["douyin-cli", "抖音官方 CLI"], ["channels", "视频号微信通道"], ["diagnostics", "日志与诊断"]],
+  settings: [["appearance", "外观与体验"], ["downloads", "下载设置"], ["ai", "AI 文案"], ["transcript", "文案提取"], ["engine", "采集与运行"], ["douyin-cli", "抖音官方 CLI"], ["channels", "视频号微信通道"], ["diagnostics", "日志与诊断"]],
   monitors: [["targets", "监控目标"], ["records", "作品记录"]],
   comments: [["targets", "监控目标"], ["records", "评论记录"]],
   danmaku: [["targets", "监控目标"], ["records", "弹幕记录"]],
@@ -125,13 +123,13 @@ editorLayout.className = "wb-publish-layout";
 editorLayout.append(publishNode.querySelector(".stack"), previewTarget);
 publishNode.append(editorLayout);
 const accountMatrixTarget = $("wb-account-matrix-root");
+const agentPageTarget = $("wb-agent-page-root");
 const mediaHubTarget = $("wb-media-hub-root");
-const remixStudioTarget = $("wb-remix-studio-root");
-const remixSettingsTarget = $("wb-remix-settings-root");
 const hubMatrixTarget = $("wb-hub-matrix-root");
 const growthMonitorTarget = $("wb-growth-monitor-root");
 const feedCollectionsTarget = $("wb-feed-collections-root");
 const matrixPublishTarget = $("wb-matrix-publish-root");
+const linkConvertTarget = $("wb-link-convert-root");
 
 // Existing account actions stay authoritative, including platform conditions.
 const accountToolbar = document.createElement("div");
@@ -325,10 +323,10 @@ function PublishPreview({ revision, contextVersion }) {
 const readFailures = new Map();
 const latestReads = new Map();
 let readSerial = 0;
-const prefixes = { overview: ["/api/overview", "/api/stats", "/api/task-queue", "/api/matrix/overview"], "media-hub": ["/api/matrix/media-hub", "/api/transcripts"], "remix-studio": ["/api/remix"], accounts: ["/api/accounts", "/api/matrix/accounts", "/api/browser-runtimes", "/api/proxies"],
+const prefixes = { overview: ["/api/overview", "/api/stats", "/api/task-queue", "/api/matrix/overview"], "media-hub": ["/api/matrix/media-hub", "/api/transcripts"], accounts: ["/api/accounts", "/api/matrix/accounts", "/api/browser-runtimes", "/api/proxies"],
   monitors: ["/api/monitors", "/api/contents"], comments: ["/api/comment-watches", "/api/comments"], danmaku: ["/api/danmaku"],
   collections: ["/api/collections"], queue: ["/api/task-queue"], publish: ["/api/publish", "/api/matrix/publish-batch"], autocomment: ["/api/comment-rules", "/api/comment-tasks"],
-  settings: ["/api/settings", "/api/transcripts/settings", "/api/remix/settings", "/api/channels/protocol"], notifications: ["/api/notifications", "/api/webhooks"], "risk-control": ["/api/risk"], hub: ["/api/accounts", "/api/hub", "/api/matrix/hub-analytics"], "growth-monitor": ["/api/growth-watches"], "feed-collections": ["/api/feed-tasks", "/api/feed-works"] };
+  settings: ["/api/settings", "/api/transcripts/settings", "/api/channels/protocol"], notifications: ["/api/notifications", "/api/webhooks"], "risk-control": ["/api/risk"], hub: ["/api/accounts", "/api/hub", "/api/matrix/hub-analytics"], "growth-monitor": ["/api/growth-watches"], "feed-collections": ["/api/feed-tasks", "/api/feed-works"] };
 let menuOpen = false, sheetOpen = false;
 let lastContext = context();
 const drafts = new Map();
@@ -507,13 +505,12 @@ function App() {
     {createPortal(<MatrixOverviewCommand ctx={ctx} />, overviewTarget)}
     {accountMatrixTarget && createPortal(<AccountMatrixCenter ctx={ctx} />, accountMatrixTarget)}
     {mediaHubTarget && createPortal(<MediaHubGallery ctx={ctx} />, mediaHubTarget)}
-    {remixStudioTarget && createPortal(<VideoRemixStudio ctx={ctx} />, remixStudioTarget)}
-    {remixSettingsTarget && createPortal(<RemixSettingsPage ctx={ctx} />, remixSettingsTarget)}
     {hubMatrixTarget && createPortal(<HubMatrixDashboard ctx={ctx} />, hubMatrixTarget)}
     {growthMonitorTarget && createPortal(<WorkGrowthMonitor ctx={ctx} />, growthMonitorTarget)}
     {feedCollectionsTarget && createPortal(<FeedCollectionsCenter ctx={ctx} />, feedCollectionsTarget)}
     {matrixPublishTarget && createPortal(<MatrixBatchPublisher ctx={ctx} />, matrixPublishTarget)}
-    {createPortal(<AgentAssistant page={ctx} />, $("agent-root"))}
+    {linkConvertTarget && createPortal(<LinkConverterStudio ctx={ctx} />, linkConvertTarget)}
+    {createPortal(<AgentAssistant page={ctx} pageTarget={agentPageTarget} />, $("agent-root"))}
     {createPortal(<PublishPreview revision={previewVersion} contextVersion={`${ctx.platform}/${accountsVersion}`} />, previewTarget)}
     {rows.map(row => { const slot = row.querySelector("[data-account-menu]");
       return slot && createPortal(<ActionMenu label={`${row.querySelector('[data-account-detail]')?.textContent.trim()}的更多操作`}
@@ -545,7 +542,7 @@ document.querySelectorAll(".manage-toolbar").forEach((toolbar, i) => {
     const bulkBar = document.createElement("div"); bulkBar.className = "wb-bulk-bar"; bulkBar.hidden = true;
     bulkBar.append(selbar); toolbar.after(bulkBar);
   }
-  const controls = [...toolbar.children].filter(el => !el.matches('input[type="search"],.filter-count'));
+  const controls = [...toolbar.children].filter(el => !el.matches('input[type="search"],.filter-count,#col-result-reuse'));
   if (!controls.length) return;
   const details = document.createElement("details"); details.className = "wb-filter-details";
   const summary = document.createElement("summary"); summary.innerHTML = `<svg aria-hidden="true"><use href="#i-filter"/></svg><span>筛选与导出</span><span class="wb-filter-total"></span>`;

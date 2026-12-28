@@ -27,6 +27,7 @@ from app.platforms.tiktok import TikTokNativeClient
 from app.platforms.twitter import TwitterClient, build_twitter_storage_state, cookie_str_from_state as twitter_cookie_str_from_state
 from app.platforms.xhs import XhsApiClient, XhsApiError, has_a1, parse_self_user as parse_xhs_self_user, cookie_str_from_state as xhs_cookie_str_from_state
 from app.risk import OperationKind, RiskCategory, classify_platform_error
+from app.services.task_rules import has_collection_session, has_publish_session
 from app.services.session_keepalive import (
     _cookies_meaningfully_changed,
     _parse_state_dict,
@@ -101,6 +102,7 @@ def _xhs_has_read_login_state(state: str) -> bool:
 
 async def _xhs_profile(state: str, proxy: str = "", *,
                        detailed: bool = False, user_agent: str = "",
+                       expected_revision: int | None = None,
                        account_id: int | None = None):
     """用签名直连 API 拿小红书账号资料(me 身份 + otherinfo 昵称/头像/粉丝)。
     返回 (user dict, error)。error == "logged_out" 表示登录态失效。"""
@@ -117,6 +119,26 @@ async def _xhs_profile(state: str, proxy: str = "", *,
     try:
         async with client.session_scope():
             me = await client.self_info()
+            if not me or me.get("guest") is True or not me.get("user_id"):
+                return {}, "logged_out"
+            merged = dict(me)
+            try:
+                other = await client.user_info(me["user_id"])
+                if other:
+                    merged = {**other, **me}      # me 提供身份,otherinfo 提供 basic_info/粉丝/作品数
+            except Exception as exc:
+                category, _signal = classify_platform_error(exc)
+                if detailed and category in {
+                        RiskCategory.RISK, RiskCategory.AUTH, RiskCategory.NETWORK}:
+                    return {}, exc
+            if not parse_xhs_self_user(merged).get("aweme_count"):
+                try:
+                    posted = await client.notes_by_creator(me["user_id"])
+                    notes_arr = (posted or {}).get("notes") if isinstance(posted, dict) else None
+                    if isinstance(notes_arr, list) and notes_arr:
+                        merged["note_count"] = len(notes_arr)
+                except Exception:
+                    pass
     except XhsApiError as exc:
         if detailed:
             return {}, exc
@@ -124,18 +146,6 @@ async def _xhs_profile(state: str, proxy: str = "", *,
     except Exception as e:
         logging.getLogger("creatorhub.profile").warning("小红书 self_info 拉取失败: %r", e)
         return ({}, e) if detailed else ({}, "error")
-    if not me or me.get("guest") is True or not me.get("user_id"):
-        return {}, "logged_out"
-    merged = dict(me)
-    try:
-        other = await client.user_info(me["user_id"])
-        if other:
-            merged = {**other, **me}      # me 提供身份,otherinfo 提供 basic_info/粉丝
-    except Exception as exc:
-        category, _signal = classify_platform_error(exc)
-        if detailed and category in {
-                RiskCategory.RISK, RiskCategory.AUTH, RiskCategory.NETWORK}:
-            return {}, exc
     if account_id and getattr(app_runtime.cfg.engine, "keepalive_cookie_sync_enabled", True):
         new_state, changed = client.export_refreshed_state(state)
         if new_state and changed:
@@ -143,7 +153,7 @@ async def _xhs_profile(state: str, proxy: str = "", *,
                 account_id,
                 "xhs",
                 new_state,
-                expected_state=state,
+                expected_state=state, expected_revision=expected_revision,
                 scope="read",
                 keepalive_note="小红书主站 Cookie 已同步",
             )
@@ -201,9 +211,17 @@ async def _run_account_read(account_id: int, kind: OperationKind, key: str,
 
 
 async def _enrich_account_profile(account_id: int, state: str, *,
-                                  detailed: bool = False):
+                                  detailed: bool = False, expected_revision: int | None = None):
     """用登录态拉取账号资料；默认返回旧的状态字符串，详细模式附带原始错误。"""
+    stale = "risk_deferred:登录信息已更新，已忽略上次资料刷新"
+
     def _done(status: str, error=""):
+        if error and expected_revision is not None:
+            with get_session() as session:
+                revision = session.exec(select(DouyinAccount.login_revision).where(
+                    DouyinAccount.id == account_id)).first()
+                if revision != expected_revision:
+                    return ("deferred", stale) if detailed else "deferred"
         return (status, error) if detailed else status
 
     if not state:
@@ -212,6 +230,9 @@ async def _enrich_account_profile(account_id: int, state: str, *,
         a0 = s.get(DouyinAccount, account_id)
         if not a0:
             return _done("error", "error")
+        if expected_revision is not None and expected_revision != a0.login_revision:
+            return _done("deferred", stale)
+        expected_revision = a0.login_revision
         platform = a0.platform
         creator_state = a0.creator_storage_state if a0 else ""
         proxy = (a0.proxy or "") if a0 else ""
@@ -222,22 +243,45 @@ async def _enrich_account_profile(account_id: int, state: str, *,
         tk_seed = (a0.fp_seed or str(a0.id or "creatorhub")) if platform == "tiktok" else ""
         dy_transport = (resolve_transport(app_runtime.cfg, "douyin", "account_profile", a0)
                         if platform == "douyin" else None)
+        is_adspower = str(getattr(a0, "browser_backend", "") or "").strip().lower() == "adspower"
+        if not is_adspower and app_runtime.browser is not None:
+            resolver = getattr(app_runtime.browser, "effective_browser_backend", None)
+            if callable(resolver):
+                try:
+                    is_adspower = resolver(a0) == "adspower"
+                except Exception:
+                    pass
+        # AdsPower 账号的代理与指纹均托管在外部 SunBrowser 进程内（本地 proxy 字段为空），
+        # 必须强制走账号浏览器通道，严禁从本机裸直连发起 Python HTTP 请求导致双端出口 IP 撕裂。
+        adspower_force_browser = bool(is_adspower and not proxy)
+        rn_force_browser = (
+            platform == "rednote"
+            and (
+                adspower_force_browser
+                or (
+                    bool(getattr(app_runtime.cfg.engine, "xhs_publish_role_force_browser", True))
+                    and str(getattr(a0, "account_role", "") or "").strip().lower() == "publish"
+                )
+            )
+        )
         tw_force_browser = (
             platform == "twitter"
             and (
-                str(getattr(a0, "browser_backend", "") or "").strip().lower() == "adspower"
+                is_adspower
                 or (
                     bool(getattr(app_runtime.cfg.engine, "twitter_publish_role_force_browser", True))
                     and str(getattr(a0, "account_role", "") or "").strip().lower() == "publish"
                 )
             )
         )
-        identity = (None if (dy_transport and dy_transport["effective_mode"] == "api")
+        identity = (None if (not adspower_force_browser and (
+                    (dy_transport and dy_transport["effective_mode"] == "api")
                     or (platform == "bilibili" and str(getattr(app_runtime.cfg.engine, "bilibili_read_mode", "hybrid") or "hybrid").lower() == "api")
                     or (platform == "instagram" and str(getattr(app_runtime.cfg.engine, "instagram_read_mode", "hybrid") or "hybrid").lower() == "api")
                     or (platform == "twitter" and not tw_force_browser and str(getattr(app_runtime.cfg.engine, "twitter_read_mode", "hybrid") or "hybrid").lower() == "api")
                     or (platform == "facebook" and str(getattr(app_runtime.cfg.engine, "facebook_read_mode", "hybrid") or "hybrid").lower() == "api")
                     or (platform == "youtube" and str(getattr(app_runtime.cfg.engine, "youtube_read_mode", "hybrid") or "hybrid").lower() == "api")
+                    ))
                     else (app_runtime.browser.identity_for(a0)
                           if callable(getattr(app_runtime.browser, "identity_for", None))
                           else None))
@@ -278,7 +322,7 @@ async def _enrich_account_profile(account_id: int, state: str, *,
             account_id,
             pf,
             merged,
-            expected_state=exp_state,
+            expected_state=exp_state, expected_revision=expected_revision,
             expected_creator_state=exp_creator_state,
             scope=scope,
             sync_cookie_str=sync_cookie_str,
@@ -306,7 +350,7 @@ async def _enrich_account_profile(account_id: int, state: str, *,
             account_id,
             pf,
             new_state,
-            expected_state=exp_state,
+            expected_state=exp_state, expected_revision=expected_revision,
             expected_creator_state=exp_creator_state,
             scope=scope,
             sync_cookie_str=sync_cookie_str,
@@ -316,6 +360,26 @@ async def _enrich_account_profile(account_id: int, state: str, *,
     keepalive_note = ""
     cookie_refreshed = False
 
+    def _xhs_expired(creator: bool, error):
+        # 只标记本次确实校验失败的一端，避免上层把另一端也判为掉线。
+        with get_session() as s:
+            acc = s.get(DouyinAccount, account_id)
+            if not acc or acc.login_revision != expected_revision:
+                return _done("deferred", stale)
+            if creator:
+                acc.xhs_creator_expired = True
+                other = has_collection_session(acc)
+            else:
+                acc.xhs_read_expired = True
+                other = has_publish_session(acc)
+            note = ("创作者" if creator else "主站") + "登录态已失效，请重新登录"
+            acc.keepalive_note = note
+            if not other:
+                acc.status = "invalid"
+            s.add(acc); s.commit()
+        return _done("deferred", "risk_deferred:" + note) if other else _done("invalid", error or "logged_out")
+
+    xhs_creator_probe = False
     # XHS 创作者号:非浏览器隔离模式下，用创作平台「我的信息」拿资料 + 判活；
     # 若已启用浏览器模式或发布主号隔离，跳过裸 HTTP，统一走账号浏览器通道避免双端指纹撕裂。
     if platform == "xhs" and creator_state and not _xhs_browser_reads_enabled(a0):
@@ -335,30 +399,61 @@ async def _enrich_account_profile(account_id: int, state: str, *,
             else:
                 prof = await creator_profile(creator_state, proxy=proxy)
         if prof and (prof.get("nickname") or prof.get("douyin_id")):
+            # 若创作者接口未能补齐粉丝/作品数，且主站态存在，则用主站接口兜底补齐统计（best-effort）。
+            if (not prof.get("follower_count") or not prof.get("aweme_count")) and state:
+                try:
+                    web_u, _web_err = await _xhs_profile(
+                        state, proxy=proxy, user_agent=xhs_ua,
+                        expected_revision=expected_revision, account_id=account_id,
+                    )
+                    if web_u:
+                        wp = parse_xhs_self_user(web_u)
+                        for stat_k in ("follower_count", "following_count", "aweme_count", "total_favorited"):
+                            if not prof.get(stat_k) and wp.get(stat_k):
+                                prof[stat_k] = wp[stat_k]
+                except Exception as exc:
+                    logging.getLogger("creatorhub.profile").debug(
+                        "小红书主站统计兜底失败 account=%s: %r", account_id, exc
+                    )
             with get_session() as s:
                 acc = s.get(DouyinAccount, account_id)
-                if acc:
-                    now_utc = datetime.utcnow()
-                    if prof.get("nickname"):
-                        acc.nickname = prof["nickname"]
-                    acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
-                    acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
-                    acc.avatar = prof.get("avatar") or acc.avatar
-                    acc.follower_count = prof.get("follower_count") or acc.follower_count
-                    acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
-                    acc.status = "active"
-                    acc.last_active_at = now_utc
-                    acc.last_keepalive_at = now_utc
-                    acc.keepalive_note = "小红书创作者登录态有效"
-                    s.add(acc); s.commit()
+                if not acc or acc.login_revision != expected_revision:
+                    return _done("deferred", stale)
+                now_utc = datetime.utcnow()
+                if prof.get("nickname"):
+                    acc.nickname = prof["nickname"]
+                acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
+                acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
+                acc.avatar = prof.get("avatar") or acc.avatar
+                acc.follower_count = prof.get("follower_count") or acc.follower_count
+                acc.following_count = prof.get("following_count") or acc.following_count
+                acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
+                acc.total_favorited = prof.get("total_favorited") or acc.total_favorited
+                acc.status = "active"
+                acc.last_active_at = now_utc
+                acc.last_keepalive_at = now_utc
+                acc.keepalive_note = "小红书创作者登录态有效"
+                acc.xhs_creator_expired = False
+                s.add(acc)
+                if getattr(app_runtime.cfg.engine, "work_health_stat_snapshots", True):
+                    day = (now_utc + timedelta(hours=8)).strftime("%Y-%m-%d")
+                    snap = s.exec(select(AccountStatSnapshot).where(
+                        AccountStatSnapshot.account_id == account_id,
+                        AccountStatSnapshot.date == day,
+                    )).first()
+                    if not snap:
+                        snap = AccountStatSnapshot(platform=platform, account_id=account_id, date=day)
+                    snap.follower_count = int(acc.follower_count or 0) or snap.follower_count
+                    snap.aweme_count = int(acc.aweme_count or 0) or snap.aweme_count
+                    s.add(snap)
+                s.commit()
             return _done("ok")
         if profile_error:
             category, _signal = classify_platform_error(profile_error)
-            if category in {
-                    RiskCategory.RISK, RiskCategory.AUTH,
-                    RiskCategory.NETWORK}:
-                status = "invalid" if category == RiskCategory.AUTH else "error"
-                return _done(status, profile_error)
+            if category == RiskCategory.AUTH:
+                return _xhs_expired(True, profile_error)
+            if category in {RiskCategory.RISK, RiskCategory.NETWORK}:
+                return _done("error", profile_error)
         chk, check_error, c_new, c_changed = await creator_check_with_state(
             creator_state, proxy=proxy, preserve_error=detailed, user_agent=xhs_ua
         )
@@ -371,30 +466,19 @@ async def _enrich_account_profile(account_id: int, state: str, *,
             )
             with get_session() as s:
                 acc = s.get(DouyinAccount, account_id)
-                if acc:
-                    now_utc = datetime.utcnow()
-                    acc.status = "active"
-                    acc.last_active_at = now_utc
-                    acc.last_keepalive_at = now_utc
-                    acc.keepalive_note = "小红书创作者 Cookie 已同步" if synced else "小红书创作者登录态有效"
-                    s.add(acc); s.commit()
+                if not acc or acc.login_revision != expected_revision:
+                    return _done("deferred", stale)
+                now_utc = datetime.utcnow()
+                acc.status = "active"
+                acc.last_active_at = now_utc
+                acc.last_keepalive_at = now_utc
+                acc.keepalive_note = "小红书创作者 Cookie 已同步" if synced else "小红书创作者登录态有效"
+                acc.xhs_creator_expired = False
+                s.add(acc); s.commit()
             return _done("ok")
-        if check_error:
-            category, _signal = classify_platform_error(check_error)
-            if category in {
-                    RiskCategory.RISK, RiskCategory.AUTH,
-                    RiskCategory.NETWORK}:
-                status = "invalid" if category == RiskCategory.AUTH else "error"
-                return _done(status, check_error)
         if chk is None:
             return _done("error", check_error or profile_error or "error")
-        with get_session() as s:
-            acc = s.get(DouyinAccount, account_id)
-            if acc:
-                acc.status = "invalid"
-                acc.keepalive_note = "登录态已失效，请重新登录"
-                s.add(acc); s.commit()
-        return _done("invalid", check_error or "logged_out")
+        return _xhs_expired(True, check_error)
 
     try:
         if platform == "xhs":
@@ -405,7 +489,10 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                     "xhs", state, scope="read"
                 )
                 if not has_web_session and creator_state:
-                    u, err = await fetch_xhs_creator_profile(app_runtime.browser, identity)
+                    xhs_creator_probe = True
+                    u, err = await fetch_xhs_creator_profile(
+                        app_runtime.browser, identity, include_stats=True
+                    )
                     if u and await _sync_browser_state(
                         "xhs", identity, state, creator_state,
                         scope="creator", note="小红书创作者浏览器登录态已同步"
@@ -413,7 +500,9 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                         cookie_refreshed = True
                         keepalive_note = "小红书创作者浏览器登录态已同步"
                 else:
-                    u, err = await fetch_xhs_self_profile(app_runtime.browser, identity)
+                    u, err = await fetch_xhs_self_profile(
+                        app_runtime.browser, identity, include_stats=True
+                    )
                     if u and await _sync_browser_state(
                         "xhs", identity, state, creator_state,
                         scope="read", note="小红书浏览器登录态已同步"
@@ -423,6 +512,7 @@ async def _enrich_account_profile(account_id: int, state: str, *,
             else:
                 u, err = await _xhs_profile(
                     state, proxy, detailed=detailed,
+                    expected_revision=expected_revision,
                     user_agent=_direct_request_ua(identity),
                     account_id=account_id)
         elif platform == "kuaishou":
@@ -476,7 +566,11 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                 cookie_refreshed = True
                 keepalive_note = "视频号会话 Cookie 已同步"
         elif platform == "tiktok":
-            tk_mode = str(getattr(app_runtime.cfg.engine, "tiktok_read_mode", "native") or "native").lower()
+            tk_mode = (
+                "browser"
+                if adspower_force_browser
+                else str(getattr(app_runtime.cfg.engine, "tiktok_read_mode", "native") or "native").lower()
+            )
             u, err = None, ""
             used_browser = False
             native_category = ""
@@ -537,7 +631,7 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                     if merged_tk and changed_tk:
                         synced_browser = persist_refreshed_session(
                             account_id, "tiktok", merged_tk,
-                            expected_state=state,
+                            expected_state=state, expected_revision=expected_revision,
                             expected_creator_state=creator_state,
                             scope="read",
                             keepalive_note="TikTok 浏览器登录态已同步至直连快照",
@@ -551,7 +645,11 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                     cookie_refreshed = True
                     keepalive_note = "TikTok Cookie 已同步"
         elif platform == "bilibili":
-            bmode = str(getattr(app_runtime.cfg.engine, "bilibili_read_mode", "hybrid") or "hybrid").lower()
+            bmode = (
+                "browser"
+                if adspower_force_browser
+                else str(getattr(app_runtime.cfg.engine, "bilibili_read_mode", "hybrid") or "hybrid").lower()
+            )
             u, err = None, ""
             used_browser = False
             if bmode in {"api", "hybrid"} and state:
@@ -621,7 +719,11 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                 cookie_refreshed = True
                 keepalive_note = keepalive_note or "B站浏览器登录态已同步"
         elif platform == "rednote":
-            rmode = str(getattr(app_runtime.cfg.engine, "rednote_read_mode", "hybrid") or "hybrid").lower()
+            rmode = (
+                "browser"
+                if rn_force_browser
+                else str(getattr(app_runtime.cfg.engine, "rednote_read_mode", "hybrid") or "hybrid").lower()
+            )
             u, err = None, ""
             used_browser = False
             rn_state = state or creator_state
@@ -659,26 +761,31 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                         creator_state, proxy=proxy, preserve_error=True, user_agent=rn_ua
                     )
                 except TypeError:
-                    prof, perr = await rednote_creator_profile(
-                        creator_state, proxy=proxy, preserve_error=True
+                    raw_prof = await rednote_creator_profile(
+                        creator_state, proxy=proxy, user_agent=rn_ua
+                    )
+                    prof, perr = (
+                        raw_prof if isinstance(raw_prof, tuple) and len(raw_prof) == 2
+                        else (raw_prof, None)
                     )
                 if prof and (prof.get("nickname") or prof.get("douyin_id")):
                     with get_session() as s:
                         acc = s.get(DouyinAccount, account_id)
-                        if acc:
-                            now_utc = datetime.utcnow()
-                            if prof.get("nickname"):
-                                acc.nickname = prof["nickname"]
-                            acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
-                            acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
-                            acc.avatar = prof.get("avatar") or acc.avatar
-                            acc.follower_count = prof.get("follower_count") or acc.follower_count
-                            acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
-                            acc.status = "active"
-                            acc.last_active_at = now_utc
-                            acc.last_keepalive_at = now_utc
-                            acc.keepalive_note = "Rednote 创作者登录态有效"
-                            s.add(acc); s.commit()
+                        if not acc or acc.login_revision != expected_revision:
+                            return _done("deferred", stale)
+                        now_utc = datetime.utcnow()
+                        if prof.get("nickname"):
+                            acc.nickname = prof["nickname"]
+                        acc.sec_uid = prof.get("sec_uid") or acc.sec_uid
+                        acc.douyin_id = prof.get("douyin_id") or acc.douyin_id
+                        acc.avatar = prof.get("avatar") or acc.avatar
+                        acc.follower_count = prof.get("follower_count") or acc.follower_count
+                        acc.aweme_count = prof.get("aweme_count") or acc.aweme_count
+                        acc.status = "active"
+                        acc.last_active_at = now_utc
+                        acc.last_keepalive_at = now_utc
+                        acc.keepalive_note = "Rednote 创作者登录态有效"
+                        s.add(acc); s.commit()
                     return _done("ok")
                 if perr and not err:
                     err = perr
@@ -696,7 +803,11 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                 cookie_refreshed = True
                 keepalive_note = "Rednote 浏览器登录态已同步"
         elif platform == "instagram":
-            imode = str(getattr(app_runtime.cfg.engine, "instagram_read_mode", "hybrid") or "hybrid").lower()
+            imode = (
+                "browser"
+                if adspower_force_browser
+                else str(getattr(app_runtime.cfg.engine, "instagram_read_mode", "hybrid") or "hybrid").lower()
+            )
             u, err = None, ""
             used_browser = False
             if imode in {"api", "hybrid"} and state:
@@ -785,7 +896,11 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                 cookie_refreshed = True
                 keepalive_note = "X 浏览器登录态已同步"
         elif platform == "facebook":
-            fmode = str(getattr(app_runtime.cfg.engine, "facebook_read_mode", "hybrid") or "hybrid").lower()
+            fmode = (
+                "browser"
+                if adspower_force_browser
+                else str(getattr(app_runtime.cfg.engine, "facebook_read_mode", "hybrid") or "hybrid").lower()
+            )
             u, err = None, ""
             used_browser = False
             fb_enriched_state = ""
@@ -818,7 +933,11 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                 cookie_refreshed = True
                 keepalive_note = "Facebook 浏览器登录态已同步"
         elif platform == "youtube":
-            ymode = str(getattr(app_runtime.cfg.engine, "youtube_read_mode", "hybrid") or "hybrid").lower()
+            ymode = (
+                "browser"
+                if adspower_force_browser
+                else str(getattr(app_runtime.cfg.engine, "youtube_read_mode", "hybrid") or "hybrid").lower()
+            )
             u, err = None, ""
             used_browser = False
             if ymode in {"api", "hybrid"} and state:
@@ -850,7 +969,7 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                 cookie_refreshed = True
                 keepalive_note = "YouTube 浏览器登录态已同步"
         else:
-            mode = dy_transport["effective_mode"]
+            mode = "browser" if adspower_force_browser else dy_transport["effective_mode"]
             u, err = None, ""
             used_browser = False
             if mode in {"api", "hybrid"}:
@@ -904,15 +1023,23 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                 keepalive_note = "抖音浏览器登录态已同步"
     except Exception as exc:
         category, _signal = classify_platform_error(exc)
+        if platform == "xhs" and category == RiskCategory.AUTH:
+            return _xhs_expired(xhs_creator_probe, exc)
         status = "invalid" if detailed and category == RiskCategory.AUTH else "error"
         return _done(status, exc)
+    if platform == "xhs" and not u and classify_platform_error(err)[0] == RiskCategory.AUTH:
+        return _xhs_expired(xhs_creator_probe, err)
     with get_session() as s:
         acc = s.get(DouyinAccount, account_id)
-        if not acc:
-            return _done("error", "error")
+        if not acc or acc.login_revision != expected_revision:
+            return _done("deferred", stale)
         if u:
             now_utc = datetime.utcnow()
             if platform == "xhs":
+                if xhs_creator_probe:
+                    acc.xhs_creator_expired = False
+                else:
+                    acc.xhs_read_expired = False
                 p = parse_xhs_self_user(u)
             elif platform == "rednote":
                 p = parse_rednote_self_user(u)
@@ -944,19 +1071,38 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                     acc.cookie = facebook_cookie_str_from_state(fb_enriched_state)
             else:
                 p = parse_self_user(u)
+            yt_channel_changed = False
             if platform == "youtube":
-                # 清理历史误写入的 Google 邮箱（邮箱不是合法频道 handle / UC ID）
+                # 清理历史误写入的 Google 邮箱与非 UC 频道标识（如 /signin?... 或数字 pageId）
                 if acc.sec_uid and "@" in acc.sec_uid and not acc.sec_uid.startswith("@"):
                     acc.sec_uid = ""
                 if acc.douyin_id and "@" in acc.douyin_id and not acc.douyin_id.startswith("@"):
                     acc.douyin_id = ""
+                if acc.uid and ("/signin" in acc.uid or (acc.uid.isdigit() and len(acc.uid) >= 15)):
+                    acc.uid = ""
+                old_uid = str(acc.uid or "").strip()
+                new_uid = str(p.get("uid") or "").strip()
+                old_sec = str(acc.sec_uid or "").strip()
+                new_sec = str(p.get("sec_uid") or p.get("unique_id") or "").strip()
+                if old_uid.startswith("UC") and new_uid.startswith("UC"):
+                    yt_channel_changed = old_uid != new_uid
+                elif old_sec.startswith("@") and new_sec.startswith("@"):
+                    yt_channel_changed = old_sec.lower() != new_sec.lower()
+                elif old_sec.startswith("UC") and new_sec.startswith("UC"):
+                    yt_channel_changed = old_sec != new_sec
             if p.get("nickname"):
                 acc.nickname = p["nickname"]
-            acc.sec_uid = p.get("sec_uid") or acc.sec_uid
-            if p.get("uid"):
-                acc.uid = str(p["uid"])
-            acc.douyin_id = p.get("douyin_id") or acc.douyin_id
-            acc.avatar = p.get("avatar") or acc.avatar
+            if yt_channel_changed:
+                acc.sec_uid = str(p.get("sec_uid") or p.get("uid") or "")
+                acc.uid = str(p.get("uid") or "")
+                acc.douyin_id = str(p.get("douyin_id") or p.get("sec_uid") or p.get("uid") or "")
+                acc.avatar = str(p.get("avatar") or "")
+            else:
+                acc.sec_uid = p.get("sec_uid") or acc.sec_uid
+                if p.get("uid"):
+                    acc.uid = str(p["uid"])
+                acc.douyin_id = p.get("douyin_id") or acc.douyin_id
+                acc.avatar = p.get("avatar") or acc.avatar
             if platform == "kuaishou" and u.get("_creator_only") and not u.get("_has_stats"):
                 acc.follower_count = int(p.get("follower_count") or 0) or acc.follower_count
                 acc.following_count = int(p.get("following_count") or 0) or acc.following_count
@@ -1034,24 +1180,35 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                 if p.get("gender"):
                     acc.gender = str(p.get("gender") or "")
             elif platform == "youtube":
-                works_cnt = len(s.exec(
-                    select(AccountWork.id).where(AccountWork.account_id == account_id)
-                ).all())
-                following_cnt = len(s.exec(
-                    select(FollowEdge.id).where(
-                        FollowEdge.account_id == account_id,
-                        FollowEdge.direction == "following",
-                    )
-                ).all())
                 raw_subs = int(p.get("follower_count") or 0)
-                if raw_subs > 0:
+                raw_works = int(p.get("aweme_count") or 0)
+                raw_following = int(p.get("following_count") or 0)
+                if yt_channel_changed:
+                    # 频道身份实际切换（如个人号 ↔ 品牌频道），以新频道统计为准，不沿用旧频道数据
                     acc.follower_count = raw_subs
-                acc.following_count = max(int(p.get("following_count") or 0), int(acc.following_count or 0), following_cnt)
-                acc.aweme_count = max(int(p.get("aweme_count") or 0), int(acc.aweme_count or 0), works_cnt)
-                acc.total_favorited = int(p.get("total_favorited") or 0) or acc.total_favorited
+                    acc.following_count = raw_following
+                    acc.aweme_count = raw_works
+                    acc.total_favorited = int(p.get("total_favorited") or 0)
+                else:
+                    works_cnt = len(s.exec(
+                        select(AccountWork.id).where(AccountWork.account_id == account_id)
+                    ).all())
+                    following_cnt = len(s.exec(
+                        select(FollowEdge.id).where(
+                            FollowEdge.account_id == account_id,
+                            FollowEdge.direction == "following",
+                        )
+                    ).all())
+                    if raw_subs > 0:
+                        acc.follower_count = raw_subs
+                    acc.following_count = max(raw_following, int(acc.following_count or 0), following_cnt)
+                    acc.aweme_count = max(raw_works, int(acc.aweme_count or 0), works_cnt)
+                    acc.total_favorited = int(p.get("total_favorited") or 0) or acc.total_favorited
             else:
                 acc.follower_count = p.get("follower_count") or acc.follower_count
+                acc.following_count = p.get("following_count") or acc.following_count
                 acc.aweme_count = p.get("aweme_count") or acc.aweme_count
+                acc.total_favorited = p.get("total_favorited") or acc.total_favorited
             acc.status = "active"
             acc.last_active_at = now_utc
             acc.last_keepalive_at = now_utc
@@ -1068,8 +1225,12 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                 )).first()
                 if not snap:
                     snap = AccountStatSnapshot(platform=platform, account_id=account_id, date=day)
-                snap.follower_count = int(acc.follower_count or 0) or snap.follower_count
-                snap.aweme_count = int(acc.aweme_count or 0) or snap.aweme_count
+                if yt_channel_changed:
+                    snap.follower_count = int(acc.follower_count or 0)
+                    snap.aweme_count = int(acc.aweme_count or 0)
+                else:
+                    snap.follower_count = int(acc.follower_count or 0) or snap.follower_count
+                    snap.aweme_count = int(acc.aweme_count or 0) or snap.aweme_count
                 s.add(snap)
             s.commit()
             return _done("ok")

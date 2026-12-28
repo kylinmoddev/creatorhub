@@ -80,6 +80,7 @@ XHS_CREATOR_CORE_COOKIES: tuple[str, ...] = (
     "galaxy_creator_session_id",
     "access-token-creator.xiaohongshu.com",
     "customer-sso-sid",
+    "x-user-id-creator.xiaohongshu.com",
     "a1",
 )
 
@@ -471,7 +472,7 @@ def _cookies_meaningfully_changed(
     before: list[dict[str, Any]],
     after: list[dict[str, Any]],
     *,
-    expiry_threshold_seconds: float = 300.0,
+    expiry_threshold_seconds: float = 3600.0,
 ) -> bool:
     before_map = {_cookie_identity(c): c for c in before}
     after_map = {_cookie_identity(c): c for c in after}
@@ -925,6 +926,7 @@ def persist_refreshed_session(
     platform: str,
     new_state: dict[str, Any] | str,
     *,
+    expected_revision: int | None = None,
     expected_state: str = "",
     expected_creator_state: str = "",
     scope: str = "read",
@@ -948,6 +950,8 @@ def persist_refreshed_session(
     with get_session() as session:
         account = session.get(DouyinAccount, account_id)
         if account is None or str(account.platform or "").lower() != pf:
+            return False
+        if expected_revision is not None and account.login_revision != expected_revision:
             return False
 
         if scope == "creator" and pf in {"xhs", "rednote", "kuaishou"}:

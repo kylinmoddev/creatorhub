@@ -31,6 +31,11 @@ from app.engine.growth_eval import (
     describe_rule,
 )
 from app.engine.share_downloader import detect_platform
+from app.monitor_notify import (
+    dump_notify_payload,
+    parse_notify_payload_json,
+)
+from app.progress_hub import progress_hub
 from app.models import (
     AccountWork,
     DouyinAccount,
@@ -65,6 +70,8 @@ from app.platforms.kuaishou import (
     resolve_ks_user_id,
 )
 from app.platforms.rednote import (
+    build_rednote_note_url,
+    build_rednote_profile_url,
     looks_like_rednote_note,
     resolve_rednote_note,
     resolve_rednote_user,
@@ -122,6 +129,7 @@ class GrowthWatchCreate(BaseModel):
     enabled: bool = True
     notify_enabled: bool = True
     notify_channel_ids: list[int] = PydanticField(default_factory=list)
+    notify_payload: dict[str, Any] | None = None
     repeat_interval_seconds: int = 3600
     alert_on_baseline: bool = False
     merge_notifications: bool = True
@@ -144,6 +152,7 @@ class GrowthWatchUpdate(BaseModel):
     enabled: bool | None = None
     notify_enabled: bool | None = None
     notify_channel_ids: list[int] | None = None
+    notify_payload: dict[str, Any] | None = None
     repeat_interval_seconds: int | None = None
     alert_on_baseline: bool | None = None
     merge_notifications: bool | None = None
@@ -166,6 +175,7 @@ class AdoptAccountIn(BaseModel):
 class ParseLinkIn(BaseModel):
     text: str
     platform: str = ""
+    preferred_platform: str = ""
     account_id: int | None = None
 
 
@@ -325,13 +335,16 @@ async def _resolve_target(
             title = f"抖音创作者 {sec_uid[:12]}"
 
     elif platform == "xhs":
+        from app.services.link_convert import build_xhs_note_url, build_xhs_profile_url
+
+        xsec_source = ""
         if kind == "auto":
             nref = None
             if xhs_looks_like_note(target_input) or "://" in target_input:
                 nref = await metadata_service._call_resolver(xhs_resolve_note, target_input, ua, proxy=eff_proxy)
             if nref:
                 kind = "work"
-                item_id, xsec_token = nref.note_id, nref.xsec_token
+                item_id, xsec_token, xsec_source = nref.note_id, nref.xsec_token, nref.xsec_source
             else:
                 kind = "creator"
         if kind == "work":
@@ -339,41 +352,42 @@ async def _resolve_target(
                 nref = await metadata_service._call_resolver(xhs_resolve_note, target_input, ua, proxy=eff_proxy)
                 if not nref:
                     raise HTTPException(400, "无法解析小红书笔记链接，请粘贴完整笔记链接、xhslink 短链或 24 位 note_id")
-                item_id, xsec_token = nref.note_id, nref.xsec_token
-            canonical_url = canonical_url or f"https://www.xiaohongshu.com/explore/{item_id}"
+                item_id, xsec_token, xsec_source = nref.note_id, nref.xsec_token, nref.xsec_source
+            canonical_url = build_xhs_note_url(item_id, xsec_token, xsec_source) or f"https://www.xiaohongshu.com/explore/{item_id}"
             title = f"小红书笔记 {item_id}"
         else:
             uref = await metadata_service._call_resolver(xhs_resolve_user, target_input, ua, proxy=eff_proxy)
             if not uref:
                 raise HTTPException(400, "无法解析小红书创作者主页，请粘贴主页链接、短链或 24 位 user_id")
             sec_uid, xsec_token = uref.user_id, uref.xsec_token
-            canonical_url = canonical_url or f"https://www.xiaohongshu.com/user/profile/{sec_uid}"
+            canonical_url = build_xhs_profile_url(sec_uid, xsec_token, uref.xsec_source) or f"https://www.xiaohongshu.com/user/profile/{sec_uid}"
             title = f"小红书博主 {sec_uid[:12]}"
 
     elif platform == "rednote":
+        xsec_source = ""
         if kind == "auto":
             nref = None
             if looks_like_rednote_note(target_input) or "://" in target_input:
                 nref = await metadata_service._call_resolver(resolve_rednote_note, target_input, ua, proxy=eff_proxy)
             if nref:
                 kind = "work"
-                item_id, xsec_token = nref.note_id, nref.xsec_token
+                item_id, xsec_token, xsec_source = nref.note_id, nref.xsec_token, nref.xsec_source
             else:
                 kind = "creator"
         if kind == "work":
             if not item_id:
                 nref = await metadata_service._call_resolver(resolve_rednote_note, target_input, ua, proxy=eff_proxy)
                 if not nref:
-                    raise HTTPException(400, "无法解析海外小红书笔记，请粘贴 rednote.com 笔记链接或 24 位 note_id")
-                item_id, xsec_token = nref.note_id, nref.xsec_token
-            canonical_url = canonical_url or f"https://www.rednote.com/explore/{item_id}"
+                    raise HTTPException(400, "无法解析海外小红书笔记，请粘贴 rednote.com / xiaohongshu.com 笔记链接、xhslink 短链或 24 位 note_id")
+                item_id, xsec_token, xsec_source = nref.note_id, nref.xsec_token, nref.xsec_source
+            canonical_url = build_rednote_note_url(item_id, xsec_token, xsec_source) or f"https://www.rednote.com/zh/discovery/item/{item_id}"
             title = f"Rednote 笔记 {item_id}"
         else:
             uref = await metadata_service._call_resolver(resolve_rednote_user, target_input, ua, proxy=eff_proxy)
             if not uref:
-                raise HTTPException(400, "无法解析海外小红书创作者主页")
+                raise HTTPException(400, "无法解析海外小红书创作者主页，请粘贴 rednote.com / xiaohongshu.com 主页链接、xhslink 短链或 24 位 user_id")
             sec_uid, xsec_token = uref.user_id, uref.xsec_token
-            canonical_url = canonical_url or f"https://www.rednote.com/user/profile/{sec_uid}"
+            canonical_url = build_rednote_profile_url(sec_uid, xsec_token, uref.xsec_source) or f"https://www.rednote.com/zh/user/profile/{sec_uid}"
             title = f"Rednote 博主 {sec_uid[:12]}"
 
     elif platform == "kuaishou":
@@ -670,6 +684,7 @@ def _watch_dict(
         "notify_enabled": bool(w.notify_enabled),
         "notify_channel_ids": ch_ids,
         "bound_channels": bound_channels,
+        "notify_payload": parse_notify_payload_json("growth", getattr(w, "notify_payload_json", "{}")),
         "repeat_interval_seconds": w.repeat_interval_seconds,
         "alert_on_baseline": bool(w.alert_on_baseline),
         "merge_notifications": bool(w.merge_notifications),
@@ -735,14 +750,23 @@ async def get_growth_capabilities():
 
 @router.post("/api/growth-watches/parse-link")
 async def parse_growth_link(body: ParseLinkIn):
+    from app.services.link_convert import is_convertible_platform_pair
+
     raw_text = str(body.text or "").strip()
     if not raw_text:
         raise HTTPException(400, "请输入作品链接或创作者主页链接")
-    platform = (
-        body.platform.strip().lower()
-        if body.platform and body.platform.strip().lower() in SUPPORTED_PLATFORMS
-        else _detect_platform_hint(raw_text, fallback="douyin")
-    )
+    detected_hint = _detect_platform_hint(raw_text, fallback="douyin")
+    pref_pf = str(body.preferred_platform or "").strip().lower()
+    explicit_pf = str(body.platform or "").strip().lower()
+    converted = False
+    if explicit_pf and explicit_pf in SUPPORTED_PLATFORMS:
+        platform = explicit_pf
+        converted = is_convertible_platform_pair(detected_hint, platform) and detected_hint != platform
+    elif pref_pf in {"xhs", "rednote"} and is_convertible_platform_pair(detected_hint, pref_pf):
+        platform = pref_pf
+        converted = detected_hint != platform
+    else:
+        platform = detected_hint
     resolved = await _resolve_target(
         platform=platform,
         scope_kind="auto",
@@ -753,6 +777,12 @@ async def parse_growth_link(body: ParseLinkIn):
         "ok": True,
         "platform": platform,
         "platform_label": PLATFORM_LABELS.get(platform, platform),
+        "converted": converted or (
+            platform in {"xhs", "rednote"}
+            and bool(resolved.get("target_url"))
+            and resolved.get("target_url") != raw_text
+        ),
+        "source_platform": detected_hint,
         **resolved,
         "capabilities": (PLATFORM_METRIC_CAPS.get(platform) or {}).get(resolved["scope_kind"], {}),
     }
@@ -1267,6 +1297,7 @@ async def create_growth_watch(body: GrowthWatchCreate):
             enabled=bool(body.enabled),
             notify_enabled=bool(body.notify_enabled),
             notify_channel_ids_json=json.dumps(channel_ids),
+            notify_payload_json=dump_notify_payload("growth", body.notify_payload, strict=True),
             repeat_interval_seconds=int(body.repeat_interval_seconds),
             alert_on_baseline=bool(body.alert_on_baseline),
             merge_notifications=bool(body.merge_notifications),
@@ -1304,7 +1335,12 @@ async def create_growth_watch(body: GrowthWatchCreate):
 
     if body.scan_now and body.enabled and app_runtime.engine is not None:
         try:
-            asyncio.create_task(app_runtime.engine.scan_growth_watch(watch_id))
+            _enqueue_growth_watch_scan_bg(
+                watch_id,
+                label=str(payload.get("display_title") or payload.get("alias") or payload.get("title") or f"增长监控 #{watch_id}"),
+                platform=str(payload.get("platform") or ""),
+                account_id=payload.get("account_id"),
+            )
         except RuntimeError:
             pass
 
@@ -1414,6 +1450,8 @@ async def update_growth_watch(watch_id: int, body: GrowthWatchUpdate):
             w.notify_enabled = bool(body.notify_enabled)
         if body.notify_channel_ids is not None:
             w.notify_channel_ids_json = json.dumps(_clean_channel_ids(body.notify_channel_ids))
+        if body.notify_payload is not None:
+            w.notify_payload_json = dump_notify_payload("growth", body.notify_payload, strict=True)
         if body.repeat_interval_seconds is not None:
             w.repeat_interval_seconds = int(body.repeat_interval_seconds)
         if body.alert_on_baseline is not None:
@@ -1507,22 +1545,135 @@ async def update_growth_watch(watch_id: int, body: GrowthWatchUpdate):
         return {"ok": True, "item": _watch_dict(w, rules=rules, accounts_map=accounts_map, channels_map=channels_map)}
 
 
+def _enqueue_growth_watch_scan_bg(
+    watch_id: int,
+    *,
+    label: str,
+    platform: str,
+    account_id: int | None,
+) -> dict[str, Any]:
+    task_key = f"growth_watch_scan:{watch_id}"
+    if f"gw:{watch_id}" in getattr(app_runtime.engine, "_inflight", set()):
+        return {
+            "ok": True,
+            "queued": True,
+            "async": True,
+            "already_running": True,
+            "task_key": task_key,
+        }
+    progress_hub.upsert(
+        task_key,
+        immediate=True,
+        category="growth_scan",
+        title=f"增长监控采集 · {label}"[:120],
+        platform=platform,
+        account_id=account_id,
+        source_tab="growth-monitor",
+        status="running",
+        phase="scanning",
+        phase_label="正在后台采集作品增长快照…",
+        determinate=False,
+        percent=None,
+        cancelable=False,
+        extra={"watch_id": watch_id},
+    )
+
+    async def _runner():
+        try:
+            res = await app_runtime.engine.scan_growth_watch(watch_id)
+            if not isinstance(res, dict):
+                res = {"ok": True, "saved": 0}
+            err = str(res.get("error") or "")
+            saved = int(res.get("saved") or 0)
+            alerts = int(res.get("alerts_triggered") or 0)
+            if res.get("skipped") and not saved:
+                skip_note = res.get("skipped") if isinstance(res.get("skipped"), str) else ""
+                phase_label = str(res.get("reason") or skip_note or "采集已延后")
+                st = "skipped"
+            elif (not res.get("ok") or err) and not saved:
+                phase_label = "增长快照采集未成功"
+                st = "failed"
+            else:
+                alert_note = f"，命中 {alerts} 条预警" if alerts else ""
+                phase_label = f"完成 · 已记录 {saved} 条作品快照{alert_note}"
+                st = "completed"
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="growth_scan",
+                title=f"增长监控采集 · {label}"[:120],
+                platform=platform,
+                account_id=account_id,
+                source_tab="growth-monitor",
+                status=st,
+                phase=st,
+                phase_label=phase_label,
+                error=err[:400],
+                determinate=(st == "completed"),
+                percent=100.0 if st == "completed" else None,
+                cancelable=False,
+                extra={"watch_id": watch_id, "result": res},
+            )
+        except asyncio.CancelledError:
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="growth_scan",
+                title=f"增长监控采集 · {label}"[:120],
+                platform=platform,
+                account_id=account_id,
+                source_tab="growth-monitor",
+                status="canceled",
+                phase="canceled",
+                phase_label="已取消",
+                determinate=False,
+                percent=None,
+                cancelable=False,
+            )
+            raise
+        except Exception as exc:
+            progress_hub.upsert(
+                task_key,
+                immediate=True,
+                category="growth_scan",
+                title=f"增长监控采集 · {label}"[:120],
+                platform=platform,
+                account_id=account_id,
+                source_tab="growth-monitor",
+                status="failed",
+                phase="failed",
+                phase_label="增长快照采集失败",
+                error=str(exc)[:400],
+                determinate=False,
+                percent=None,
+                cancelable=False,
+                extra={"watch_id": watch_id},
+            )
+
+    bg_task = asyncio.create_task(_runner())
+    app_runtime._background_tasks.add(bg_task)
+    bg_task.add_done_callback(lambda t: app_runtime._background_tasks.discard(t))
+    return {"ok": True, "queued": True, "async": True, "task_key": task_key}
+
+
 @router.delete("/api/growth-watches/{watch_id}")
 async def delete_growth_watch(watch_id: int):
     with get_session() as s:
         w = s.get(WorkGrowthWatch, watch_id)
         if not w:
+            progress_hub.remove(f"growth_watch_scan:{watch_id}")
             raise HTTPException(404, "增长监控任务不存在")
         for model in (WorkGrowthRule, WorkTrackedItem, WorkMetricSnapshot, WorkGrowthAlertState, WorkGrowthAlertLog):
             for row in s.exec(select(model).where(model.watch_id == watch_id)).all():
                 s.delete(row)
         s.delete(w)
         s.commit()
+    progress_hub.remove(f"growth_watch_scan:{watch_id}")
     return {"ok": True}
 
 
 @router.post("/api/growth-watches/{watch_id}/scan")
-async def trigger_growth_watch_scan(watch_id: int):
+async def trigger_growth_watch_scan(watch_id: int, async_mode: bool = False):
     if app_runtime.engine is None:
         raise HTTPException(503, "后台监控引擎未就绪")
     with get_session() as s:
@@ -1533,7 +1684,17 @@ async def trigger_growth_watch_scan(watch_id: int):
             acc = s.get(DouyinAccount, w.account_id)
             if not acc or acc.platform != w.platform or acc.status != "active":
                 raise HTTPException(400, "绑定账号不存在或登录态已失效，无法立即采集；请先重新登录或更换有效账号")
-    return await app_runtime.engine.scan_growth_watch(watch_id)
+        label = str(w.alias or w.title or w.target_id_ref or f"增长监控 #{watch_id}")
+        platform = str(w.platform or "")
+        account_id = w.account_id
+    if not async_mode:
+        return await app_runtime.engine.scan_growth_watch(watch_id)
+    return _enqueue_growth_watch_scan_bg(
+        watch_id,
+        label=label,
+        platform=platform,
+        account_id=account_id,
+    )
 
 
 @router.get("/api/growth-watches/{watch_id}/items/{item_id}/trend")

@@ -2,7 +2,58 @@
   "use strict";
 
   let demoDiagLevel = "info";
-  const demoGeneralSettings = { download_dir: "data/media", video_quality: "highest", download_cover: true };
+  const demoGeneralSettings = { download_dir: "", video_quality: "highest", download_cover: true };
+  const DEMO_DEFAULT_DOWNLOAD_DIR = "D:\\CreatorHub\\data\\media";
+  const DEMO_PUBLISH_VISIBILITIES = {
+    youtube: ["public", "unlisted", "private"],
+    xhs: ["public", "private"],
+    rednote: ["public", "private"],
+    bilibili: ["public", "private"],
+    douyin: ["public", "friends", "private"],
+    kuaishou: ["public", "friends", "private"],
+    tiktok: ["public", "friends", "private"],
+    facebook: ["public", "friends", "private"],
+    twitter: ["public"],
+    instagram: ["public"],
+    shipinhao: ["public"],
+  };
+  function demoDownloadDirInfo(rawDir) {
+    const cleaned = String(rawDir || "").trim().replace(/^["'`“‘]+|["'`”’]+$/g, "").trim();
+    const isCustom = Boolean(cleaned) && cleaned !== "./data/media" && cleaned !== "data/media" && cleaned !== DEMO_DEFAULT_DOWNLOAD_DIR;
+    const effective = isCustom ? cleaned : DEMO_DEFAULT_DOWNLOAD_DIR;
+    const isUnc = /^\\\\/.test(cleaned);
+    const isRelative = isCustom && !(/^[A-Za-z]:[\\/]/.test(cleaned) || cleaned.startsWith("/") || cleaned.startsWith("~") || isUnc);
+    const sep = effective.includes("\\") ? "\\" : "/";
+    const join = (...parts) => [effective.replace(/[\\/]+$/, ""), ...parts].join(sep);
+    return {
+      ok: true,
+      configured_dir: isCustom ? effective : "",
+      cleaned_dir: cleaned,
+      effective_dir: effective,
+      default_dir: DEMO_DEFAULT_DOWNLOAD_DIR,
+      is_custom: isCustom,
+      is_relative: isRelative,
+      is_unc: isUnc,
+      exists: !isCustom,
+      will_create: isCustom,
+      writable: true,
+      free_bytes: 186 * 1024 * 1024 * 1024,
+      total_bytes: 512 * 1024 * 1024 * 1024,
+      free_label: "186 GB",
+      notices: [],
+      warning: isUnc
+        ? "检测到局域网共享路径（UNC），建议映射为本地盘符以确保全模块稳定兼容"
+        : (isRelative ? "检测到相对路径；如需保存到外部文件夹或移动硬盘，请使用完整路径" : ""),
+      error: "",
+      subdirs: [
+        { module: "主页作品监控", pattern: join("<作者昵称>") },
+        { module: "通用链接下载", pattern: join("share") },
+        { module: "关键词采集", pattern: join("keyword-collections") },
+        { module: "推荐流采集", pattern: join("feed_works", "<平台>") },
+      ],
+      picker_supported: false,
+    };
+  }
   const demoAdsPower = { api_url: "http://127.0.0.1:50325", api_key_set: false, close_on_idle: true, referral_url: "https://www.adspower.net/share/creatorhub" };
   const demoDeletedMediaUids = new Set();
   const realFetch = window.fetch.bind(window);
@@ -11,7 +62,7 @@
   const engineDefaults = {
     worker_pool_size: 2, scan_concurrency: 2, collection_concurrency: 2, active_accounts: 3, max_live_contexts: 6,
     resident_browser_sessions: true, browser_session_idle_seconds: 1800, browser_force_headed: false,
-    xhs_read_mode: "api", xhs_publish_role_force_browser: true, rednote_read_mode: "hybrid", douyin_read_mode: "hybrid", douyin_write_mode: "browser",
+    xhs_read_mode: "hybrid", xhs_publish_role_force_browser: true, rednote_read_mode: "hybrid", douyin_read_mode: "hybrid", douyin_write_mode: "browser",
     tiktok_read_mode: "native", channels_read_mode: "auto",
     bilibili_read_mode: "hybrid", bilibili_write_mode: "hybrid",
     instagram_read_mode: "hybrid", instagram_write_mode: "hybrid",
@@ -31,9 +82,9 @@
     xhs_publish_mode: "browser", rednote_publish_mode: "browser", xhs_comment_write_mode: "browser", xhs_comment_review_before_publish: false,
     work_health_enabled: false, work_health_interval_seconds: 3600, work_health_zero_play_hours: 6,
     work_health_recent_days: 7, work_health_stat_snapshots: true,
-    scan_interval_seconds: 300, idle_keepalive_hours: 6,
+    scan_interval_seconds: 300, account_check_interval_seconds: 7200, idle_keepalive_hours: 6,
     keepalive_cookie_sync_enabled: true, bilibili_auto_cookie_refresh: true,
-    shipinhao_keepalive_interval_seconds: 900, xhs_keepalive_interval_seconds: 14400, twitter_keepalive_interval_seconds: 14400, keepalive_notify_on_invalid: true,
+    shipinhao_keepalive_interval_seconds: 3600, xhs_keepalive_interval_seconds: 14400, twitter_keepalive_interval_seconds: 14400, keepalive_notify_on_invalid: true,
     danmaku_probe_step_seconds: 1, danmaku_max_probe_points: 120,
     danmaku_max_records_per_scan: 1000, danmaku_max_records_total: 0,
     xhs_dm_monitor_enabled: false, xhs_dm_poll_interval_seconds: 120,
@@ -77,8 +128,6 @@
     { id: "raw_verbatim", name: "纯原文逐字稿（不改写）", description: "跳过 AI 改写与精简，100% 保留原始语音转写 / 原生字幕原话（0 大模型改写成本）。", output_kind: "raw_verbatim", system_prompt: "", builtin: true },
     { id: "clean_copy", name: "口播精校纯文案", description: "严格保留完整原话与全部细节，仅补全标点、自然分段并修正语音同音错别字，不删减不缩写。", output_kind: "clean_copy", system_prompt: "", builtin: true },
     { id: "viral_breakdown", name: "爆款结构拆解", description: "完整保留口播原稿，同时深度拆解黄金前 3 秒钩子、核心痛点爽点、情绪节奏推进、转化话术及评论区关注点。", output_kind: "viral_breakdown", system_prompt: "", builtin: true },
-    { id: "storyboard_script", name: "分镜逐字脚本表", description: "结合时间轴分段与画面信息，还原可直接用于拍摄复刻的「时间段 / 画面要点 / 口播台词 / 剪辑建议」脚本表。", output_kind: "storyboard_script", system_prompt: "", builtin: true },
-    { id: "cross_platform_rewrite", name: "跨平台二创改写", description: "提炼原作品核心观点与高光信息，去重重构为可直接用于矩阵发布的「吸睛标题 + 结构化正文 + 推荐话题标签」。", output_kind: "cross_platform_rewrite", system_prompt: "", builtin: true },
   ];
   const demoTranscriptSettings = {
     asr_mode: "openai_whisper", asr_source: "custom", asr_channel_id: "",
@@ -100,146 +149,6 @@
       llm: { ready: false, enabled: true, source: "channel", label: "示例默认渠道 · 未选模型", provider: "openai_compatible", model: "", channel_id: "default", channel_name: "示例默认渠道", reason: "在线演示不连接模型，请在本地配置共享渠道后启用" },
     },
   };
-  const demoRemixRecipes = [
-    { id: "vertical_title_frame", name: "极简无框高质感", badge: "大众默认", description: "全屏通透画幅 + 无框渐变暗角大字标题 + 轻描边柔影字幕，去冗余贴纸与厚重方框，通吃全赛道。", requires_ai: false, requires_tts: false, target_aspect: "9:16", fit_mode: "blur_bg_card", timing_strategy: "original_keep", editing_style: "full_polish", audio_mode: "original_keep", header_enabled: true, header_theme: "clean_editorial", footer_enabled: false, subtitle_preset: "douyin_bold_yellow", bilingual_subtitles: false, erase_original_subtitles: "none", target_language: "zh", color_preset: "clean_vivid", director_prompt: "", builtin: true },
-    { id: "clean_caption_reframe", name: "纯净全屏高光字幕", badge: "免API极速", description: "保留原片人声并标准化至 -14 LUFS 响度，无顶底栏遮挡，仅烧录极简精致动态字幕。", requires_ai: false, requires_tts: false, target_aspect: "9:16", fit_mode: "center_crop", timing_strategy: "original_keep", editing_style: "highlight_cut", audio_mode: "original_keep", header_enabled: false, header_theme: "clean_editorial", footer_enabled: false, subtitle_preset: "clean_white_outline", bilingual_subtitles: false, erase_original_subtitles: "none", target_language: "zh", color_preset: "clean_vivid", director_prompt: "", builtin: true },
-    { id: "ai_narration_remix", name: "AI 解说口播重制", badge: "深度二创", description: "AI 导演重写去重口播稿与黄金钩子，无框质感排版 + 杂志级观点海报卡 + TTS 配音对轨与 BGM 闪避混音。", requires_ai: true, requires_tts: true, target_aspect: "9:16", fit_mode: "blur_bg_card", timing_strategy: "match_narration", editing_style: "deep_mashup", audio_mode: "tts_replace", header_enabled: true, header_theme: "clean_editorial", footer_enabled: false, subtitle_preset: "douyin_bold_yellow", bilingual_subtitles: false, erase_original_subtitles: "none", target_language: "zh", color_preset: "clean_vivid", director_prompt: "", builtin: true },
-    { id: "global_dubbing", name: "11平台出海译制", badge: "TikTok/Shorts", description: "按原镜头时长等长译制外语口播，外语配音对轨原画面并烧录双语电影感字幕。", requires_ai: true, requires_tts: true, target_aspect: "9:16", fit_mode: "blur_bg_card", timing_strategy: "match_visual", editing_style: "full_polish", audio_mode: "tts_replace", header_enabled: true, header_theme: "cyber_cyan", footer_enabled: false, subtitle_preset: "bilingual_cinema", bilingual_subtitles: true, erase_original_subtitles: "none", target_language: "en", color_preset: "clean_vivid", director_prompt: "", builtin: true },
-  ];
-  const demoBrandKits = [
-    { id: "default", name: "原片白金（大众默认）", description: "纯净无框大字 + 柔和暗角 + 极简琥珀点缀，适合绝大多数干货、Vlog 与口播。", header_theme: "clean_editorial", subtitle_preset: "douyin_bold_yellow", bg_color: "#141413", primary_color: "#FAFAF8", highlight_color: "#ECC268", default_footer_text: "", builtin: true },
-    { id: "crimson_viral", name: "朱砂燃点（爆款观点）", description: "低饱和漆红小徽标 + 宣纸白无框大字，告别廉价荧光粉，适合测评、避坑与热点拆解。", header_theme: "crimson_pop", subtitle_preset: "douyin_bold_yellow", bg_color: "#171314", primary_color: "#FAF7F2", highlight_color: "#E57A66", default_footer_text: "", builtin: true },
-  ];
-  const demoMediaGenPresets = {
-    volcengine_jimeng: {
-      provider_type: "volcengine_jimeng", label: "即梦 AI 视觉官方 (AK/SK)", badge: "官方直连 · 720P/1080P",
-      description: "火山引擎智能视觉即梦 AI 官方接口（AK/SK V4 签名），支持即梦 3.0 720P / 1080P / Pro 视频与生图。",
-      default_base_url: "https://visual.volcengineapi.com", alt_base_urls: ["https://visual.volcengineapi.com"], auth_mode: "volc_v4",
-      video_models: [
-        { id: "jimeng_t2v_v30", label: "即梦 3.0 720P（最省 · 文生/图生自动适配）" },
-        { id: "jimeng_t2v_v30_1080p", label: "即梦 3.0 1080P（高清）" },
-        { id: "jimeng_ti2v_v30_pro", label: "即梦 3.0 Pro 1080P" },
-      ],
-      image_models: [{ id: "jimeng_t2i_v30", label: "即梦 3.0 文生图" }],
-      resolutions: ["720P", "1080P"], durations: [5, 10], supports_audio: false, supports_last_frame: true, supports_multimodal_ref: false,
-    },
-    minimax_h3: {
-      provider_type: "minimax_h3", label: "MiniMax 海螺视频 H3", badge: "音画同构 · 12素材参考",
-      description: "MiniMax 官方海螺 H3（支持文生/首尾帧/多模态参考与原生音效）及 image-01 生图。",
-      default_base_url: "https://api.minimaxi.com", alt_base_urls: ["https://api.minimaxi.com", "https://api.minimax.io"], auth_mode: "bearer",
-      video_models: [
-        { id: "MiniMax-H3", label: "MiniMax-H3（旗舰 · 768P/2K · 音画同构）" },
-        { id: "MiniMax-H3-Highspeed", label: "MiniMax-H3-Highspeed（极速版）" },
-      ],
-      image_models: [{ id: "image-01", label: "MiniMax image-01" }],
-      resolutions: ["768P", "2K", "1080P"], durations: [5, 6, 8, 10, 12, 15], supports_audio: true, supports_last_frame: true, supports_multimodal_ref: true,
-    },
-    volcengine_ark: {
-      provider_type: "volcengine_ark", label: "即梦 / 火山方舟 Seedance", badge: "中文指令极强 · 音画同步",
-      description: "字节火山方舟 Ark 官方接口（Seedance 2.5 / 2.0 视频与 Seedream 生图），支持首尾帧与多图参考。",
-      default_base_url: "https://ark.cn-beijing.volces.com/api/v3", alt_base_urls: ["https://ark.cn-beijing.volces.com/api/v3"], auth_mode: "bearer",
-      video_models: [
-        { id: "doubao-seedance-2-0-260128", label: "Seedance 2.0（旗舰 · 支持音画同步）" },
-        { id: "doubao-seedance-2-5-260628", label: "Seedance 2.5（长镜头升级版）" },
-      ],
-      image_models: [{ id: "doubao-seedream-4-5-251128", label: "Seedream 4.5" }],
-      resolutions: ["720p", "1080p", "480p"], durations: [4, 5, 8, 10, 12, 15], supports_audio: true, supports_last_frame: true, supports_multimodal_ref: true,
-    },
-    kling: {
-      provider_type: "kling", label: "可灵 Kling AI 官方", badge: "大片运镜 · 物理一致",
-      description: "快手可灵官方开放平台（自动签发 HS256 JWT，也兼容单 Bearer 中转），擅长大运镜与首尾帧衔接。",
-      default_base_url: "https://api-beijing.klingai.com", alt_base_urls: ["https://api-beijing.klingai.com", "https://api.klingai.com"], auth_mode: "ak_sk_jwt",
-      video_models: [
-        { id: "kling-v3", label: "Kling v3（最新旗舰 · 音画升级）" },
-        { id: "kling-v2-6", label: "Kling v2.6（原生音效与高动态）" },
-      ],
-      image_models: [{ id: "kling-v2", label: "Kling Image v2" }],
-      resolutions: ["pro", "std"], durations: [5, 10], supports_audio: true, supports_last_frame: true, supports_multimodal_ref: false,
-    },
-    openai_compatible: {
-      provider_type: "openai_compatible", label: "聚合中转 / 兼容 API 网关", badge: "一 Key 通调全模型",
-      description: "兼容 New-API / DMXAPI / AiHubMix / OpenAI Videos 等聚合中转网关。",
-      default_base_url: "https://api.openai.com/v1", alt_base_urls: [], auth_mode: "bearer",
-      video_models: [
-        { id: "MiniMax-H3", label: "MiniMax-H3（中转）" },
-        { id: "doubao-seedance-2-0-260128", label: "Seedance 2.0（即梦中转）" },
-        { id: "kling-v3", label: "Kling v3（可灵中转）" },
-      ],
-      image_models: [{ id: "gpt-image-1", label: "gpt-image-1" }],
-      resolutions: ["1080p", "720p", "2K"], durations: [4, 5, 6, 8, 10, 15], supports_audio: true, supports_last_frame: true, supports_multimodal_ref: true,
-    },
-  };
-  const demoRemixSettings = {
-    tts_enabled: false, tts_provider: "siliconflow", tts_source: "custom", tts_channel_id: "",
-    tts_base_url: "https://api.siliconflow.cn/v1", tts_api_path_mode: "auto",
-    tts_model: "FunAudioLLM/CosyVoice2-0.5B", tts_default_voice: "FunAudioLLM/CosyVoice2-0.5B:alex",
-    tts_speed: 1.0, tts_app_id: "", tts_proxy_mode: "direct", tts_proxy_url: "",
-    director_enabled: true, director_channel_id: "", director_model: "", vlm_channel_id: "", vlm_model: "",
-    output_dir: "media/remix", cache_dir: "media/remix/.cache", hw_accel: "auto", jianying_drafts_dir: "",
-    custom_recipes: [], brand_kits: [], custom_voices: [], bgm_library: [], broll_dirs: [],
-    mediagen_channels: [], mediagen_presets: demoMediaGenPresets,
-    mediagen_default_video_channel_id: "", mediagen_default_image_channel_id: "",
-    tts_api_key_set: false, ffmpeg_ready: true, hw_encoders: ["h264_nvenc", "libx264"], selected_encoder: "h264_nvenc",
-    system_proxy_detected: "", jianying_detected_dir: "",
-    fonts: [{ name: "Microsoft YaHei", label: "微软雅黑（推荐）" }],
-    recipes: demoRemixRecipes, all_brand_kits: demoBrandKits,
-    safe_zones: {
-      douyin: { label: "抖音", recommended_aspect: "9:16", top_pct: 0.1, bottom_pct: 0.22, right_pct: 0.15, max_duration_hint: "建议 15~90s（无硬限制）" },
-      xhs: { label: "小红书", recommended_aspect: "3:4", top_pct: 0.09, bottom_pct: 0.18, right_pct: 0.12, max_duration_hint: "视频建议 ≤120s；图文 ≤9 张" },
-      rednote: { label: "海外小红书 (Rednote)", recommended_aspect: "3:4", top_pct: 0.09, bottom_pct: 0.18, right_pct: 0.12, max_duration_hint: "视频建议 ≤120s；图文 ≤9 张" },
-      shipinhao: { label: "视频号", recommended_aspect: "9:16", top_pct: 0.1, bottom_pct: 0.2, right_pct: 0.14, max_duration_hint: "建议 ≤120s" },
-      kuaishou: { label: "快手", recommended_aspect: "9:16", top_pct: 0.1, bottom_pct: 0.22, right_pct: 0.15, max_duration_hint: "建议 ≤90s" },
-      tiktok: { label: "TikTok", recommended_aspect: "9:16", top_pct: 0.11, bottom_pct: 0.24, right_pct: 0.16, max_duration_hint: "建议 15~60s" },
-      youtube: { label: "YouTube Shorts / 视频", recommended_aspect: "9:16", top_pct: 0.1, bottom_pct: 0.22, right_pct: 0.15, max_duration_hint: "Shorts ≤60s（或 ≤180s）" },
-      instagram: { label: "Instagram Reels", recommended_aspect: "9:16", top_pct: 0.12, bottom_pct: 0.24, right_pct: 0.15, max_duration_hint: "Reels ≤90s" },
-      bilibili: { label: "哔哩哔哩", recommended_aspect: "16:9", top_pct: 0.06, bottom_pct: 0.1, right_pct: 0.06, max_duration_hint: "无硬限制" },
-      twitter: { label: "X (Twitter)", recommended_aspect: "16:9", top_pct: 0.08, bottom_pct: 0.14, right_pct: 0.08, max_duration_hint: "常规 ≤140s" },
-      facebook: { label: "Facebook", recommended_aspect: "9:16", top_pct: 0.08, bottom_pct: 0.14, right_pct: 0.08, max_duration_hint: "Reels ≤90s" },
-      generic: { label: "通用画幅", recommended_aspect: "9:16", top_pct: 0.09, bottom_pct: 0.2, right_pct: 0.12, max_duration_hint: "建议 15~120s" },
-    },
-    ai_channels: demoAiChannels,
-    transcript_tts_reusable: { available: false },
-    resolved: {
-      tts: { ready: false, credentials_ready: false, enabled: false, source: "custom", provider: "siliconflow", model: "FunAudioLLM/CosyVoice2-0.5B", voice: "FunAudioLLM/CosyVoice2-0.5B:alex", label: "免配音原声重制模式" },
-      director: { ready: false, channel_name: "示例默认渠道", model: "" },
-      mediagen: { ready: false, video_ready: false, image_ready: false, ready_count: 0, default_video_channel_id: "", default_image_channel_id: "", label: "未配置 AI 生视频渠道（支持即梦 / 可灵 / MiniMax H3 / 聚合中转）" },
-      encoder: "h264_nvenc",
-    },
-  };
-  let demoRemixCanvasGraph = null;
-  function buildDemoRemixCanvasGraph() {
-    if (demoRemixCanvasGraph) return demoRemixCanvasGraph;
-    const scenes = demoRemixProject.spec.scenes || [];
-    const nodes = [
-      { id: "n_script", type: "script_hub", x: 40, y: 24, data: { title: demoRemixProject.title, aspect: "9:16", platform: "douyin", scenes_count: scenes.length, style_prompt: "电影级真实自然光影，主体清晰，画面干净无水印" } },
-      { id: "n_asset_global", type: "asset_ref", x: 360, y: 24, data: { title: "全局主体 / 产品参考图", role: "image_ref", path: "", preview_url: "", note: "上传角色定妆图或产品图，拖线连到分镜可锁一致性" } },
-    ];
-    const edges = [];
-    let prevId = "";
-    scenes.forEach((sc, idx) => {
-      const nid = `n_vid_${sc.id}`;
-      nodes.push({
-        id: nid, type: "video_gen", x: 40 + (idx % 3) * 320, y: 272 + Math.floor(idx / 3) * 304,
-        data: {
-          title: `#0${idx + 1} ${sc.label}`, scene_id: sc.id, narration: sc.narration.text,
-          prompt: sc.visual.shot_guide || sc.narration.text, negative_prompt: "",
-          channel_id: "", provider_type: "", model: "", aspect_ratio: "9:16", duration_sec: 5,
-          resolution: "", generate_audio: false, ref_inputs: [], active_task_id: null,
-          output_path: "", tail_frame_path: "", use_native_audio: false,
-        },
-      });
-      if (prevId) edges.push({ id: `e_chain_${prevId}_${nid}`, source: prevId, sourcePort: "tail_frame", target: nid, targetPort: "first_frame" });
-      edges.push({ id: `e_out_${nid}`, source: nid, sourcePort: "video", target: "n_compose", targetPort: "clips_in" });
-      prevId = nid;
-    });
-    nodes.push({ id: "n_compose", type: "compose_out", x: 40 + Math.min(3, Math.max(1, scenes.length)) * 320, y: 272, data: { title: "合片输出", target_platform: "douyin", aspect: "9:16", note: "汇总连入镜头并回写二创工程渲染成片或导出剪映" } });
-    demoRemixCanvasGraph = { version: 1, viewport: { x: 14, y: 24, zoom: 0.72 }, default_image_channel_id: "", default_image_model: "", nodes, edges };
-    return demoRemixCanvasGraph;
-  }
-  const demoRemixAssets = [
-    { id: 1, name: "女主 · 咖啡店日常穿搭", kind: "character", prompt_dna: "25岁东亚女性，齐肩深棕短发，米白色针织开衫，自然窗光电影感人像", voice_uri: "", notes: "示例角色资产（在线演示）", image_path: "", preview_url: "", created_at: iso(7200) + "Z", updated_at: iso(3600) + "Z" },
-    { id: 2, name: "手冲极简咖啡壶", kind: "product", prompt_dna: "哑光黑鹅颈手冲壶，胡桃木手柄，桌面自然光微距产品特写", voice_uri: "", notes: "示例产品资产（在线演示）", image_path: "", preview_url: "", created_at: iso(5400) + "Z", updated_at: iso(3200) + "Z" },
-  ];
   const demoNotificationEvents = [
     { key: "new_work", label: "主页新作品", desc: "主页监控发现新作品时提醒" },
     { key: "new_comment", label: "新评论提醒", desc: "评论监控捕获到新评论时提醒" },
@@ -305,6 +214,102 @@
       work: { play_count: "supported", like_count: "supported", comment_count: "supported", collect_count: "unsupported", share_count: "unsupported", note: "YouTube 单视频支持播放、点赞与评论追踪。" },
     },
   };
+  const demoMonitorNotifySchemas = {
+    monitor: {
+      kind: "monitor",
+      label: "主页作品监控",
+      event_key: "new_work",
+      event_label: "主页新作品",
+      default_max_items: 6,
+      default_text_limit: 60,
+      default_fields: ["platform", "media_type", "work_desc", "metrics", "publish_time", "work_url"],
+      fields: [
+        { key: "platform", label: "平台标签", desc: "标题显示平台名（如 [小红书]）", default: true },
+        { key: "media_type", label: "作品类型", desc: "标注 [视频] 或 [图集]", default: true },
+        { key: "work_desc", label: "作品标题/文案", desc: "作品描述正文摘要", default: true },
+        { key: "work_id", label: "作品 ID", desc: "平台作品/笔记唯一编号", default: false },
+        { key: "metrics", label: "互动数据", desc: "作品点赞数、评论数", default: true },
+        { key: "publish_time", label: "发布时间", desc: "作品发布时间戳（北京时间）", default: true },
+        { key: "duration", label: "视频时长", desc: "视频长度（秒/分秒）", default: false },
+        { key: "work_url", label: "作品直达链接", desc: "附带渠道原生直达链接 /「查看详情」按钮（不重复拼接正文）", default: true },
+        { key: "monitor_meta", label: "监控分组/标签", desc: "附带管理别名、分组与标签信息", default: false },
+      ],
+    },
+    comment: {
+      kind: "comment",
+      label: "评论监控",
+      event_key: "new_comment",
+      event_label: "新评论提醒",
+      default_max_items: 6,
+      default_text_limit: 60,
+      default_fields: ["platform", "work_desc", "work_id", "user_nickname", "comment_text", "ip_label", "comment_time", "work_url"],
+      fields: [
+        { key: "platform", label: "平台标签", desc: "标题显示平台名（如 [小红书]）", default: true },
+        { key: "work_desc", label: "所属作品标题", desc: "展示产生新评论的作品/笔记标题", default: true },
+        { key: "work_id", label: "所属作品 ID", desc: "展示作品/笔记编号", default: true },
+        { key: "user_nickname", label: "评论人昵称", desc: "发表评论的用户名称", default: true },
+        { key: "user_url", label: "评论人主页链接", desc: "附带评论发表者的主页直达链接（平台支持时显示）", default: false },
+        { key: "comment_text", label: "评论正文", desc: "新评论具体内容", default: true },
+        { key: "ip_label", label: "IP 属地", desc: "平台返回的评论用户地区标签", default: true },
+        { key: "like_count", label: "评论点赞数", desc: "该条评论当前获赞数", default: false },
+        { key: "comment_time", label: "评论时间", desc: "评论发表时间", default: true },
+        { key: "reply_tag", label: "回复标识", desc: "标注主评论或二级回复", default: false },
+        { key: "work_url", label: "作品直达链接", desc: "附带渠道原生直达链接 /「查看详情」按钮（不重复拼接正文）", default: true },
+        { key: "monitor_meta", label: "监控分组/标签", desc: "附带管理别名、分组与标签信息", default: false },
+      ],
+    },
+    danmaku: {
+      kind: "danmaku",
+      label: "弹幕监控",
+      event_key: "new_danmaku",
+      event_label: "新弹幕提醒",
+      default_max_items: 6,
+      default_text_limit: 60,
+      default_fields: ["platform", "work_desc", "video_time", "user_nickname", "danmaku_text", "work_url"],
+      fields: [
+        { key: "platform", label: "平台标签", desc: "标题显示平台名（抖音 / 哔哩哔哩）", default: true },
+        { key: "work_desc", label: "所属视频标题", desc: "产生新弹幕的视频标题", default: true },
+        { key: "work_id", label: "所属视频 ID", desc: "视频 BV 号或作品 ID", default: false },
+        { key: "video_time", label: "视频时间点", desc: "弹幕在播放进度条中的位置（如 01:25）", default: true },
+        { key: "user_nickname", label: "发送人昵称", desc: "发送弹幕的用户名称", default: true },
+        { key: "danmaku_text", label: "弹幕正文", desc: "弹幕内容", default: true },
+        { key: "like_count", label: "弹幕点赞数", desc: "该条弹幕点赞数", default: false },
+        { key: "send_time", label: "发送时间", desc: "弹幕发送时间戳", default: false },
+        { key: "work_url", label: "视频直达链接", desc: "附带渠道原生直达链接 /「查看详情」按钮（不重复拼接正文）", default: true },
+        { key: "monitor_meta", label: "监控分组/标签", desc: "附带管理别名、分组与标签信息", default: false },
+      ],
+    },
+    growth: {
+      kind: "growth",
+      label: "作品增长监控",
+      event_key: "work_growth",
+      event_label: "作品增长预警",
+      default_max_items: 12,
+      default_text_limit: 80,
+      default_fields: ["platform", "task_name", "work_title", "rule_label", "current_value", "delta_value", "rate_per_hour", "work_url"],
+      fields: [
+        { key: "platform", label: "平台标签", desc: "标题显示平台名", default: true },
+        { key: "task_name", label: "监控任务名", desc: "正文展示所属增长监控任务名", default: true },
+        { key: "work_title", label: "目标作品标题", desc: "命中预警的作品标题", default: true },
+        { key: "work_id", label: "目标作品 ID", desc: "作品唯一编号", default: false },
+        { key: "rule_label", label: "命中规则", desc: "触发本次预警的规则条件", default: true },
+        { key: "current_value", label: "当前指标值", desc: "作品当前播放/点赞/评论等数据", default: true },
+        { key: "delta_value", label: "本次新增增量", desc: "相邻两次采集的变化量及间隔", default: true },
+        { key: "rate_per_hour", label: "增长速率", desc: "每小时增长速度", default: true },
+        { key: "work_url", label: "作品直达链接", desc: "附带渠道原生直达链接 /「查看详情」按钮（不重复拼接正文）", default: true },
+        { key: "monitor_meta", label: "监控分组/标签", desc: "附带管理别名、分组与标签信息", default: false },
+      ],
+    },
+  };
+  function demoDefaultNotifyPayload(kind) {
+    const schema = demoMonitorNotifySchemas[kind] || demoMonitorNotifySchemas.monitor;
+    return {
+      title_prefix: "",
+      max_items: schema.default_max_items,
+      text_limit: schema.default_text_limit,
+      fields: [...schema.default_fields],
+    };
+  }
   const demoGrowthWatches = [
     {
       id: 901, platform: "douyin", platform_label: "抖音", scope_kind: "account",
@@ -316,6 +321,7 @@
       health_alert_enabled: true, zero_play_hours: 6.0, interval_seconds: 1800, enabled: true,
       notify_enabled: true, notify_channel_ids: [92],
       bound_channels: [{ id: 92, name: "飞书运营告警群（示例）", type: "feishu", enabled: true }],
+      notify_payload: demoDefaultNotifyPayload("growth"),
       repeat_interval_seconds: 3600, alert_on_baseline: false, merge_notifications: true,
       tracked_work_count: 2, snapshot_count: 12, alert_count: 1,
       last_scan_at: iso(900) + "Z", last_success_at: iso(900) + "Z", next_auto_run_at: iso(-900) + "Z",
@@ -336,6 +342,7 @@
       health_alert_enabled: false, zero_play_hours: 6.0, interval_seconds: 3600, enabled: true,
       notify_enabled: true, notify_channel_ids: [],
       bound_channels: [],
+      notify_payload: demoDefaultNotifyPayload("growth"),
       repeat_interval_seconds: 3600, alert_on_baseline: false, merge_notifications: true,
       tracked_work_count: 2, snapshot_count: 10, alert_count: 1,
       last_scan_at: iso(1500) + "Z", last_success_at: iso(1500) + "Z", next_auto_run_at: iso(-2100) + "Z",
@@ -446,30 +453,6 @@
       };
     });
   }
-  const demoRemixProject = {
-    id: 301, title: "把普通的一天剪成电影感 Vlog（示例工程）", source_kind: "monitor", source_id: 101,
-    platform: "douyin", target_platform: "douyin", aspect: "9:16", output_mode: "video",
-    recipe_id: "vertical_title_frame", brand_kit_id: "default", status: "draft",
-    source_duration_sec: 42.0, scenes_count: 3, last_output_path: "", updated_at: iso(300) + "Z", created_at: iso(900) + "Z",
-    spec: {
-      version: 1, project_title: "把普通的一天剪成电影感 Vlog（示例工程）", target_platform: "douyin",
-      output_mode: "video", recipe_id: "vertical_title_frame", brand_kit_id: "default", editing_style: "highlight_cut",
-      canvas: { aspect: "9:16", width: 1080, height: 1920, fps: 30, fit_mode: "blur_bg_card", quality_preset: "high", bg_color: "#141413", bg_blur_sigma: 28, safe_zone: "douyin" },
-      header_bar: { enabled: true, title: "手机拍出电影感 Vlog", subtitle: "3 个日常运镜与节奏留白技巧", theme: "clean_editorial", display_mode: "always", font_scale: 1.0, x_pct: 0.5, top_margin_pct: 0.10, width_pct: 0.89 },
-      footer_bar: { enabled: false, text: "", x_pct: 0.5, bottom_margin_pct: 0.14, font_scale: 1.0 },
-      watermark_masks: [], timing_strategy: "original_keep",
-      subtitles: { enabled: true, mode: "burn_ass", bilingual: false, style_preset: "douyin_bold_yellow", font_name: "Microsoft YaHei", font_size: 56, primary_color: "#FFFFFF", highlight_color: "#FACC15", outline_color: "#111827", box_bg_alpha: 0.45, x_pct: 0.5, y_pct: 0.74, max_chars_per_line: 14, highlight_keywords: ["电影感", "前 3 秒", "情绪转场"], erase_original: "none", erase_x_pct: 0.04, erase_y_pct: 0.68, erase_w_pct: 0.92, erase_h_pct: 0.16 },
-      audio_global: { bgm_path: "", bgm_volume: 0.18, bgm_ducking: true, normalize_lufs: true },
-      brand_assets: { logo_path: "", logo_corner: "top_right", logo_opacity: 0.85, intro_path: "", outro_path: "" },
-      cover: { mode: "auto_frame", frame_sec: 1.5, headline: "手机拍出电影感 Vlog", subheadline: "3 个节奏技巧", theme: "gold_dark" },
-      variant_policy: { enabled: false, speed_jitter_range: [1.01, 1.05], color_jitter: true, per_account_headline: false, strip_metadata: true },
-      scenes: [
-        { id: "sc_01", label: "黄金 3 秒反差钩子", enabled: true, visual: { kind: "title_card", source_path: "data/media/demo/work-001.mp4", start_sec: 0, end_sec: 5.5, speed: 1.0, zoom_ratio: 1.0, crop_x_bias: 0, crop_y_bias: -0.12, ken_burns: "zoom_in", color_preset: "clean_vivid", mirror: false, card_title: "质感 ≠ 昂贵器材", card_body: "决定生活 Vlog 电影感的，往往是前 3 秒的环境声与节奏留白。", shot_guide: "窗边自然光咖啡特写" }, audio_mode: "original_keep", original_volume: 1.0, narration: { text: "决定一条生活 Vlog 质感的，从来不是昂贵器材，而是前 3 秒的环境声和留白。", bilingual_text: "", language: "zh", voice: "", speed: 1.0, pause_after_sec: 0.18 }, callout: { enabled: true, text: "核心看点", position: "top_left" }, transition_out: { type: "smoothleft", duration_sec: 0.22 } },
-        { id: "sc_02", label: "三段情绪节奏推进", enabled: true, visual: { kind: "title_card", source_path: "data/media/demo/work-001.mp4", start_sec: 5.5, end_sec: 14.0, speed: 1.0, zoom_ratio: 1.15, crop_x_bias: 0, crop_y_bias: -0.12, ken_burns: "zoom_in", color_preset: "clean_vivid", mirror: false, card_title: "清晨 · 通勤 · 傍晚", card_body: "拆成三个 8 秒以内的情绪转场，保持统一暖色调。", shot_guide: "街景光影三连切" }, audio_mode: "original_keep", original_volume: 1.0, narration: { text: "把普通的一天拆成清晨、通勤与傍晚三个情绪转场，每段控制在 8 秒内。", bilingual_text: "", language: "zh", voice: "", speed: 1.0, pause_after_sec: 0.18 }, callout: { enabled: false, text: "", position: "top_left" }, transition_out: { type: "smoothleft", duration_sec: 0.22 } },
-        { id: "sc_03", label: "克制旁白收尾互动", enabled: true, visual: { kind: "title_card", source_path: "data/media/demo/work-001.mp4", start_sec: 14.0, end_sec: 22.0, speed: 1.0, zoom_ratio: 1.0, crop_x_bias: 0, crop_y_bias: -0.12, ken_burns: "zoom_out", color_preset: "warm_film", mirror: false, card_title: "手机也能拍出电影感", card_body: "用一句克制的旁白定调收尾，留一点余韵给观众。", shot_guide: "日落远景慢镜头" }, audio_mode: "original_keep", original_volume: 1.0, narration: { text: "最后用一句克制的旁白收尾，哪怕只用手机，也能把日常拍出电影感。", bilingual_text: "", language: "zh", voice: "", speed: 1.0, pause_after_sec: 0.18 }, callout: { enabled: false, text: "", position: "top_left" }, transition_out: { type: "none", duration_sec: 0.2 } },
-      ],
-    },
-  };
   function demoTranscriptRecord(overrides = {}) {
     const presetId = overrides.analysis_preset || "viral_breakdown";
     const presetObj = demoTranscriptPresets.find(p => p.id === presetId) || demoTranscriptPresets[0];
@@ -494,7 +477,7 @@
       polished_text: "决定一条生活 Vlog 质感的，从来不是昂贵器材，而是前 3 秒的环境声与节奏留白。\n\n把普通的一天拆成「清晨 / 通勤 / 傍晚」三个情绪转场，每段控制在 8 秒以内并统一色调，最后以一句克制的旁白收尾，用手机也能拍出电影感。",
       structured: {
         preset_kind: presetObj.output_kind || "viral_breakdown",
-        summary: "以「器材误区反转」开篇，给出三段式日常 Vlog 剪辑与情绪收尾方法，适合短视频口播复刻。",
+        summary: "以「器材误区反转」开篇，给出三段式日常 Vlog 剪辑与情绪收尾方法，结构清晰、完播钩子明确。",
         keywords: ["生活Vlog", "电影感剪辑", "前3秒钩子", "情绪转场"],
         hook: "反常识提问开场：「决定质感的不是器材，而是前 3 秒环境声和留白」，3 秒内建立好奇与共鸣。",
         pain_points: ["普通创作者误以为缺高端设备拍不出质感", "日常碎片素材堆砌缺乏叙事节奏"],
@@ -503,16 +486,6 @@
           { title: "互动与转化话术", content: "结尾引导收藏剪辑模板并在评论区提问「下期想看哪种调色」。" },
         ],
         comment_insights: "高赞评论普遍关注调色参数与免费音乐卡点技巧，适合作为下一期选题切入点。",
-        storyboard: [
-          { time: "00:00-00:11", visual: "窗边自然光咖啡特写 + 环境原声", lines: "决定一条生活 Vlog 质感的从来不是昂贵器材，而是前 3 秒的环境声和留白。", notes: "保留现场底噪，前 2 秒出大字钩子" },
-          { time: "00:11-00:27", visual: "清晨出门 / 地铁光影 / 傍晚街角三连切", lines: "把普通的一天拆成清晨、通勤与傍晚三个情绪转场，每段控制在 8 秒内。", notes: "按快门声卡点硬切" },
-          { time: "00:27-00:42", visual: "日落远景慢放 + 字幕收尾", lines: "最后用一句克制的旁白收尾，用手机也能把日常拍出电影感。", notes: "BGM 渐弱留白" },
-        ],
-        rewrite: {
-          title: "手机拍出电影感 Vlog：只需做好这 3 个节奏转场",
-          body: "别再纠结器材了！普通日常想要拍出电影感，核心只有三步：先用 3 秒真实环境声拉入氛围，再按清晨、通勤、傍晚切分三段轻节奏画面，最后用克制旁白定调收束。",
-          topics: ["Vlog剪辑", "手机摄影", "电影感", "创作干货"],
-        },
       },
       ...overrides,
     };
@@ -540,7 +513,7 @@
     schedule: {
       quiet_hours_enabled: false, quiet_hours_include_reads: false, quiet_hours_wake_jitter_minutes: 0,
       active_hours_start: 8, active_hours_end: 24,
-      account_check_interval_seconds: 1800, douyin_captcha_wait_seconds: 300,
+      account_check_interval_seconds: 7200, douyin_captcha_wait_seconds: 300,
       scan_jitter: 0.2, comment_jitter: 0.2, xhs_dm_poll_jitter: 0.3, initial_scan_spread_seconds: 15,
       native_write_gate_enabled: false, native_write_require_system_chrome: true,
       native_write_require_verified_proxy: true, native_write_proxy_max_age_seconds: 86400,
@@ -707,6 +680,8 @@
       alias: "重点内容源", group_name: "示例分组", tags: ["旅行", "日常"], account_id: account.id,
       content_count: platform === "xhs" ? 24 : 56, interval_seconds: 1800, download_enabled: true,
       media_filter: "all", video_quality: "highest", download_dir: "", last_scan_at: iso(900), enabled: true,
+      notify_enabled: true, notify_channel_ids: [], bound_channels: [],
+      notify_payload: demoDefaultNotifyPayload("monitor"),
     };
   }
 
@@ -720,7 +695,16 @@
   }
 
   function watches(platform) {
-    return [{ id: 21, platform, kind: "user", title: "示例账号近期作品", sec_uid: `DEMO_${platform.toUpperCase()}_WATCH`, alias: "重点评论区", group_name: "互动观察", tags: ["高互动"], mode: "public", comment_count: 18, interval_seconds: 1800, last_scan_at: iso(1200), enabled: true, recent_works: 5, recent_days: 7, max_scrolls: 6 }];
+    return [{
+      id: 21, platform, kind: "user", title: "示例账号近期作品", sec_uid: `DEMO_${platform.toUpperCase()}_WATCH`,
+      alias: "重点评论区", group_name: "互动观察", tags: ["高互动"], mode: "public",
+      comment_count: 18, interval_seconds: 1800, last_scan_at: iso(1200), enabled: true,
+      recent_works: 5, recent_days: 7, max_scrolls: 6,
+      baseline_only: false, max_comment_age_minutes: 0, comment_scope: "all",
+      exclude_author_self: false, include_keywords: [], exclude_keywords: [],
+      notify_enabled: true, notify_channel_ids: [], bound_channels: [],
+      notify_payload: demoDefaultNotifyPayload("comment"),
+    }];
   }
 
   function comments(platform) {
@@ -732,8 +716,13 @@
   }
 
   function danmakuWatches(platform = "douyin") {
-    return [{id:31,platform,kind:"video",title:platform === "bilibili" ? "示例投稿视频弹幕" : "示例短视频弹幕",alias:"内容反馈",mode:"public",enabled:true,
-      group_name:"互动观察",tags:[],interval_seconds:1800,danmaku_count:2,last_scan_at:iso(900)}];
+    return [{
+      id: 31, platform, kind: "video", title: platform === "bilibili" ? "示例投稿视频弹幕" : "示例短视频弹幕",
+      alias: "内容反馈", mode: "public", enabled: true,
+      group_name: "互动观察", tags: [], interval_seconds: 1800, danmaku_count: 2, last_scan_at: iso(900),
+      notify_enabled: true, notify_channel_ids: [], bound_channels: [],
+      notify_payload: demoDefaultNotifyPayload("danmaku"),
+    }];
   }
   function demoWatchSource(module,platform,watchId) {
     const watch = (module === "comments" ? watches(platform) : danmakuWatches(platform)).find(w=>String(w.id)===String(watchId));
@@ -877,7 +866,10 @@
       row("rednote", "dm_sync", "私信会话同步与发送", "", false, false, "海外版无国内 RWP 私信长连接与网页私信接口"),
       row("rednote", "follows", "关注/粉丝列表同步", "", false, false, "海外版暂未验证独立关注/粉丝列表读取通道"),
       row("kuaishou", "account_management", "作品/评论/关注/写入", "", false, true),
+      row("kuaishou", "dm_sync", "私信会话/历史同步", "", false, false, "快手普通账号网页端未开放完整私信收件箱，暂不支持自动同步；请点「打开浏览器收发」或使用快手 App"),
       row("shipinhao", "account_management", "作品/评论/发布", "", false, true),
+      row("shipinhao", "dm_sync", "私信会话/历史同步", "", false, false, "视频号网页端暂不支持私信会话同步，请在桌面微信中收发"),
+      row("tiktok", "dm_sync", "私信会话/历史同步", "", false, false, "TikTok 暂未开放网页私信同步，请点「打开浏览器收发」手动操作"),
       row("bilibili", "public_monitor", "搜索/空间/评论/XML弹幕读取", "bilibili_read_mode", true, true),
       row("bilibili", "account_works", "创作中心稿件/关注/粉丝读取", "bilibili_read_mode", true, true),
       row("bilibili", "dm_sync", "私信会话与 Broadcast 实时流", "bilibili_read_mode", true, true),
@@ -917,10 +909,45 @@
 
   function getData(url) {
     const path = url.pathname;
-    if (path === "/api/agent/settings") return { display_name:"", models:[], enabled:false, mcp_enabled:false, provider:"openai_compatible", base_url:"", model:"", api_key_set:false, tool_calling:true, output_token_parameter:"max_tokens", timeout_seconds:45, max_rounds:4, max_output_tokens:2048 };
-    if (path === "/api/agent/channels") return { active_channel_id:"default", channels:[{id:"default", display_name:"", models:[], enabled:false, mcp_enabled:false, provider:"openai_compatible", base_url:"", model:"", api_key_set:false, api_path_mode:"auto", tool_calling:true, output_token_parameter:"max_tokens", timeout_seconds:45, max_rounds:4, max_output_tokens:2048}] };
+    if (path === "/api/agent/settings") return { display_name:"", models:[], enabled:false, mcp_enabled:false, mcp_visual_enabled:false, mcp_write_enabled:false, local_media_dirs:[], provider:"openai_compatible", base_url:"", model:"", api_key_set:false, tool_calling:true, output_token_parameter:"max_tokens", timeout_seconds:60, max_rounds:6, max_output_tokens:4096, reasoning_mode:"default", thinking_budget:1024 };
+    if (path === "/api/agent/channels") return { active_channel_id:"default", channels:[{id:"default", display_name:"", models:[], enabled:false, mcp_enabled:false, mcp_visual_enabled:false, mcp_write_enabled:false, local_media_dirs:[], provider:"openai_compatible", base_url:"", model:"", api_key_set:false, api_path_mode:"auto", tool_calling:true, output_token_parameter:"max_tokens", timeout_seconds:60, max_rounds:6, max_output_tokens:4096, reasoning_mode:"default", thinking_budget:1024}] };
     if (path === "/api/agent/runs") return [];
     if (path === "/api/agent/context") return { accounts:{accounts:[]}, tasks:{tasks:[]}, metrics:{accounts:0, task_status_counts:{}} };
+    if (path === "/api/media-library" || path === "/api/agent/media-library") {
+      const pf = (url.searchParams.get("platform") || "").trim().toLowerCase();
+      const sourceKind = (url.searchParams.get("source_kind") || "").trim().toLowerCase();
+      const mediaType = (url.searchParams.get("media_type") || "").trim().toLowerCase();
+      const q = (url.searchParams.get("q") || "").trim().toLowerCase();
+      const offset = Math.max(0, Number(url.searchParams.get("offset") || 0));
+      const limit = Math.max(1, Math.min(60, Number(url.searchParams.get("limit") || 24)));
+      const catalog = [
+        {
+          source_kind: "monitor", source_id: 301, platform: "douyin",
+          title: "手机电影感剪辑示范 · 城市露营 Vlog（示例素材）", media_type: "video",
+          files: [{ ref: "monitor:301:0:demo01", name: "demo_camping_vlog.mp4", path: "data/media/demo/demo_camping_vlog.mp4", media_type: "video", size_bytes: 18420000, url: "", uses: [] }],
+          local_files: ["data/media/demo/demo_camping_vlog.mp4"], primary_path: "data/media/demo/demo_camping_vlog.mp4",
+          cover_url: "", like_count: 1860, created_at: iso(1800) + "Z",
+        },
+        {
+          source_kind: "collection", source_id: 401, platform: "xhs",
+          title: "周末露营装备清单图文合集（示例素材）", media_type: "images",
+          files: [
+            { ref: "collection:401:0:demo02", name: "camp_gear_01.jpg", path: "data/media/keyword-collections/camp_gear_01.jpg", media_type: "images", size_bytes: 420000, url: "", uses: [] },
+            { ref: "collection:401:1:demo03", name: "camp_gear_02.jpg", path: "data/media/keyword-collections/camp_gear_02.jpg", media_type: "images", size_bytes: 390000, url: "", uses: [] },
+          ],
+          local_files: ["data/media/keyword-collections/camp_gear_01.jpg", "data/media/keyword-collections/camp_gear_02.jpg"],
+          primary_path: "data/media/keyword-collections/camp_gear_01.jpg",
+          cover_url: "", like_count: 920, created_at: iso(3600) + "Z",
+        },
+      ].filter(it =>
+        (!pf || it.platform === pf)
+        && (!sourceKind || it.source_kind === sourceKind)
+        && (!mediaType || it.media_type === mediaType)
+        && (!q || `${it.title} ${it.primary_path}`.toLowerCase().includes(q))
+      );
+      const sliced = catalog.slice(offset, offset + limit);
+      return { items: sliced, count: sliced.length, next_offset: offset + limit < catalog.length ? offset + limit : null };
+    }
     const platform = url.searchParams.get("platform") || "douyin";
     if (path === "/api/overview/summary") return {
       platform, accounts: accounts.filter(item => item.platform === platform).length,
@@ -1083,33 +1110,6 @@
     if (/^\/api\/transcripts\/batches\/\d+$/.test(path)) {
       const bid = Number(path.split("/").pop() || 1);
       return { id: bid, name: "在线演示批量文案提取", platform: "", source_kind: "monitor", items: [], preset_id: "clean_copy", total_count: 1, done_count: 1, failed_count: 0, skipped_count: 0, status: "done", cancel_requested: false, error: "" };
-    }
-    if (path === "/api/remix/settings") return demoRemixSettings;
-    if (path === "/api/remix/recipes") return { items: demoRemixRecipes };
-    if (path === "/api/remix/brand-kits") return { items: demoBrandKits };
-    if (path === "/api/remix/projects") return { items: [demoRemixProject], total: 1, page: 1, page_size: 20, pages: 1 };
-    if (/^\/api\/remix\/projects\/\d+\/canvas$/.test(path)) return { ok: true, graph: buildDemoRemixCanvasGraph(), tasks: [] };
-    if (/^\/api\/remix\/projects\/\d+$/.test(path)) return demoRemixProject;
-    if (path === "/api/remix/mediagen/tasks") return { items: [], page: 1, page_size: 20, total: 0, pages: 1, has_prev: false, has_next: false };
-    if (path === "/api/remix/assets") {
-      const kind = (url.searchParams.get("kind") || "").trim().toLowerCase();
-      const q = (url.searchParams.get("q") || "").trim().toLowerCase();
-      const filtered = demoRemixAssets.filter(a => (!kind || a.kind === kind) && (!q || `${a.name} ${a.prompt_dna}`.toLowerCase().includes(q)));
-      const pageSize = Math.max(1, Number(url.searchParams.get("page_size") || 20));
-      const total = filtered.length, pages = Math.max(1, Math.ceil(total / pageSize));
-      const page = Math.max(1, Math.min(pages, Number(url.searchParams.get("page") || 1)));
-      return { ok: true, items: filtered.slice((page - 1) * pageSize, page * pageSize), page, page_size: pageSize, total, pages, has_prev: page > 1, has_next: page < pages };
-    }
-    if (path === "/api/remix/jobs") return { items: [], page: 1, page_size: 20, total: 0, pages: 1, has_prev: false, has_next: false };
-    if (/^\/api\/remix\/jobs\/\d+$/.test(path)) return { id: Number(path.split("/").pop() || 1), project_id: demoRemixProject.id, status: "done", progress: 100, phase_label: "在线演示占位任务", output_path: "" };
-    if (path === "/api/remix/replicate/candidates") {
-      return {
-        items: contents("douyin").map((c, idx) => ({
-          uid: `monitor:${c.id}`, source_kind: "monitor", source_id: c.id, platform: "douyin",
-          title: c.desc, author_name: "示例创作者", like_count: c.like_count, comment_count: 28,
-          duration_sec: 42, has_transcript: idx === 0, cover_url: c.cover_url || "",
-        })),
-      };
     }
     if (/^\/api\/accounts\/\d+\/channels\/publish-meta$/.test(path)) {
       return {
@@ -1343,7 +1343,11 @@
     }
     if (path === "/api/share-download/history") return shareHistory;
     if (/^\/api\/share-download\/history\/\d+\/preview$/.test(path)) return { media_type: "video", cover_url: "", medias: [] };
-    if (path === "/api/notifications/meta") return { channel_types: ["feishu", "dingtalk", "bark", "telegram"], events: demoNotificationEvents };
+    if (path === "/api/notifications/meta") return {
+      channel_types: ["feishu", "dingtalk", "bark", "telegram"],
+      events: demoNotificationEvents,
+      monitor_notify_schemas: demoMonitorNotifySchemas,
+    };
     if (path === "/api/notifications/history") return {
       items: demoNotificationHistory,
       stats: { total_24h: demoNotificationHistory.length, ok_24h: demoNotificationHistory.filter(r => r.ok).length, failed_24h: demoNotificationHistory.filter(r => !r.ok).length },
@@ -1361,13 +1365,19 @@
     if (path === "/api/webhooks/stats") return { total_24h: 1, delivered_24h: 1, failed_24h: 0, skipped_24h: 0, pending_total: 0, failed_total: 0 };
     if (path === "/api/webhooks") return demoWebhookSubscriptions;
     if (path === "/api/webhook-events") return demoWebhookEventLogs;
-    if (path === "/api/settings") return {
-      download_dir: demoGeneralSettings.download_dir, video_quality: demoGeneralSettings.video_quality,
-      download_cover: demoGeneralSettings.download_cover,
-      ai_enabled: demoAiConfig.enabled, ai_base_url: "", ai_model: demoAiConfig.resolved.model,
-      ai_temperature: String(demoAiConfig.temperature), ai_prompt: demoAiConfig.custom_prompt,
-      ai_api_key_set: false, ai_config: demoAiConfig, ai_channels: demoAiChannels,
-    };
+    if (path === "/api/settings") {
+      const dlInfo = demoDownloadDirInfo(demoGeneralSettings.download_dir);
+      return {
+        download_dir: dlInfo.configured_dir || "./data/media",
+        download_dir_configured: dlInfo.configured_dir,
+        download_dir_info: dlInfo,
+        video_quality: demoGeneralSettings.video_quality,
+        download_cover: demoGeneralSettings.download_cover,
+        ai_enabled: demoAiConfig.enabled, ai_base_url: "", ai_model: demoAiConfig.resolved.model,
+        ai_temperature: String(demoAiConfig.temperature), ai_prompt: demoAiConfig.custom_prompt,
+        ai_api_key_set: false, ai_config: demoAiConfig, ai_channels: demoAiChannels,
+      };
+    }
     if (path === "/api/channels/protocol/status" || path === "/api/channels/protocol/config") return channelsProtoPayload();
     if (path === "/api/douyin/open-cli/status") return douyinCliPayload();
     if (path === "/api/channels/protocol/discover") return { endpoints: [], wechat_processes: [], bridge: channelsProtoPayload().bridge };
@@ -1515,18 +1525,8 @@
             transcript_id: null, transcript_status: "", transcript_preset: "", transcript_error: "", transcript_source: "",
           });
         });
-      if (!validPf || validPf === demoRemixProject.target_platform) {
-        allItems.push({
-          uid: `remix:${demoRemixProject.id}`, source_kind: "remix", id: demoRemixProject.id, platform: demoRemixProject.target_platform, aweme_id: `remix_${demoRemixProject.id}`,
-          desc: demoRemixProject.title, author_name: "二创工坊", group_name: demoRemixProject.recipe_id, source_label: "二创成品",
-          media_type: "video", cover_url: "", duration: Math.round(demoRemixProject.source_duration_sec || 42),
-          like_count: 0, comment_count: 0, play_count: 0, download_status: "done",
-          local_ready: true, local_path: "media/remix/demo-output.mp4", create_time: now - 300, captured_at: demoRemixProject.updated_at,
-          transcript_id: null, transcript_status: "", transcript_preset: "", transcript_error: "", transcript_source: "",
-        });
-      }
       const visibleItems = allItems.filter(it => !demoDeletedMediaUids.has(it.uid));
-      const sourceCounts = { monitor: 0, collection: 0, own: 0, share: 0, local: 0, remix: 0 };
+      const sourceCounts = { monitor: 0, collection: 0, own: 0, share: 0, local: 0 };
       visibleItems.forEach(it => {
         if (Object.prototype.hasOwnProperty.call(sourceCounts, it.source_kind)) sourceCounts[it.source_kind] += 1;
       });
@@ -1567,16 +1567,6 @@
       const base = contents("douyin")[0] || { id: 1, desc: "示例作品详情文案", cover_url: "", like_count: 520 };
       const reqId = Number(url.searchParams.get("id") || base.id);
       const reqKind = url.searchParams.get("source_kind") || "monitor";
-      if (reqKind === "remix") {
-        return {
-          source_kind: "remix", id: reqId, platform: demoRemixProject.target_platform, aweme_id: `remix_${reqId}`,
-          desc: demoRemixProject.title, cover_url: "", media_type: "video",
-          like_count: 0, comment_count: 0, local_path: "media/remix/demo-output.mp4", local_file_paths: ["media/remix/demo-output.mp4"],
-          local_medias: [], remote_medias: [], source_url: "", can_repost: true,
-          transcript: null,
-          comments: [],
-        };
-      }
       if (reqKind === "share") {
         const sh = shareHistory.find(s => Number(s.id) === reqId) || shareHistory[0];
         return {
@@ -1656,7 +1646,7 @@
         status: "normal", status_label: "正常", status_tone: "success", risk_level: 0,
         reason: "未检测到风险信号", cooldown_until: null, cooldown_remaining_seconds: 0,
         next_probe_at: null, recovery_successes: 0, recovery_target: 3, last_risk_at: null,
-        last_operation_at: null, manual_review_required: false, retry_not_before: null,
+        last_operation_at: null, manual_review_required: false, verification_url: "", retry_not_before: null,
         operation_not_before: null, session_rest_until: null, session_operation_count: 0,
         last_operation_kind: "", proxy: a.has_proxy ? "127.0.0.1:****" : "", proxy_status: a.has_proxy ? "ok" : "direct",
         proxy_warning: "", network_key: a.has_proxy ? "proxy:demo" : "direct",
@@ -1788,10 +1778,197 @@
     if (path === "/api/channels/protocol/config" || path === "/api/channels/protocol/bridge/start" || path === "/api/channels/protocol/bridge/stop") {
       return getData(new URL("/api/channels/protocol/status", window.location.href));
     }
+    function demoBuildXhsPair(kind, itemId, xsecToken, xsecSource, locale, keepToken) {
+      const qs = new URLSearchParams();
+      if (keepToken && xsecToken) {
+        qs.set("xsec_token", xsecToken);
+        if (xsecSource) qs.set("xsec_source", xsecSource);
+      }
+      const q = qs.toString() ? `?${qs.toString()}` : "";
+      const loc = locale === "en" ? "en" : "zh";
+      const xhsUrl = kind === "user"
+        ? `https://www.xiaohongshu.com/user/profile/${itemId}${q}`
+        : `https://www.xiaohongshu.com/explore/${itemId}${q}`;
+      const rednoteUrl = kind === "user"
+        ? `https://www.rednote.com/${loc}/user/profile/${itemId}${q}`
+        : `https://www.rednote.com/${loc}/discovery/item/${itemId}${q}`;
+      return { xhsUrl, rednoteUrl };
+    }
+    function demoParseXhsFamily(rawUrl) {
+      let u;
+      try { u = new URL(rawUrl); } catch (_) { return null; }
+      const host = (u.hostname || "").toLowerCase();
+      const isXhs = host === "xiaohongshu.com" || host.endsWith(".xiaohongshu.com");
+      const isRn = host === "rednote.com" || host.endsWith(".rednote.com");
+      const isShort = host === "xhslink.com" || host.endsWith(".xhslink.com") || host === "rednote.link" || host.endsWith(".rednote.link");
+      if (!isXhs && !isRn && !isShort) return null;
+      const srcPf = isRn || host.endsWith("rednote.link") ? "rednote" : "xhs";
+      const xsecToken = (u.searchParams.get("xsec_token") || "").trim();
+      const xsecSource = (u.searchParams.get("xsec_source") || "").trim();
+      if (isShort) return { isShort: true, sourcePlatform: srcPf, kind: "unknown", itemId: "", xsecToken, xsecSource };
+      const p = u.pathname || "";
+      const mProfileNote = p.match(/\/user\/profile\/[0-9a-fA-F]{24}\/([0-9a-fA-F]{24})(?:\/|$)/);
+      const mNote = p.match(/\/(?:explore|discovery\/item|item|note)\/([0-9a-fA-F]{24})(?:\/|$)/i);
+      const mUser = p.match(/\/user\/profile\/([0-9a-fA-F]{24})(?:\/|$)/i);
+      if (mProfileNote || mNote) {
+        return { isShort: false, sourcePlatform: srcPf, kind: "video", itemId: (mProfileNote || mNote)[1], xsecToken, xsecSource };
+      }
+      if (mUser) {
+        return { isShort: false, sourcePlatform: srcPf, kind: "user", itemId: mUser[1], xsecToken, xsecSource };
+      }
+      return { isShort: false, sourcePlatform: srcPf, kind: "unknown", itemId: "", xsecToken, xsecSource };
+    }
+    if (path === "/api/links/convert") {
+      const text = String(body.raw_input || "").trim();
+      const mode = String(body.target_platform || "auto").trim().toLowerCase();
+      const keepToken = body.keep_xsec_token !== false;
+      const locale = String(body.rednote_locale || "zh").trim().toLowerCase() === "en" ? "en" : "zh";
+      const cap = Math.max(1, Math.min(Number(body.limit || 30) || 30, 30));
+      if (!text) {
+        return { ok: false, count: 0, success_count: 0, failed_count: 0, target_platform: mode, items: [], error: "请粘贴至少一条链接、完整分享文案或 24 位 ID" };
+      }
+      const urls = [...new Set((text.match(/https?:\/\/[^\s"'<>，。！？；、）】》]+/gi) || []).map(u => u.replace(/[.,，。!！?？)）\]】>"']+$/, "")))].slice(0, cap);
+      const items = [];
+      if (urls.length) {
+        urls.forEach((rawUrl, idx) => {
+          const parsed = demoParseXhsFamily(rawUrl);
+          if (parsed) {
+            const srcName = parsed.sourcePlatform === "rednote" ? "海外小红书" : "小红书";
+            const dstPf = mode === "rednote" || mode === "xhs"
+              ? mode
+              : mode === "expand"
+              ? parsed.sourcePlatform
+              : (parsed.sourcePlatform === "xhs" ? "rednote" : "xhs");
+            const dstName = dstPf === "rednote" ? "海外小红书" : "小红书";
+            if (parsed.isShort) {
+              items.push({
+                ok: false, index: idx, original_url: rawUrl, expanded_url: rawUrl, short_expanded: false,
+                source_platform: parsed.sourcePlatform, source_platform_name: srcName,
+                source_kind: "short_link", source_label: `${srcName}短链`,
+                target_platform: dstPf, target_platform_name: dstName,
+                target_kind: "unknown", kind_label: "", item_id: "",
+                has_xsec_token: false, xsec_token: "", xsec_source: "",
+                converted_url: "", xhs_url: "", rednote_url: "",
+                convertible_pair: true, changed: false, summary: "",
+                error: "静态在线演示无法跨站请求短链跳转，请粘贴完整 xiaohongshu.com / rednote.com 链接或 24 位 ID 体验，或在本地运行 CreatorHub 自动展开短链。",
+              });
+              return;
+            }
+            if (!parsed.itemId) {
+              items.push({
+                ok: false, index: idx, original_url: rawUrl, expanded_url: rawUrl, short_expanded: false,
+                source_platform: parsed.sourcePlatform, source_platform_name: srcName,
+                source_kind: "full_url", source_label: `${srcName}链接`,
+                target_platform: dstPf, target_platform_name: dstName,
+                target_kind: "unknown", kind_label: "", item_id: "",
+                has_xsec_token: Boolean(parsed.xsecToken), xsec_token: parsed.xsecToken, xsec_source: parsed.xsecSource,
+                converted_url: "", xhs_url: "", rednote_url: "",
+                convertible_pair: true, changed: false, summary: "",
+                error: "未识别到 24 位笔记或主页 ID，请粘贴完整笔记/创作者主页链接",
+              });
+              return;
+            }
+            const { xhsUrl, rednoteUrl } = demoBuildXhsPair(parsed.kind, parsed.itemId, parsed.xsecToken, parsed.xsecSource, locale, keepToken);
+            const convertedUrl = dstPf === "rednote" ? rednoteUrl : xhsUrl;
+            const kindLabel = parsed.kind === "user" ? "创作者主页" : "单条笔记";
+            items.push({
+              ok: true, index: idx, original_url: rawUrl, expanded_url: rawUrl, short_expanded: false,
+              source_platform: parsed.sourcePlatform, source_platform_name: srcName,
+              source_kind: "full_url", source_label: `${srcName}${kindLabel}`,
+              target_platform: dstPf, target_platform_name: dstName,
+              target_kind: parsed.kind, kind_label: kindLabel, item_id: parsed.itemId,
+              has_xsec_token: Boolean(keepToken && parsed.xsecToken),
+              xsec_token: keepToken ? parsed.xsecToken : "",
+              xsec_source: keepToken ? parsed.xsecSource : "",
+              converted_url: convertedUrl, xhs_url: xhsUrl, rednote_url: rednoteUrl,
+              convertible_pair: true, changed: convertedUrl !== rawUrl,
+              summary: dstPf === parsed.sourcePlatform ? `已规范化为${dstName}${kindLabel}链接` : `已从${srcName}转化为${dstName}${kindLabel}链接`,
+              error: "",
+            });
+            return;
+          }
+          if (mode === "rednote" || mode === "xhs") {
+            const dstName = mode === "rednote" ? "海外小红书" : "小红书";
+            items.push({
+              ok: false, index: idx, original_url: rawUrl, expanded_url: rawUrl, short_expanded: false,
+              source_platform: "generic", source_platform_name: "其他站点",
+              source_kind: "full_url", source_label: "其他站点链接",
+              target_platform: mode, target_platform_name: dstName,
+              target_kind: "unknown", kind_label: "", item_id: "",
+              has_xsec_token: false, xsec_token: "", xsec_source: "",
+              converted_url: "", xhs_url: "", rednote_url: "",
+              convertible_pair: false, changed: false, summary: "",
+              error: "仅小红书（xiaohongshu.com / xhslink.com）与海外小红书（rednote.com）之间支持双向互转",
+            });
+            return;
+          }
+          items.push({
+            ok: true, index: idx, original_url: rawUrl, expanded_url: rawUrl, short_expanded: false,
+            source_platform: "generic", source_platform_name: "其他站点",
+            source_kind: "full_url", source_label: "分享链接",
+            target_platform: "generic", target_platform_name: "其他站点",
+            target_kind: "unknown", kind_label: "", item_id: "",
+            has_xsec_token: false, xsec_token: "", xsec_source: "",
+            converted_url: rawUrl, xhs_url: "", rednote_url: "",
+            convertible_pair: false, changed: false, summary: "已清洗并提取链接（静态演示模式）", error: "",
+          });
+        });
+      } else {
+        const bareIds = [...new Set(text.split(/[\s,，;；]+/).map(s => s.trim()).filter(s => /^[0-9a-fA-F]{24}$/.test(s)))].slice(0, cap);
+        if (!bareIds.length) {
+          return { ok: false, count: 0, success_count: 0, failed_count: 0, target_platform: mode, items: [], error: "未识别到有效链接或 24 位小红书 ID，请检查粘贴内容" };
+        }
+        const dstPf = mode === "xhs" ? "xhs" : "rednote";
+        const dstName = dstPf === "rednote" ? "海外小红书" : "小红书";
+        bareIds.forEach((bid, idx) => {
+          const notePair = demoBuildXhsPair("video", bid, "", "", locale, false);
+          const profPair = demoBuildXhsPair("user", bid, "", "", locale, false);
+          items.push({
+            ok: true, index: idx, original_url: bid, expanded_url: bid, short_expanded: false,
+            source_platform: "xhs", source_platform_name: "小红书 / 海外小红书 ID",
+            source_kind: "bare_id", source_label: "24 位 ID",
+            target_platform: dstPf, target_platform_name: dstName,
+            target_kind: "ambiguous", kind_label: "24 位 ID（笔记或主页）", item_id: bid,
+            has_xsec_token: false, xsec_token: "", xsec_source: "",
+            converted_url: dstPf === "rednote" ? notePair.rednoteUrl : notePair.xhsUrl,
+            xhs_url: notePair.xhsUrl, rednote_url: notePair.rednoteUrl,
+            profile_xhs_url: profPair.xhsUrl, profile_rednote_url: profPair.rednoteUrl,
+            convertible_pair: true, changed: true,
+            summary: "纯 24 位 ID 已生成笔记与主页两套链接（不含 xsec_token，若受限请优先使用原分享链接）",
+            error: "",
+          });
+        });
+      }
+      const okCnt = items.filter(it => it.ok).length;
+      return {
+        ok: okCnt > 0, count: items.length, success_count: okCnt, failed_count: items.length - okCnt,
+        target_platform: mode, items,
+        error: okCnt > 0 ? "" : (items[0]?.error || "链接转化失败"),
+      };
+    }
     if (path === "/api/targets/detect") {
       const text = String(body.raw_input || "").trim();
       const pf = String(body.platform || "douyin").toLowerCase();
-      const isVideo = /\/video\/|\/explore\/|\/short-video\/|\/BV[0-9A-Za-z]+|\/status\/|\/p\/|\/reel\/|\/watch|youtu\.be\/|\/shorts\//i.test(text);
+      const parsedXhs = (pf === "xhs" || pf === "rednote") ? demoParseXhsFamily(text) : null;
+      if (parsedXhs && !parsedXhs.isShort && parsedXhs.itemId) {
+        const pair = demoBuildXhsPair(parsedXhs.kind, parsedXhs.itemId, parsedXhs.xsecToken, parsedXhs.xsecSource, "zh", true);
+        const convertedUrl = pf === "rednote" ? pair.rednoteUrl : pair.xhsUrl;
+        const cross = parsedXhs.sourcePlatform !== pf;
+        const srcName = parsedXhs.sourcePlatform === "rednote" ? "海外小红书" : "小红书";
+        const kindLabel = parsedXhs.kind === "user" ? "创作者主页" : "单条笔记";
+        return {
+          ok: true, mismatch: false, platform: pf, platform_name: platformName[pf] || pf,
+          cleaned: convertedUrl, resolved_url: convertedUrl, original_url: text,
+          short_expanded: false, converted: cross || convertedUrl !== text,
+          converted_cross_platform: cross, converted_from_platform: parsedXhs.sourcePlatform,
+          converted_from_label: `${srcName}${kindLabel}`,
+          conversion_summary: cross ? `已自动从${srcName}转化为${platformName[pf] || pf}链接` : "",
+          has_xsec_token: Boolean(parsedXhs.xsecToken), item_id: parsedXhs.itemId,
+          target_kind: parsedXhs.kind, kind_label: kindLabel,
+          can_extract_creator: false, is_bili_opus: false, links: [],
+        };
+      }
+      const isVideo = /\/video\/|\/explore\/|\/discovery\/item\/|\/short-video\/|\/BV[0-9A-Za-z]+|\/status\/|\/p\/|\/reel\/|\/watch|youtu\.be\/|\/shorts\//i.test(text);
       const isUser = /\/user\/|\/profile\/|space\.bilibili\.com\/|\/@[^/\s]+|\/channel\/|\/groups\//i.test(text);
       const target_kind = isVideo ? "video" : isUser ? "user" : "unknown";
       const kind_label = target_kind === "video" ? "单条作品" : target_kind === "user" ? "创作者主页" : "";
@@ -1799,6 +1976,7 @@
       return {
         ok: Boolean(text), mismatch: false, platform: pf, platform_name: platformName[pf] || pf,
         cleaned: text, resolved_url: text, short_expanded: false,
+        converted: false, converted_cross_platform: false,
         target_kind, kind_label, can_extract_creator: false, is_bili_opus, links: [],
       };
     }
@@ -1901,12 +2079,72 @@
       const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(n => n > 0) : [];
       return { ok: true, deleted: ids.length, deleted_ids: ids, skipped_running: [] };
     }
+    if (path === "/api/monitors/batch") {
+      const rawItems = Array.isArray(body.url_or_secuids) ? body.url_or_secuids.filter(Boolean) : [];
+      const pf = String(body.platform || "douyin").toLowerCase();
+      const created = rawItems.slice(0, 10).map((raw, idx) => ({ ...monitor(pf), id: 100 + idx, nickname: `示例批量主页 ${idx + 1}`, sec_uid: String(raw).slice(0, 48) }));
+      return { ok: true, total: rawItems.length, created: created.length, skipped_duplicate: 0, failed: 0, items: created, errors: [] };
+    }
+    if (path === "/api/comment-watches/batch") {
+      const rawItems = Array.isArray(body.url_or_ids) ? body.url_or_ids.filter(Boolean) : [];
+      const pf = String(body.platform || "douyin").toLowerCase();
+      const created = rawItems.slice(0, 10).map((raw, idx) => ({ ...watches(pf)[0], id: 200 + idx, title: `示例批量评论监控 ${idx + 1}`, sec_uid: String(raw).slice(0, 48) }));
+      return { ok: true, total: rawItems.length, created: created.length, skipped_duplicate: 0, failed: 0, items: created, errors: [] };
+    }
+    if (path === "/api/monitors/batch-update" || path === "/api/comment-watches/batch-update") {
+      const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(n => n > 0) : [];
+      return { ok: true, updated: ids.length, skipped: 0, errors: [] };
+    }
     if (path === "/api/monitors/batch-delete" || path === "/api/comment-watches/batch-delete" || path === "/api/danmaku-watches/batch-delete") {
       const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(n => n > 0) : [];
       return { ok: true, deleted: ids.length };
     }
     if (path === "/api/accounts/keepalive-all") return { ok: true, platform: "all", queued: accounts.length, pending_total: accounts.length };
     if (/^\/api\/accounts\/\d+\/keepalive$/.test(path)) return { ok: true, status: "active", refreshed: false, message: "在线演示：会话状态正常" };
+    if (path === "/api/settings/download-dir/inspect") {
+      return demoDownloadDirInfo(body.path);
+    }
+    if (path === "/api/settings/download-dir/pick") {
+      return { ok: false, canceled: false, supported: false, error: "在线演示模式不支持调用本机文件夹选择弹窗，请在本地运行 CreatorHub 后使用。" };
+    }
+    if (path === "/api/settings/download-dir/open") {
+      const dlInfo = demoDownloadDirInfo(body.path || demoGeneralSettings.download_dir);
+      return { ok: true, path: dlInfo.effective_dir, note: "在线演示模式仅预览路径" };
+    }
+    if (path === "/api/publish/preflight" || path === "/api/matrix/publish-preflight") {
+      const isMatrix = path === "/api/matrix/publish-preflight";
+      const ids = isMatrix
+        ? (Array.isArray(body.account_ids) && body.account_ids.length ? body.account_ids : [accounts[0].id])
+        : [Number(body.account_id || accounts[0].id)];
+      const stagger = isMatrix ? Math.max(0, Number(body.stagger_minutes || 0)) : 0;
+      const rows = ids.map((aid, idx) => {
+        const acc = accounts.find(a => a.id === Number(aid)) || accounts[0];
+        const pf = acc ? acc.platform : (body.platform || "douyin");
+        const visList = DEMO_PUBLISH_VISIBILITIES[pf] || ["public"];
+        const vis = visList.includes(body.visibility) ? body.visibility : visList[0];
+        const mediaPaths = Array.isArray(body.media_paths) ? body.media_paths : [];
+        const draft = Boolean(body.save_as_draft);
+        return {
+          account_id: acc ? acc.id : Number(aid),
+          platform: pf,
+          name: acc ? (acc.alias || acc.nickname) : `账号 #${aid}`,
+          status: "ok",
+          mode: draft ? "local" : (body.publish_action || "publish"),
+          issues: [],
+          title: String(body.title || ""),
+          visibility: vis,
+          media_type: body.media_type || "video",
+          platform_default_visibility: visList.length === 1,
+          media_count: mediaPaths.length,
+          has_cover: Boolean(body.cover_path),
+          scheduled_at: body.scheduled_at || null,
+          timezone: (acc && acc.timezone_id) || "Asia/Shanghai",
+          delay_minutes: stagger * idx,
+          relative: !body.scheduled_at,
+        };
+      });
+      return { rows, warnings: [], visibility_options: DEMO_PUBLISH_VISIBILITIES, ok: rows.length > 0 };
+    }
     if (path === "/api/settings/ai-test") return { ok: false, error: "在线演示模式不连接外部大模型接口，请在本地运行后测试" };
     if (path === "/api/settings/ai-migrate-to-channel") return { ok: true, ai_channels: demoAiChannels };
     if (path === "/api/notifications/test-draft" || /^\/api\/notifications\/history\/\d+\/resend$/.test(path)) {
@@ -1917,10 +2155,27 @@
     }
     if (path === "/api/growth-watches/parse-link") {
       const text = String(body.text || "").trim();
-      const pf = String(body.platform || "douyin").trim().toLowerCase() || "douyin";
-      const isWork = /\/video\/|\/explore\/|\/BV[0-9A-Za-z]+|\/watch|youtu\.be\/|\/status\/|\/reel\//i.test(text);
+      const prefPf = String(body.preferred_platform || "").trim().toLowerCase();
+      const pf = String(body.platform || prefPf || "douyin").trim().toLowerCase() || "douyin";
+      const parsedXhs = (pf === "xhs" || pf === "rednote") ? demoParseXhsFamily(text) : null;
+      if (parsedXhs && !parsedXhs.isShort && parsedXhs.itemId) {
+        const pair = demoBuildXhsPair(parsedXhs.kind, parsedXhs.itemId, parsedXhs.xsecToken, parsedXhs.xsecSource, "zh", true);
+        const scopeKind = parsedXhs.kind === "user" ? "creator" : "work";
+        const targetUrl = pf === "rednote" ? pair.rednoteUrl : pair.xhsUrl;
+        return {
+          ok: true, platform: pf, platform_label: platformName[pf] || pf,
+          converted: parsedXhs.sourcePlatform !== pf || targetUrl !== text,
+          source_platform: parsedXhs.sourcePlatform,
+          scope_kind: scopeKind, target_id_ref: parsedXhs.itemId, target_url: targetUrl,
+          title: scopeKind === "work" ? `${platformName[pf] || pf}笔记 ${parsedXhs.itemId.slice(0, 8)}` : `${platformName[pf] || pf}博主 ${parsedXhs.itemId.slice(0, 8)}`,
+          avatar: "", xsec_token: parsedXhs.xsecToken, object_nonce_id: "", author_unique_id: "",
+          capabilities: (demoGrowthCaps[pf] || demoGrowthCaps.douyin)[scopeKind],
+        };
+      }
+      const isWork = /\/video\/|\/explore\/|\/discovery\/item\/|\/BV[0-9A-Za-z]+|\/watch|youtu\.be\/|\/status\/|\/reel\//i.test(text);
       return {
         ok: true, platform: pf, platform_label: platformName[pf] || pf,
+        converted: false, source_platform: pf,
         scope_kind: isWork ? "work" : "creator",
         target_id_ref: isWork ? "7400001" : "DEMO_CREATOR",
         target_url: text || "https://www.douyin.com/video/7400001",
@@ -2050,53 +2305,6 @@
       } catch (_) {}
       return new Response(JSON.stringify({ ...demoTranscriptSettings }), { status: 200, headers: { "Content-Type": "application/json; charset=utf-8" } });
     }
-    if (method === "GET" && /^\/api\/remix\/projects\/\d+\/subtitles\.srt$/.test(url.pathname)) {
-      const srt = (demoRemixProject.spec.scenes || []).map((sc, idx) => {
-        const s = Number(sc.visual && sc.visual.start_sec || idx * 6);
-        const e = Number(sc.visual && sc.visual.end_sec || (idx + 1) * 6);
-        const fmt = sec => {
-          const ms = Math.round((sec % 1) * 1000);
-          const total = Math.floor(sec);
-          const hh = String(Math.floor(total / 3600)).padStart(2, "0");
-          const mm = String(Math.floor((total % 3600) / 60)).padStart(2, "0");
-          const ss = String(total % 60).padStart(2, "0");
-          return `${hh}:${mm}:${ss},${String(ms).padStart(3, "0")}`;
-        };
-        return `${idx + 1}\n${fmt(s)} --> ${fmt(e)}\n${(sc.narration && sc.narration.text) || sc.label || ""}`;
-      }).join("\n\n") + "\n";
-      return new Response(srt, {
-        status: 200,
-        headers: {
-          "Content-Type": "application/x-subrip; charset=utf-8",
-          "Content-Disposition": 'attachment; filename="creatorhub_remix_demo.srt"',
-        },
-      });
-    }
-    if (method === "PUT" && url.pathname === "/api/remix/settings") {
-      try {
-        const body = JSON.parse(init && init.body ? init.body : "{}");
-        Object.assign(demoRemixSettings, body);
-      } catch (_) {}
-      return new Response(JSON.stringify({ ...demoRemixSettings }), { status: 200, headers: { "Content-Type": "application/json; charset=utf-8" } });
-    }
-    if (method === "PUT" && /^\/api\/remix\/projects\/\d+\/canvas$/.test(url.pathname)) {
-      try {
-        const body = JSON.parse(init && init.body ? init.body : "{}");
-        if (body && body.graph) demoRemixCanvasGraph = body.graph;
-      } catch (_) {}
-      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json; charset=utf-8" } });
-    }
-    if (method === "PUT" && /^\/api\/remix\/projects\/\d+$/.test(url.pathname)) {
-      try {
-        const body = JSON.parse(init && init.body ? init.body : "{}");
-        if (body.spec) demoRemixProject.spec = body.spec;
-        if (body.title) demoRemixProject.title = body.title;
-      } catch (_) {}
-      return new Response(JSON.stringify({ ...demoRemixProject }), { status: 200, headers: { "Content-Type": "application/json; charset=utf-8" } });
-    }
-    if (url.pathname.startsWith("/api/remix/") && method !== "GET") {
-      return new Response(JSON.stringify({ detail: "在线演示模式仅展示画布排版与分镜编辑交互；真实 FFmpeg 渲染、AI 导演与配音合成请在本地运行 CreatorHub 后使用。" }), { status: 400, headers: { "Content-Type": "application/json; charset=utf-8" } });
-    }
     if (method === "PUT" && /^\/api\/transcripts\/\d+$/.test(url.pathname)) {
       let body = {};
       try { body = JSON.parse(init && init.body ? init.body : "{}"); } catch (_) {}
@@ -2133,12 +2341,26 @@
       return new Response(JSON.stringify({
         ok: true,
         use_bundled: true,
-        app_version: "0.12.0 (demo)",
+        app_version: "0.14.1 (demo)",
         source: "bundled",
         remote_enabled: false,
         remote_status: "disabled",
         remote_error: "",
         read_state: { last_seen_seq: 0, last_seen_revision: "", read_ids: [] },
+      }), { status: 200, headers: { "Content-Type": "application/json; charset=utf-8" } });
+    }
+    if (method === "POST" && /^\/api\/accounts\/\d+\/open-browser$/.test(url.pathname)) {
+      const targetUrl = String(url.searchParams.get("url") || "").trim();
+      return new Response(JSON.stringify({
+        ok: true,
+        login_scope: "read",
+        login_state: "ok",
+        logged_out: false,
+        opened_verification_url: Boolean(targetUrl),
+        environment_check_only: false,
+        environment_check_opened: false,
+        environment_check_error: "",
+        environment_check: null,
       }), { status: 200, headers: { "Content-Type": "application/json; charset=utf-8" } });
     }
     if (method === "PUT" && url.pathname === "/api/external-browsers/adspower/config") {
@@ -2182,7 +2404,7 @@
     if (method === "PUT" && url.pathname === "/api/settings") {
       try {
         const body = JSON.parse(init && init.body ? init.body : "{}");
-        if (typeof body.download_dir === "string" && body.download_dir.trim()) demoGeneralSettings.download_dir = body.download_dir.trim();
+        if (typeof body.download_dir === "string") demoGeneralSettings.download_dir = body.download_dir.trim();
         if (typeof body.video_quality === "string" && body.video_quality.trim()) demoGeneralSettings.video_quality = body.video_quality.trim();
         if (typeof body.download_cover === "boolean") demoGeneralSettings.download_cover = body.download_cover;
       } catch (_) {}

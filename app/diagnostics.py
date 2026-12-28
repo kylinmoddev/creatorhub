@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,7 @@ import re
 import sys
 import zipfile
 
-from sqlalchemy import DateTime, func, or_, type_coerce
+from sqlalchemy import func, or_
 from sqlmodel import select
 
 from app import runtime as app_runtime
@@ -36,26 +36,25 @@ from app.logging_setup import (
 from app.models import (
     AccountActionTask,
     AccountOperationLog,
+    AccountRiskState,
     BrowserRuntime,
     CommentTask,
     CommentWatch,
-    ContentMediaCleanup,
     DanmakuWatch,
     DouyinAccount,
+    FeedCollectionTask,
     KeywordCollectionJob,
     MonitorTarget,
     ProxyPool,
     PublishTask,
     RiskEvent,
+    WorkGrowthWatch,
 )
 from app.runtime_tools import find_ffmpeg, find_node
 from app.settings import get_setting
 
 
 def detect_app_version() -> str:
-    revision = os.environ.get("CREATORHUB_BUILD_ID", "")
-    if re.fullmatch(r"[a-f0-9]{7,40}", revision):
-        return f"source {revision[:12]}"
     root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
     ver_file = root / "desktop-version.txt"
     if ver_file.is_file():
@@ -196,6 +195,15 @@ def _runtime_dependencies() -> dict[str, Any]:
     except Exception:
         open_browser_ids = sorted(app_runtime.open_browsers.keys())
 
+    resident_headed_info = {"count": 0, "keys": [], "platforms": {}}
+    if app_runtime.browser is not None and callable(
+        getattr(app_runtime.browser, "active_headed_context_summary", None)
+    ):
+        try:
+            resident_headed_info = app_runtime.browser.active_headed_context_summary()
+        except Exception:
+            pass
+
     eng = app_runtime.engine
     last_tick = getattr(eng, "_last_loop_tick_at", None) if eng is not None else None
     pub_sem = getattr(eng, "_publish_sem", None) if eng is not None else None
@@ -227,53 +235,10 @@ def _runtime_dependencies() -> dict[str, Any]:
         "browser_manager_ready": app_runtime.browser is not None,
         "open_headed_browsers": len(open_browser_ids),
         "open_headed_browser_account_ids": open_browser_ids,
+        "resident_headed_browsers": int(resident_headed_info.get("count") or 0),
+        "resident_headed_browser_platforms": resident_headed_info.get("platforms") or {},
         "channels_proxy": channels_proxy_info,
         "channels_wmpf_bridge": channels_bridge_info,
-    }
-
-
-def build_job_diagnostics(*, now: datetime | None = None) -> dict[str, Any]:
-    """Report the local queue and recent worker progress without account details."""
-    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
-    engine = app_runtime.engine
-    monitor_tick = getattr(engine, "_last_loop_tick_at", None)
-    publish_tick = getattr(engine, "_last_publish_tick_at", None)
-    scheduler = getattr(engine, "_publish_scheduler_task", None)
-    ready_at = type_coerce(func.min(func.max(
-        PublishTask.created_at,
-        func.coalesce(PublishTask.scheduled_at, PublishTask.created_at),
-        func.coalesce(PublishTask.next_allowed_at, PublishTask.created_at),
-    )), DateTime())
-    with get_session() as session:
-        cleanup_counts = dict(session.exec(
-            select(ContentMediaCleanup.last_error, func.count())
-            .group_by(ContentMediaCleanup.last_error)).all())
-        status_counts = dict(session.exec(
-            select(PublishTask.status, func.count()).where(PublishTask.archived == False)
-            .group_by(PublishTask.status)).all())
-        due_count, oldest = session.exec(
-            select(func.count(PublishTask.id), ready_at).where(
-                PublishTask.archived == False,
-                PublishTask.status == "pending",
-                or_(PublishTask.scheduled_at.is_(None), (
-                    (PublishTask.scheduled_at_is_utc == True) & (PublishTask.scheduled_at <= now))),
-                or_(PublishTask.next_allowed_at.is_(None), PublishTask.next_allowed_at <= now),
-            )).one()
-
-    def since(value):
-        return max(0, int((now - value).total_seconds())) if value is not None else None
-
-    return {
-        "monitor_running": bool(getattr(engine, "_running", False)),
-        "monitor_last_tick_seconds": since(monitor_tick),
-        "publish_scheduler_running": bool(scheduler is not None and not scheduler.done()),
-        "publish_last_tick_seconds": since(publish_tick),
-        "publish_due": due_count,
-        "publish_oldest_due_seconds": since(oldest),
-        "publish_failed": status_counts.get("failed", 0),
-        "publish_uncertain": status_counts.get("uncertain", 0),
-        "file_cleanup_pending": sum(cleanup_counts.values()),
-        "file_cleanup_reasons": cleanup_counts,
     }
 
 
@@ -288,9 +253,33 @@ def build_diagnostic_summary() -> dict[str, Any]:
     task_stats: dict[str, Any] = {}
 
     try:
+        rc = app_runtime.cfg.risk_control
+        cooldown_active = bool(rc.enabled and getattr(rc, "cooldown_enabled", True))
+        pacing_active = bool(rc.enabled and getattr(rc, "pacing_enabled", True))
         with get_session() as session:
+            risk_states = {
+                row.account_id: row
+                for row in session.exec(select(AccountRiskState)).all()
+            }
             for acc in session.exec(select(DouyinAccount).order_by(DouyinAccount.id)).all():
+                rs = risk_states.get(acc.id) if acc.id is not None else None
                 paused = bool(acc.write_paused_until and acc.write_paused_until > now_utc)
+                manual_review = bool(rs and rs.manual_review_required and cooldown_active)
+                cooldown_until = (
+                    rs.cooldown_until.isoformat(timespec="seconds") + "Z"
+                    if (rs and cooldown_active and rs.cooldown_until and rs.cooldown_until > now_utc)
+                    else None
+                )
+                retry_not_before = (
+                    rs.retry_not_before.isoformat(timespec="seconds") + "Z"
+                    if (rs and cooldown_active and rs.retry_not_before and rs.retry_not_before > now_utc)
+                    else None
+                )
+                session_rest_until = (
+                    rs.session_rest_until.isoformat(timespec="seconds") + "Z"
+                    if (rs and pacing_active and rs.session_rest_until and rs.session_rest_until > now_utc)
+                    else None
+                )
                 accounts_anon.append({
                     "account_id": acc.id,
                     "platform": acc.platform,
@@ -301,6 +290,17 @@ def build_diagnostic_summary() -> dict[str, Any]:
                     "has_cookie_or_state": bool(acc.storage_state or acc.creator_storage_state or acc.cookie),
                     "has_proxy": bool(acc.proxy),
                     "proxy_status": acc.proxy_status,
+                    "risk_level": int(rs.risk_level or 0) if (rs and cooldown_active) else 0,
+                    "manual_review_required": manual_review,
+                    "manual_review_reason": sanitize_for_export(rs.manual_review_reason, extra_secrets=secrets)[:200]
+                    if (manual_review and rs and rs.manual_review_reason)
+                    else "",
+                    "risk_reason": sanitize_for_export(rs.last_risk_reason, extra_secrets=secrets)[:200]
+                    if (rs and cooldown_active and rs.last_risk_reason)
+                    else "",
+                    "cooldown_until": cooldown_until,
+                    "retry_not_before": retry_not_before,
+                    "session_rest_until": session_rest_until,
                     "write_paused": paused,
                     "write_pause_reason": sanitize_for_export(acc.write_pause_reason, extra_secrets=secrets)[:200]
                     if acc.write_pause_reason
@@ -325,6 +325,18 @@ def build_diagnostic_summary() -> dict[str, Any]:
                 "danmaku_watches_enabled": int(
                     session.exec(
                         select(func.count()).select_from(DanmakuWatch).where(DanmakuWatch.enabled == True)  # noqa: E712
+                    ).one()
+                    or 0
+                ),
+                "growth_watches_enabled": int(
+                    session.exec(
+                        select(func.count()).select_from(WorkGrowthWatch).where(WorkGrowthWatch.enabled == True)  # noqa: E712
+                    ).one()
+                    or 0
+                ),
+                "feed_tasks_enabled": int(
+                    session.exec(
+                        select(func.count()).select_from(FeedCollectionTask).where(FeedCollectionTask.enabled == True)  # noqa: E712
                     ).one()
                     or 0
                 ),
@@ -494,6 +506,83 @@ def collect_recent_issues(*, limit: int = 30) -> dict[str, Any]:
                     "last_scan_at": mon.last_scan_at.isoformat(timespec="seconds") + "Z" if mon.last_scan_at else None,
                     "error": clean(mon.last_error, 400),
                 })
+
+            for cw in session.exec(
+                select(CommentWatch)
+                .where(CommentWatch.last_error != "")
+                .order_by(CommentWatch.id.desc())
+                .limit(15)
+            ).all():
+                failed_tasks.append({
+                    "kind": "comment_watch",
+                    "id": cw.id,
+                    "platform": cw.platform,
+                    "account_id": cw.account_id,
+                    "watch_kind": cw.kind,
+                    "mode": cw.mode,
+                    "enabled": cw.enabled,
+                    "last_scan_at": cw.last_scan_at.isoformat(timespec="seconds") + "Z" if cw.last_scan_at else None,
+                    "error": clean(cw.last_error, 400),
+                })
+
+            for dw in session.exec(
+                select(DanmakuWatch)
+                .where(DanmakuWatch.last_error != "")
+                .order_by(DanmakuWatch.id.desc())
+                .limit(15)
+            ).all():
+                failed_tasks.append({
+                    "kind": "danmaku_watch",
+                    "id": dw.id,
+                    "platform": dw.platform,
+                    "account_id": dw.account_id,
+                    "watch_kind": dw.kind,
+                    "mode": dw.mode,
+                    "enabled": dw.enabled,
+                    "last_scan_at": dw.last_scan_at.isoformat(timespec="seconds") + "Z" if dw.last_scan_at else None,
+                    "error": clean(dw.last_error, 400),
+                })
+
+            for gw in session.exec(
+                select(WorkGrowthWatch)
+                .where(WorkGrowthWatch.last_error != "")
+                .order_by(WorkGrowthWatch.id.desc())
+                .limit(15)
+            ).all():
+                failed_tasks.append({
+                    "kind": "growth_watch",
+                    "id": gw.id,
+                    "platform": gw.platform,
+                    "account_id": gw.account_id,
+                    "scope_kind": gw.scope_kind,
+                    "enabled": gw.enabled,
+                    "last_scan_at": gw.last_scan_at.isoformat(timespec="seconds") + "Z" if gw.last_scan_at else None,
+                    "error": clean(gw.last_error, 400),
+                })
+
+            for ft in session.exec(
+                select(FeedCollectionTask)
+                .where(
+                    or_(
+                        FeedCollectionTask.last_error != "",
+                        FeedCollectionTask.auto_paused_reason != "",
+                        FeedCollectionTask.blocked_reason != "",
+                    )
+                )
+                .order_by(FeedCollectionTask.id.desc())
+                .limit(15)
+            ).all():
+                failed_tasks.append({
+                    "kind": "feed_collection",
+                    "id": ft.id,
+                    "platform": ft.platform,
+                    "account_id": ft.account_id or None,
+                    "feed_channel": ft.feed_channel,
+                    "enabled": ft.enabled,
+                    "blocked_signal": clean(ft.blocked_signal, 120),
+                    "last_scan_at": ft.last_scan_at.isoformat(timespec="seconds") + "Z" if ft.last_scan_at else None,
+                    "error": clean(ft.last_error or ft.auto_paused_reason or ft.blocked_reason, 400),
+                })
     except Exception as exc:
         return {"query_error": clean(repr(exc))}
 
@@ -514,6 +603,8 @@ def build_clipboard_report(note: str = "") -> str:
 
     accs = summary.get("accounts_health") or []
     invalid_accs = [a for a in accs if a.get("status") != "active"]
+    manual_review_accs = [a for a in accs if a.get("manual_review_required")]
+    cooldown_accs = [a for a in accs if a.get("cooldown_until")]
     paused_accs = [a for a in accs if a.get("write_paused")]
 
     open_ids = deps.get("open_headed_browser_account_ids") or []
@@ -522,6 +613,11 @@ def build_clipboard_report(note: str = "") -> str:
         if open_ids
         else ""
     )
+    resident_cnt = int(deps.get("resident_headed_browsers") or 0)
+    resident_pf = deps.get("resident_headed_browser_platforms") or {}
+    if resident_cnt > 0:
+        pf_desc = ",".join(f"{k}:{v}" for k, v in sorted(resident_pf.items()))
+        open_hint += f" · 常驻后台浏览器={resident_cnt}({pf_desc})" if pf_desc else f" · 常驻后台浏览器={resident_cnt}"
     lines: list[str] = [
         "### CreatorHub 问题排查摘要",
         f"- **生成时间**: {summary['generated_at']} (运行 {env['uptime_seconds']}s)",
@@ -531,20 +627,43 @@ def build_clipboard_report(note: str = "") -> str:
         f"Node={'OK' if deps['node_available'] else '缺失'} · "
         f"FFmpeg={'OK' if deps['ffmpeg_available'] else '缺失'} · "
         f"引擎={'运行中' if deps['engine_running'] else '未启动'}{open_hint}",
-        f"- **账号概览**: 共 {len(accs)} 个账号（登录失效 {len(invalid_accs)} 个，风控暂停写入 {len(paused_accs)} 个）",
+        f"- **账号概览**: 共 {len(accs)} 个账号（登录失效 {len(invalid_accs)} 个，待人工验证 {len(manual_review_accs)} 个，风险冷却 {len(cooldown_accs)} 个，写入暂停 {len(paused_accs)} 个）",
     ]
+
+    risk_restricted = [
+        a for a in accs
+        if a.get("manual_review_required") or a.get("cooldown_until") or a.get("retry_not_before")
+    ]
+    if risk_restricted:
+        lines.append("\n**风控受限账号**:")
+        for a in risk_restricted[:8]:
+            flags: list[str] = []
+            if a.get("manual_review_required"):
+                flags.append("待人工验证")
+            if a.get("cooldown_until"):
+                flags.append(f"冷却至 {a['cooldown_until']}")
+            if a.get("retry_not_before"):
+                flags.append(f"网络退避至 {a['retry_not_before']}")
+            detail = a.get("risk_reason") or a.get("manual_review_reason") or a.get("write_pause_reason") or ""
+            lines.append(
+                f"- 账号 `#{a.get('account_id')}` ({a.get('platform', '-')}) [{' / '.join(flags)}]"
+                + (f" -> {detail}" if detail else "")
+            )
 
     clean_note = sanitize_for_export(note.strip(), extra_secrets=secrets)[:1000] if note and note.strip() else ""
     if clean_note:
         lines.append(f"- **用户问题描述**: {clean_note}")
 
-    failed_tasks = (issues.get("failed_tasks") or [])[:6]
+    failed_tasks = (issues.get("failed_tasks") or [])[:8]
     if failed_tasks:
-        lines.append("\n**近期失败/异常任务 (最多 6 条)**:")
+        lines.append("\n**近期失败/异常任务 (最多 8 条)**:")
         for item in failed_tasks:
+            status_val = item.get("status")
+            if not status_val and "enabled" in item:
+                status_val = "enabled" if item.get("enabled") else "disabled"
             lines.append(
                 f"- `[{item['kind']}#{item['id']}]` {item.get('platform', '-')} "
-                f"(账号#{item.get('account_id') or '-'}, status={item.get('status', '-')}) -> {item.get('error', '')}"
+                f"(账号#{item.get('account_id') or '-'}, status={status_val or '-'}) -> {item.get('error', '')}"
             )
 
     warn_entries = get_memory_handler().query(level="warn", limit=12)

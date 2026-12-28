@@ -10,8 +10,16 @@ from sqlmodel import select
 
 from app.browser import fetch_facebook_post_detail, fetch_rednote_note_detail, fetch_twitter_tweet_detail, fetch_xhs_note_detail, fetch_youtube_video_detail
 from app.db import get_session
+from app.services.task_liveness import is_task_live
 from app.engine.monitor_helpers import MAX_AUTO_RETRY, _loads, _loads_list, _tiktok_download_session, log
-from app.models import ContentRecord, DouyinAccount, FeedWork, KeywordCollectionContent, MonitorTarget
+from app.models import CommentWatch, ContentRecord, DanmakuWatch, DouyinAccount, MonitorTarget
+from app.monitor_notify import (
+    format_new_comment_notification,
+    format_new_danmaku_notification,
+    format_new_work_notification,
+    parse_channel_ids_json,
+    parse_notify_payload_json,
+)
 from app.notifier import broadcast_notification
 from app.pacing import download_stagger
 from app.platforms.bilibili import BilibiliClient, cookie_map_from_state as bili_cookie_map
@@ -85,61 +93,170 @@ class MediaDownloadMixin:
         aweme_id: str = "",
         platform: str = "",
         watch_id: int | None = None,
+        xsec_token: str = "",
+        author_unique_id: str = "",
+        source_url: str = "",
     ):
-        title = f"评论监控 · {target_name} 有 {len(comments)} 条新评论"
-        work_ids = _collect_comment_work_ids(aweme_id, comments)
-        body = _format_comment_notification_body(
-            work_desc, comments, aweme_id=aweme_id
-        )
-        webhook_extra: dict[str, object] = {
+        channel_ids: list[int] = []
+        payload_cfg: dict | None = None
+        watch_meta: dict[str, object] = {
+            "watch_id": watch_id,
+            "platform": platform,
             "target_name": target_name,
-            "work_desc": work_desc or "",
-            "aweme_id": work_ids[0] if len(work_ids) == 1 else str(aweme_id or "").strip(),
-            "work_ids": work_ids,
-            "new_count": len(comments),
+            "alias": "",
+            "group_name": "",
+            "tags": [],
+            "sec_uid": "",
+            "xsec_token": xsec_token,
         }
-        if platform:
-            webhook_extra["platform"] = platform
         if watch_id is not None:
-            webhook_extra["watch_id"] = watch_id
+            with get_session() as s:
+                w = s.get(CommentWatch, watch_id)
+                if w is not None:
+                    if not bool(getattr(w, "notify_enabled", True)):
+                        return
+                    channel_ids = parse_channel_ids_json(getattr(w, "notify_channel_ids_json", "[]"))
+                    payload_cfg = parse_notify_payload_json("comment", getattr(w, "notify_payload_json", "{}"))
+                    watch_meta.update({
+                        "platform": str(platform or w.platform or ""),
+                        "target_name": w.alias or target_name or w.title or w.aweme_id or w.sec_uid,
+                        "alias": str(w.alias or ""),
+                        "group_name": str(w.group_name or ""),
+                        "tags": _loads_list(w.tags),
+                        "sec_uid": str(w.sec_uid or ""),
+                        "xsec_token": str(xsec_token or w.xsec_token or ""),
+                    })
+        title, body, url, webhook_extra = format_new_comment_notification(
+            watch_meta,
+            work_desc,
+            comments,
+            payload_cfg,
+            aweme_id=str(aweme_id or ""),
+            xsec_token=str(xsec_token or ""),
+            author_unique_id=str(author_unique_id or ""),
+            source_url=str(source_url or ""),
+        )
         try:
             await broadcast_notification(
                 "new_comment",
                 title,
                 body,
                 level="info",
+                url=url,
+                channel_ids=channel_ids or None,
                 webhook_payload=webhook_extra,
             )
         except Exception as e:
             log.warning("评论通知失败: %s", e)
 
-    async def _notify_danmaku(self, target_name: str, work_desc: str,
-                              danmakus: list):
-        title = f"弹幕监控 · {target_name} 有 {len(danmakus)} 条新弹幕"
-        lines = [f"作品：{(work_desc or '')[:20]}"]
-        for item in danmakus[:6]:
-            point = int(item.get("video_time_ms") or 0) // 1000
-            stamp = f"{point // 60}:{point % 60:02d}"
-            lines.append(f"· [{stamp}] {item.get('user_nickname') or '用户'}: "
-                         f"{(item.get('text') or '')[:40]}")
-        if len(danmakus) > 6:
-            lines.append(f"… 等共 {len(danmakus)} 条")
+    async def _notify_danmaku(
+        self,
+        target_name: str,
+        work_desc: str,
+        danmakus: list,
+        *,
+        aweme_id: str = "",
+        platform: str = "douyin",
+        watch_id: int | None = None,
+    ):
+        channel_ids: list[int] = []
+        payload_cfg: dict | None = None
+        watch_meta: dict[str, object] = {
+            "watch_id": watch_id,
+            "platform": platform,
+            "target_name": target_name,
+            "alias": "",
+            "group_name": "",
+            "tags": [],
+        }
+        if watch_id is not None:
+            with get_session() as s:
+                w = s.get(DanmakuWatch, watch_id)
+                if w is not None:
+                    if not bool(getattr(w, "notify_enabled", True)):
+                        return
+                    channel_ids = parse_channel_ids_json(getattr(w, "notify_channel_ids_json", "[]"))
+                    payload_cfg = parse_notify_payload_json("danmaku", getattr(w, "notify_payload_json", "{}"))
+                    watch_meta.update({
+                        "platform": str(platform or w.platform or "douyin"),
+                        "target_name": w.alias or target_name or w.title or w.aweme_id or w.sec_uid,
+                        "alias": str(w.alias or ""),
+                        "group_name": str(w.group_name or ""),
+                        "tags": _loads_list(w.tags),
+                    })
+        title, body, url, webhook_extra = format_new_danmaku_notification(
+            watch_meta,
+            work_desc,
+            danmakus,
+            payload_cfg,
+            aweme_id=str(aweme_id or ""),
+        )
         try:
-            await broadcast_notification("new_danmaku", title, "\n".join(lines), level="info")
+            await broadcast_notification(
+                "new_danmaku",
+                title,
+                body,
+                level="info",
+                url=url,
+                channel_ids=channel_ids or None,
+                webhook_payload=webhook_extra,
+            )
         except Exception as e:
             log.warning("弹幕通知失败: %s", e)
 
-    async def _notify_new(self, target_name: str, awemes: list):
-        """有新作品时推送到订阅了新作品事件的通知渠道。"""
-        title = f"主页作品监控 · {target_name} 新增 {len(awemes)} 个作品"
-        lines = []
-        for aw in awemes[:6]:
-            tag = "图集" if aw.media_type == "images" else "视频"
-            lines.append(f"· [{tag}] {(aw.desc or aw.aweme_id)[:30]}")
-        if len(awemes) > 6:
-            lines.append(f"… 等共 {len(awemes)} 个")
+    async def _notify_new(
+        self,
+        target_name: str,
+        awemes: list,
+        *,
+        target_id: int | None = None,
+        platform: str = "",
+        tokens_by_id: dict[str, tuple[str, str]] | None = None,
+    ):
+        """有新作品时按该监控配置的渠道与内容字段推送通知。"""
+        channel_ids: list[int] = []
+        payload_cfg: dict | None = None
+        target_meta: dict[str, object] = {
+            "target_id": target_id,
+            "platform": platform,
+            "target_name": target_name,
+            "alias": "",
+            "group_name": "",
+            "tags": [],
+            "sec_uid": "",
+        }
+        if target_id is not None:
+            with get_session() as s:
+                t = s.get(MonitorTarget, target_id)
+                if t is not None:
+                    if not bool(getattr(t, "notify_enabled", True)):
+                        return
+                    channel_ids = parse_channel_ids_json(getattr(t, "notify_channel_ids_json", "[]"))
+                    payload_cfg = parse_notify_payload_json("monitor", getattr(t, "notify_payload_json", "{}"))
+                    target_meta.update({
+                        "platform": str(platform or t.platform or ""),
+                        "target_name": t.alias or target_name or t.nickname or t.sec_uid,
+                        "alias": str(t.alias or ""),
+                        "group_name": str(t.group_name or ""),
+                        "tags": _loads_list(t.tags),
+                        "sec_uid": str(t.sec_uid or ""),
+                    })
+        title, body, url, webhook_extra = format_new_work_notification(
+            target_meta,
+            awemes,
+            payload_cfg,
+            tokens_by_id=tokens_by_id,
+        )
         try:
-            await broadcast_notification("new_work", title, "\n".join(lines), level="info")
+            await broadcast_notification(
+                "new_work",
+                title,
+                body,
+                level="info",
+                url=url,
+                channel_ids=channel_ids or None,
+                webhook_payload=webhook_extra,
+            )
         except Exception as e:
             log.warning("通知发送失败: %s", e)
 
@@ -182,71 +299,32 @@ class MediaDownloadMixin:
             extra=extra,
         )
 
-    @staticmethod
-    def _can_auto_retry_download(record: ContentRecord, target_ids: set[int]) -> bool:
-        if record.target_id not in target_ids or (record.retry_count or 0) >= MAX_AUTO_RETRY:
-            return False
-        if record.platform in {"xhs", "rednote"}:
-            media = _loads(record.media_json)
-            return isinstance(media, list) and any(
-                isinstance(item, dict) and isinstance(item.get("url"), str)
-                and item["url"].strip() for item in media
-            )
-        return True
-
-    def _settle_interrupted_downloads(
-        self, session, *, target_id: int | None = None, allow_retry: bool = True,
-    ) -> list[int]:
-        """Release orphaned monitor downloads using the regular retry queue when eligible."""
-        inflight = getattr(self, "_manual_dl_inflight", set())
-        task_map = getattr(self, "_content_download_tasks", {})
-        rows = select(ContentRecord).where(ContentRecord.download_status.in_(("pending", "downloading")))
-        if target_id is not None:
-            rows = rows.where(ContentRecord.target_id == target_id)
-        records = session.exec(rows).all()
-        targets = set(session.exec(select(MonitorTarget.id)).all()) if records and allow_retry else set()
-        settled_ids = []
-        for record in records:
-            rid = record.id
-            live = task_map.get(rid)
-            if rid is None or rid in inflight or (live is not None and not live.done()):
-                continue
-            retry = allow_retry and self._can_auto_retry_download(record, targets)
-            record.download_status = "failed" if retry else "skipped"
-            record.next_retry_at = None
-            if not (record.error or "").strip():
-                record.error = ("下载已中断，等待自动或手动重试" if retry
-                                else "下载已中断，可在作品库手动重试")
-            session.add(record)
-            settled_ids.append(rid)
-        return settled_ids
-
-    def _recover_interrupted_downloads(self, session) -> int:
-        recovered = len(self._settle_interrupted_downloads(session))
-        for record in session.exec(select(KeywordCollectionContent).where(
-                KeywordCollectionContent.download_status.in_(("pending", "downloading")))):
-            record.download_status = "skipped"
-            if not (record.error or "").strip():
-                record.error = "下载已中断，可在采集结果中手动重试"
-            session.add(record)
-            recovered += 1
-        for fw in session.exec(select(FeedWork).where(
-                FeedWork.download_status.in_(("pending", "downloading")))):
-            fw.download_status = "skipped"
-            if not str(fw.download_error or "").strip():
-                fw.download_error = "服务重启时下载已中断，可在推荐流结果中重新下载"
-            session.add(fw)
-            recovered += 1
-        return recovered
-
-    def _settle_interrupted_target_downloads(self, target_id: int, *, allow_retry: bool) -> int:
-        """Release work left by a scan without touching independent downloads."""
-        with get_session() as session:
-            settled_ids = self._settle_interrupted_downloads(
-                session, target_id=target_id, allow_retry=allow_retry,
-            )
+    def _settle_interrupted_target_downloads(self, target_id: int) -> int:
+        """扫描异常中止时，回收该目标下未由独立手动队列接管的 pending/downloading 下载记录。"""
+        inflight: set[int] = self.__dict__.setdefault("_manual_dl_inflight", set())
+        task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_content_download_tasks", {})
+        settled_ids: list[int] = []
+        with get_session() as s:
+            rows = s.exec(
+                select(ContentRecord)
+                .where(ContentRecord.target_id == target_id)
+                .where(ContentRecord.download_status.in_(("pending", "downloading")))
+            ).all()
+            for rec in rows:
+                rid = rec.id
+                if rid is None:
+                    continue
+                if rid in inflight:
+                    continue
+                live = task_map.get(rid)
+                if live is not None and not live.done():
+                    continue
+                rec.download_status = "skipped"
+                rec.next_retry_at = None
+                s.add(rec)
+                settled_ids.append(rid)
             if settled_ids:
-                session.commit()
+                s.commit()
         for rid in settled_ids:
             progress_hub.unregister_cancel(f"download:content:{rid}")
             progress_hub.remove(f"download:content:{rid}")
@@ -303,7 +381,10 @@ class MediaDownloadMixin:
         task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_content_download_tasks", {})
         cur_task = asyncio.current_task()
         registered_self = False
-        if cur_task is not None and record_id not in task_map:
+        owner = task_map.get(record_id)
+        if owner is not None and owner is not cur_task and not owner.done():
+            return False
+        if cur_task is not None and (owner is None or owner.done()):
             task_map[record_id] = cur_task
             registered_self = True
         progress_hub.register_cancel(
@@ -569,13 +650,25 @@ class MediaDownloadMixin:
             ))
         return aw
 
-    async def retry_download(self, record_id: int) -> dict:
+    async def retry_download(self, record_id: int, *, automatic: bool = False) -> dict:
         """重新下载某条作品(用入库时存下的媒体直链;直链可能过期则需重抓目标)。
         小红书:若当初连详情都没拿到(无媒体快照),这里会用 xsec_token 重新拉一次详情。"""
         task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_content_download_tasks", {})
         cur_task = asyncio.current_task()
         registered_self = False
-        if cur_task is not None and record_id not in task_map:
+        owner = task_map.get(record_id)
+        if owner is not None and owner is not cur_task and not owner.done():
+            return {"ok": False, "error": "该作品正在下载，请勿重复提交"}
+        if automatic:
+            with get_session() as s:
+                row = s.get(ContentRecord, record_id)
+                target = s.get(MonitorTarget, row.target_id) if row else None
+                if (not row or not target or not target.enabled or not target.download_enabled
+                        or target.platform != row.platform or row.download_status != "failed"
+                        or row.retry_count >= MAX_AUTO_RETRY or is_task_live(self, "monitor_downloads", row)
+                        or (row.next_retry_at and row.next_retry_at > datetime.utcnow())):
+                    return {"ok": False, "skipped": True}
+        if cur_task is not None and (owner is None or owner.done()):
             task_map[record_id] = cur_task
             registered_self = True
         progress_hub.register_cancel(
@@ -1312,18 +1405,31 @@ class MediaDownloadMixin:
         """自动重试可安全复用媒体快照的失败作品(带指数退避与单轮并发限流)。"""
         now = datetime.utcnow()
         with get_session() as s:
-            rows = s.exec(select(ContentRecord)
-                         .where(ContentRecord.download_status == "failed")
-                         .where(ContentRecord.retry_count < MAX_AUTO_RETRY)
-                         .where((ContentRecord.next_retry_at == None) | (ContentRecord.next_retry_at <= now))
-                         .order_by(ContentRecord.id)
-                         .execution_options(yield_per=256))
-            existing_targets = set(s.exec(select(MonitorTarget.id)).all())
+            rows = s.exec(
+                select(ContentRecord.id, ContentRecord.platform, ContentRecord.media_json, ContentRecord.target_id)
+                .join(MonitorTarget, ContentRecord.target_id == MonitorTarget.id)
+                .where(ContentRecord.download_status == "failed",
+                       ContentRecord.retry_count < MAX_AUTO_RETRY,
+                       (ContentRecord.next_retry_at.is_(None)) | (ContentRecord.next_retry_at <= now),
+                       MonitorTarget.enabled.is_(True), MonitorTarget.download_enabled.is_(True),
+                       MonitorTarget.platform == ContentRecord.platform)
+                .order_by(ContentRecord.next_retry_at, ContentRecord.id)
+                .execution_options(yield_per=64))
             ids = []
             for record in rows:
-                if self._can_auto_retry_download(record, existing_targets):
-                    ids.append(record.id)
-                    if len(ids) >= 3:
-                        break
+                if is_task_live(self, "monitor_downloads", record):
+                    continue
+                if record.platform in {"xhs", "rednote"}:
+                    media = _loads(record.media_json)
+                    if not isinstance(media, list) or not any(
+                            isinstance(item, dict) and isinstance(item.get("url"), str)
+                            and item["url"].strip() for item in media):
+                        continue
+                ids.append(record.id)
+                if len(ids) >= 3:
+                    break
         for rid in ids:
-            await self.retry_download(rid)
+            # 单条下载取消只终止它自己的协程，不能将主轮询协程登记为下载任务。
+            result, = await asyncio.gather(self.retry_download(rid, automatic=True), return_exceptions=True)
+            if isinstance(result, Exception):
+                log.warning("自动重试下载 #%s 失败: %s", rid, result)

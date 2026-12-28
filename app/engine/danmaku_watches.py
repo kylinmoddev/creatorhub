@@ -191,7 +191,8 @@ class DanmakuWatchMixin:
         finally:
             self._inflight.discard(key)
 
-    async def scan_danmaku_watch(self, watch_id: int) -> dict:
+    async def scan_danmaku_watch(self, watch_id: int, *,
+                                 interactive_read: bool = False) -> dict:
         key = f"dw:{watch_id}"
         if key in self._inflight:
             return {"ok": True, "new_danmaku": 0, "skipped": "正在抓取中"}
@@ -202,7 +203,8 @@ class DanmakuWatchMixin:
                 account_id = watch.account_id if watch else None
             return await self._guarded_read_dict(
                 account_id, OperationKind.READ_HEAVY, key,
-                lambda: self._scan_danmaku_watch_locked(watch_id))
+                lambda: self._scan_danmaku_watch_locked(watch_id),
+                interactive_read=interactive_read)
         finally:
             self._inflight.discard(key)
 
@@ -711,5 +713,12 @@ class DanmakuWatchMixin:
                         s.delete(old)
             s.commit()
         if not first_scan and added:
-            await self._notify_danmaku(name, work_desc, added)
+            await self._notify_danmaku(
+                name,
+                work_desc,
+                added,
+                aweme_id=str(aweme_id or ""),
+                platform=platform,
+                watch_id=watch_id,
+            )
         return len(added)

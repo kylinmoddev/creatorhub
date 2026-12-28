@@ -17,10 +17,15 @@ import json
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Literal, Optional
+from urllib.parse import quote
 
 from ...netfp import impersonate_for_ua
-from ..xhs.client import _coherent_direct_headers
-from ..xhs.responses import XhsApiError as RednoteApiError, parse_response
+from ..xhs.client import _apply_set_cookie_to_map, _coherent_direct_headers, _parse_cookie_pairs
+from ..xhs.responses import (
+    XhsApiError as RednoteApiError,
+    extract_risk_headers,
+    parse_response,
+)
 from .cookies import cookie_str_from_state, has_a1, has_creator_cookies
 from .domains import CREATOR_URL, FRONT_HOME_PAGE_URL, WEBAPI_URL, WWW_URL, is_rednote_url
 from .signer import (
@@ -56,6 +61,7 @@ class RednoteApiClient:
         storage_state: str = "",
         sign_context: RednoteSignContext | None = None,
         user_id: str = "",
+        account_seed: str = "",
     ):
         from curl_cffi.requests import AsyncSession
         from xhshow import Xhshow
@@ -67,7 +73,11 @@ class RednoteApiClient:
         self._session_owner = None
         self.storage_state = storage_state or ""
         self._captured_set_cookies: list[tuple[str, str]] = []
-        self.cookie_str = cookie_str or ""
+        self.cookie_str = cookie_str or (
+            cookie_str_from_state(self.storage_state) if self.storage_state else ""
+        )
+        self._cookie_map = _parse_cookie_pairs(self.cookie_str)
+        self.account_seed = str(account_seed or "").strip()
         self.timeout = timeout
         self.proxy = curl_proxy_url(proxy) or None
         self.impersonate = impersonate_for_ua(user_agent)
@@ -85,14 +95,16 @@ class RednoteApiClient:
             user_agent=self.user_agent,
             locale=locale,
             timezone=timezone,
+            account_seed=self.account_seed,
         )
         self.accept_language = _accept_language_for_locale(locale)
+        # 浏览器发起 GET 时不携带 content-type: application/json；仅在 POST 中附带。
+        # 跨域 www.rednote.com -> webapi.rednote.com 在 Chrome strict-origin-when-cross-origin 下发送根源 Referer。
         self.base_headers = {
             "accept": "application/json, text/plain, */*",
             "accept-language": self.accept_language,
-            "content-type": "application/json;charset=UTF-8",
             "origin": WWW_URL,
-            "referer": f"{FRONT_HOME_PAGE_URL}",
+            "referer": f"{WWW_URL}/",
             "sec-fetch-dest": "empty",
             "sec-fetch-mode": "cors",
             "sec-fetch-site": "same-site",
@@ -137,8 +149,15 @@ class RednoteApiClient:
             )
             try:
                 from ...services.session_keepalive import extract_set_cookie_lines
+                changed = False
                 for line in extract_set_cookie_lines(resp):
                     self._captured_set_cookies.append((url, line))
+                    if _apply_set_cookie_to_map(self._cookie_map, line):
+                        changed = True
+                if changed:
+                    self.cookie_str = "; ".join(
+                        f"{k}={v}" for k, v in self._cookie_map.items()
+                    )
             except Exception:
                 pass
             return resp
@@ -175,6 +194,28 @@ class RednoteApiClient:
             "referer": f"{CREATOR_URL}/new/note-manager",
         }
 
+    @staticmethod
+    def _web_page_url_for_api(uri: str, data: Dict[str, Any] | None) -> str:
+        params = data or {}
+        note_id = str(params.get("note_id") or params.get("source_note_id") or "").strip()
+        xsec_token = str(params.get("xsec_token") or "").strip()
+        xsec_source = str(params.get("xsec_source") or "pc_feed").strip() or "pc_feed"
+        if note_id:
+            base = f"{WWW_URL}/zh/discovery/item/{quote(note_id, safe='')}"
+            if xsec_token:
+                return f"{base}?xsec_token={quote(xsec_token, safe='')}&xsec_source={quote(xsec_source, safe='')}"
+            return base
+        user_id = str(params.get("user_id") or params.get("target_user_id") or "").strip()
+        if user_id:
+            base = f"{WWW_URL}/zh/user/profile/{quote(user_id, safe='')}"
+            if xsec_token:
+                return f"{base}?xsec_token={quote(xsec_token, safe='')}&xsec_source={quote(xsec_source, safe='')}"
+            return base
+        kw = str(params.get("keyword") or "").strip()
+        if kw:
+            return f"{WWW_URL}/zh/search_result?keyword={quote(kw, safe='')}"
+        return FRONT_HOME_PAGE_URL
+
     async def _get(
         self,
         uri: str,
@@ -193,6 +234,11 @@ class RednoteApiClient:
         query_params = params or {}
         host = CREATOR_URL if is_creator else WEBAPI_URL
         base_hdrs = self._headers_for(is_creator=is_creator)
+        page_url = (
+            f"{CREATOR_URL}/new/note-manager"
+            if is_creator
+            else self._web_page_url_for_api(uri, query_params)
+        )
         sign = self._signer.sign_headers(
             "GET",
             uri,
@@ -209,8 +255,12 @@ class RednoteApiClient:
         url = host + canonical_request("GET", uri, query_params)
         resp = await self._request("get", url, headers=headers)
         try:
-            return self._unwrap(resp)
+            return self._unwrap(resp, redirect_url=page_url)
         except RednoteApiError as exc:
+            if exc.signal == "verification_required":
+                # 平台明确下发了 verifytype/verifyuuid 人机安全验证，不属于“缺页面签名”，
+                # 直接透传给风控与调用方中止重试，避免反复弹浏览器撞验证码。
+                raise
             if exc.status_code in (406, 461):
                 self._blocked_get_uris.add(uri)
                 if "comment" in uri:
@@ -225,11 +275,18 @@ class RednoteApiClient:
                     and not body_json.get("data")
                     and not body_json.get("msg")
                 ):
+                    risk_hdrs = extract_risk_headers(resp)
+                    kong_hint = (
+                        f", x-kong-sign={risk_hdrs['x-kong-sign']}"
+                        if risk_hdrs.get("x-kong-sign")
+                        else ""
+                    )
                     raise RednoteApiError(
-                        f"海外小红书接口 {uri} 需页面实时签名(HTTP {exc.status_code})，建议切换混合/浏览器读取",
+                        f"海外小红书接口 {uri} 需页面实时签名或已触发风控(HTTP {exc.status_code}{kong_hint})，建议检查账号验证态或切换混合/浏览器读取",
                         category="risk",
                         status_code=exc.status_code,
                         signal=f"http_{exc.status_code}",
+                        verification_url=exc.verification_url or page_url,
                     ) from exc
             raise
 
@@ -245,6 +302,11 @@ class RednoteApiClient:
         payload = data or {}
         host = CREATOR_URL if is_creator else WEBAPI_URL
         base_hdrs = self._headers_for(is_creator=(is_creator or creator_origin))
+        page_url = (
+            f"{CREATOR_URL}/new/note-manager"
+            if (is_creator or creator_origin)
+            else self._web_page_url_for_api(uri, payload)
+        )
         sign = self._signer.sign_headers(
             "POST",
             uri,
@@ -257,16 +319,21 @@ class RednoteApiClient:
             sign_count=self.sign_context.next_sign_count(),
             user_agent=self.user_agent,
         )
-        headers = {**base_hdrs, **sign, "Cookie": self.cookie_str}
+        headers = {
+            **base_hdrs,
+            "content-type": "application/json;charset=UTF-8",
+            **sign,
+            "Cookie": self.cookie_str,
+        }
         body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         resp = await self._request(
             "post", f"{host}{uri}", data=body.encode("utf-8"), headers=headers
         )
-        return self._unwrap(resp)
+        return self._unwrap(resp, redirect_url=page_url)
 
     @staticmethod
-    def _unwrap(resp) -> dict:
-        return parse_response(resp).get("data") or {}
+    def _unwrap(resp, *, redirect_url: str = "") -> dict:
+        return parse_response(resp, platform="rednote", redirect_url=redirect_url).get("data") or {}
 
     # ── Account & Profile ──
     async def self_info(self) -> dict:
@@ -416,6 +483,7 @@ class RednoteApiClient:
                 status_code=461,
                 signal="comment_page_requires_browser",
             )
+        eff_source = xsec_source or ("pc_feed" if xsec_token else "")
         params: Dict[str, Any] = {
             "note_id": note_id,
             "cursor": cursor,
@@ -424,12 +492,12 @@ class RednoteApiClient:
             "xsec_token": xsec_token,
             "need_translation": "1",
         }
-        if xsec_source:
-            params["xsec_source"] = xsec_source
+        if eff_source:
+            params["xsec_source"] = eff_source
         try:
             return await self._get("/api/sns/web/v2/comment/page", params, sign_format="xys")
         except RednoteApiError as exc:
-            if exc.status_code in (406, 461):
+            if exc.status_code in (406, 461) and exc.signal != "verification_required":
                 self._comment_api_blocked = True
             raise
 
@@ -440,25 +508,30 @@ class RednoteApiClient:
         xsec_token: str = "",
         cursor: str = "",
         page_size: int = 10,
+        xsec_source: str = "",
     ) -> dict:
         if not note_id or not root_comment_id:
             raise ValueError("读取回复需要笔记 ID 和根评论 ID")
+        eff_source = xsec_source or ("pc_feed" if xsec_token else "")
+        sub_params: Dict[str, Any] = {
+            "note_id": note_id,
+            "root_comment_id": root_comment_id,
+            "num": max(1, min(30, int(page_size))),
+            "cursor": cursor,
+            "image_formats": "jpg,webp,avif",
+            "top_comment_id": "",
+            "xsec_token": xsec_token,
+        }
+        if eff_source:
+            sub_params["xsec_source"] = eff_source
         try:
             return await self._get(
                 "/api/sns/web/v2/comment/sub/page",
-                {
-                    "note_id": note_id,
-                    "root_comment_id": root_comment_id,
-                    "num": max(1, min(30, int(page_size))),
-                    "cursor": cursor,
-                    "image_formats": "jpg,webp,avif",
-                    "top_comment_id": "",
-                    "xsec_token": xsec_token,
-                },
+                sub_params,
                 sign_format="xys",
             )
         except RednoteApiError as exc:
-            if exc.status_code in (406, 461):
+            if exc.status_code in (406, 461) and exc.signal != "verification_required":
                 self._comment_api_blocked = True
             raise
 
@@ -471,7 +544,8 @@ class RednoteApiClient:
         max_comments: int = 200,
         max_requests: int = 20,
         include_replies: bool = True,
-        request_interval: float = 0.5,
+        request_interval: float = 1.6,
+        stop_cids: set[str] | None = None,
     ) -> dict:
         from ..xhs.comments import collect_note_comments
 
@@ -484,6 +558,7 @@ class RednoteApiClient:
             max_requests=max_requests,
             include_replies=include_replies,
             request_interval=request_interval,
+            stop_cids=stop_cids,
         )
 
     # ── Creator Helper & Work Management Contracts (Recovered from Rednote Worker) ──

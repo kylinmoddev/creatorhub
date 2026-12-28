@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from functools import partial
 import asyncio
 import json
 import time
@@ -11,11 +12,13 @@ from sqlmodel import select
 from app.browser import fetch_account_works, fetch_bili_self_profile, fetch_channels_self_profile, fetch_douyin_account_works_api, fetch_facebook_self_profile, fetch_ig_self_profile, fetch_ks_creator_profile, fetch_ks_self_profile, fetch_rednote_self_profile, fetch_self_profile, fetch_twitter_self_profile, fetch_xhs_self_profile, fetch_youtube_self_profile
 from app.browser.tiktok_fetcher import fetch_tiktok_self_profile
 from app.db import get_session
+from app.engine.cadence import periodic_deadline
 from app.engine.monitor_helpers import _AccountCheckBusy, _TZ_COUNTRY, _loads, log
 from app.models import AccountActionTask, AccountRiskState, AccountStatSnapshot, AccountWork, CommentTask, DouyinAccount, FollowEdge, KeywordCollectionJob, PublishTask, RiskEvent
 from app.netfp import probe_ip_region
 from app.notifier import broadcast_notification
 from app.progress_hub import progress_hub
+from app.services.task_rules import has_collection_session, has_publish_session
 from app.platforms.bilibili import BilibiliClient
 from app.platforms.channels import parse_self_user as parse_channels_self_user
 from app.platforms.douyin import (
@@ -127,7 +130,7 @@ class HealthProbeMixin:
     def _account_probe_tuple(self, account):
         return (account.id, account.platform, account.storage_state,
                 account.creator_storage_state, account.proxy or "",
-                self.browser.identity_for(account))
+                self.browser.identity_for(account), account.login_revision)
 
     def _wake_deferred_tasks(self, account_id: int) -> int:
         """Wake rows that were explicitly deferred by a now-cleared risk gate."""
@@ -135,7 +138,12 @@ class HealthProbeMixin:
         woken_publish_ids: list[int] = []
         woken_collection_ids: list[int] = []
         with get_session() as session:
+            account = session.get(DouyinAccount, account_id)
+            if not account or account.status != "active":
+                return 0
             for model in (PublishTask, CommentTask, AccountActionTask):
+                if model is PublishTask and not has_publish_session(account):
+                    continue
                 rows = session.exec(select(model).where(
                     model.account_id == account_id,
                     model.status == "pending",
@@ -154,6 +162,8 @@ class HealthProbeMixin:
                 KeywordCollectionJob.blocked_reason != "",
             )).all()
             for job in jobs:
+                if account.platform == "xhs" and not has_collection_session(account):
+                    continue
                 job.current_step = "账号已恢复，等待继续"
                 job.error_count = 0
                 job.error = ""
@@ -183,6 +193,7 @@ class HealthProbeMixin:
         expected_state: str,
         expected_creator_state: str = "",
         *,
+        expected_revision: int,
         scope: str = "read",
         sync_cookie_str: bool = False,
         note: str = "已同步浏览器最新登录态",
@@ -207,6 +218,7 @@ class HealthProbeMixin:
             aid,
             platform,
             merged,
+            expected_revision=expected_revision,
             expected_state=expected_state,
             expected_creator_state=expected_creator_state,
             scope=scope,
@@ -224,6 +236,7 @@ class HealthProbeMixin:
         new_state: dict | None,
         changed: bool,
         *,
+        expected_revision: int,
         expected_state: str = "",
         expected_creator_state: str = "",
         scope: str = "read",
@@ -239,6 +252,7 @@ class HealthProbeMixin:
             aid,
             platform,
             new_state,
+            expected_revision=expected_revision,
             expected_state=expected_state,
             expected_creator_state=expected_creator_state,
             scope=scope,
@@ -277,8 +291,17 @@ class HealthProbeMixin:
         *,
         allow_invalid_probe: bool = False,
         interactive_read: bool = False,
+        lightweight: bool = False,
     ) -> dict:
-        aid, platform, state, creator_state, proxy, identity = probe
+        aid, platform, state, creator_state, proxy, identity, revision = probe
+        stale = {"ok": False, "deferred": True, "reason": "登录信息已更新", "signal": "session_changed"}
+        sync_browser = partial(self._sync_browser_session_state, expected_revision=revision)
+        sync_api = partial(self._sync_api_session_state, expected_revision=revision)
+
+        def still_current():
+            with get_session() as session:
+                return session.exec(select(DouyinAccount.login_revision).where(
+                    DouyinAccount.id == aid)).first() == revision
         # A user-held window owns this lock for its whole lifetime. Never let
         # one busy account stall the scheduler and every other account's check.
         if await has_active_open_browser(aid) or self.browser.lock_for(f"acc:{aid}").locked():
@@ -295,6 +318,9 @@ class HealthProbeMixin:
                     "next_allowed_at": decision.next_allowed_at}
         with get_session() as session:
             before_acc = session.get(DouyinAccount, aid)
+            if (not before_acc or before_acc.login_revision != revision
+                    or before_acc.storage_state != state or before_acc.creator_storage_state != creator_state):
+                return stale
             was_active_before = bool(before_acc and before_acc.status == "active")
             before = session.get(AccountRiskState, aid)
             was_recovering = bool(before and before.risk_level > 0)
@@ -306,8 +332,12 @@ class HealthProbeMixin:
         u, err = {}, ""
         cookie_refreshed = False
         keepalive_notes: list[str] = []
+        web_ok: bool | None = None
+        creator_ok: bool | None = None
         try:
             async with self._operation_guard(aid, OperationKind.READ_LIGHT, skip_busy=True):
+                if not still_current():
+                    return stale
                 decision = self.risk.preflight(
                     aid,
                     OperationKind.READ_LIGHT,
@@ -320,6 +350,14 @@ class HealthProbeMixin:
                             "signal": decision.signal,
                             "next_allowed_at": decision.next_allowed_at}
                 await self._verify_proxy_region(aid, proxy, identity.timezone_id)
+                is_adspower = (
+                    (
+                        callable(getattr(self.browser, "effective_browser_backend", None))
+                        and self.browser.effective_browser_backend(identity) == "adspower"
+                    )
+                    or str(getattr(identity, "browser_backend", "") or "").strip().lower() == "adspower"
+                )
+                adspower_force_browser = bool(is_adspower and not proxy and self.browser is not None)
 
                 xhs_wants_browser = (
                     platform == "xhs"
@@ -350,8 +388,9 @@ class HealthProbeMixin:
                     if creator_state and not has_web_session and not is_adspower:
                         from app.browser import fetch_xhs_creator_profile
                         u, err = await fetch_xhs_creator_profile(self.browser, identity)
+                        creator_ok = True if u else False if err == "logged_out" else None
                         if u:
-                            if await self._sync_browser_session_state(
+                            if await sync_browser(
                                 aid, "xhs", identity, state,
                                 expected_creator_state=creator_state,
                                 scope="creator", note="小红书创作者浏览器登录态已同步",
@@ -360,19 +399,22 @@ class HealthProbeMixin:
                                 keepalive_notes.append("小红书创作者浏览器登录态已同步")
                     else:
                         u, err = await fetch_xhs_self_profile(self.browser, identity)
-                        if not u and is_adspower and creator_state and err == "logged_out":
+                        web_ok = True if u else False if err == "logged_out" else None
+                        if web_ok is False and creator_state:
                             from app.browser import fetch_xhs_creator_profile
                             u, err = await fetch_xhs_creator_profile(self.browser, identity)
+                            creator_ok = True if u else False if err == "logged_out" else None
                             if u:
-                                if await self._sync_browser_session_state(
+                                keepalive_notes.append("创作者有效，主站登录态已失效")
+                                if await sync_browser(
                                     aid, "xhs", identity, state,
                                     expected_creator_state=creator_state,
-                                    scope="creator", note="小红书 AdsPower 创作者态已同步",
+                                    scope="creator", note="小红书创作者态已同步",
                                 ):
                                     cookie_refreshed = True
-                                    keepalive_notes.append("小红书 AdsPower 创作者态已同步")
+                                    keepalive_notes.append("小红书创作者态已同步")
                         elif u:
-                            if await self._sync_browser_session_state(
+                            if await sync_browser(
                                 aid, "xhs", identity, state,
                                 expected_creator_state=creator_state,
                                 scope="read", note="小红书浏览器登录态已同步",
@@ -384,8 +426,11 @@ class HealthProbeMixin:
                     # Login health follows the account-profile transport, not
                     # the public content-read mode. Public profiles prove only
                     # that an account exists, never that its Cookie is valid.
-                    mode = resolve_transport(
-                        self.cfg, "douyin", "account_profile")["effective_mode"]
+                    mode = (
+                        "browser"
+                        if adspower_force_browser
+                        else resolve_transport(self.cfg, "douyin", "account_profile")["effective_mode"]
+                    )
                     dy_base_state = state or creator_state
                     cookie = dy_cookie_from_state(dy_base_state)
                     used_browser = False
@@ -406,7 +451,7 @@ class HealthProbeMixin:
                                     _parse_state_dict(dy_base_state)["cookies"],
                                     exported.get("cookies") or [],
                                 )
-                                if self._sync_api_session_state(
+                                if sync_api(
                                     aid, "douyin", exported, changed,
                                     expected_state=state,
                                     scope="read",
@@ -428,7 +473,7 @@ class HealthProbeMixin:
                         u, err = await fetch_self_profile(self.browser, identity)
                         used_browser = True
                     if u and used_browser:
-                        if await self._sync_browser_session_state(
+                        if await sync_browser(
                             aid, "douyin", identity, state,
                             expected_creator_state=creator_state,
                             scope="read",
@@ -439,9 +484,7 @@ class HealthProbeMixin:
 
                 elif platform == "xhs":
                     xhs_ua = self._direct_request_ua(identity)
-                    creator_ok: bool | None = None
                     creator_err: object = ""
-                    web_ok: bool | None = None
                     web_data: dict = {}
                     web_err: object = ""
                     try:
@@ -460,7 +503,7 @@ class HealthProbeMixin:
                         )
                         creator_ok = chk
                         creator_err = cerr or ""
-                        if chk is True and self._sync_api_session_state(
+                        if chk is True and sync_api(
                             aid, "xhs", c_state, c_changed,
                             expected_creator_state=creator_state,
                             scope="creator",
@@ -486,7 +529,7 @@ class HealthProbeMixin:
                                     web_ok = True
                                     web_data = data
                                     w_state, w_changed = client.export_refreshed_state(state)
-                                    if self._sync_api_session_state(
+                                    if sync_api(
                                         aid, "xhs", w_state, w_changed,
                                         expected_state=state,
                                         scope="read",
@@ -546,7 +589,7 @@ class HealthProbeMixin:
                     if not ks_has_read_state and ks_has_creator_state:
                         u, err = await fetch_ks_creator_profile(self.browser, identity)
                         if u:
-                            if await self._sync_browser_session_state(
+                            if await sync_browser(
                                 aid, "kuaishou", identity, state,
                                 expected_creator_state=creator_state,
                                 scope="creator",
@@ -559,7 +602,7 @@ class HealthProbeMixin:
                     else:
                         u, err = await fetch_ks_self_profile(self.browser, identity)
                         if u:
-                            if await self._sync_browser_session_state(
+                            if await sync_browser(
                                 aid, "kuaishou", identity, state,
                                 expected_creator_state=creator_state,
                                 scope="read",
@@ -571,7 +614,7 @@ class HealthProbeMixin:
                             cu, cerr = await fetch_ks_creator_profile(self.browser, identity)
                             if cu:
                                 u, err = cu, ""
-                                if await self._sync_browser_session_state(
+                                if await sync_browser(
                                     aid, "kuaishou", identity, state,
                                     expected_creator_state=creator_state,
                                     scope="creator",
@@ -587,7 +630,7 @@ class HealthProbeMixin:
                 elif platform == "shipinhao":
                     u, err = await fetch_channels_self_profile(self.browser, identity)
                     if u:
-                        if await self._sync_browser_session_state(
+                        if await sync_browser(
                             aid, "shipinhao", identity, state,
                             expected_creator_state=creator_state,
                             scope="read",
@@ -600,7 +643,11 @@ class HealthProbeMixin:
                     # TikTok must be checked against its own authenticated home
                     # hydration. Falling through to Douyin's /user/self probe
                     # falsely marks a valid TikTok profile as logged out.
-                    tk_mode = str(getattr(self.cfg.engine, "tiktok_read_mode", "native") or "native").lower()
+                    tk_mode = (
+                        "browser"
+                        if adspower_force_browser
+                        else str(getattr(self.cfg.engine, "tiktok_read_mode", "native") or "native").lower()
+                    )
                     u, err = {}, ""
                     used_browser = False
                     native_category = ""
@@ -627,7 +674,7 @@ class HealthProbeMixin:
                         if tk_prof:
                             u, err = tk_prof, ""
                             tk_new, tk_changed = tcli.export_refreshed_state(state)
-                            if self._sync_api_session_state(
+                            if sync_api(
                                 aid, "tiktok", tk_new, tk_changed,
                                 expected_state=state, scope="read",
                                 note="TikTok 直连 Cookie/msToken 已同步",
@@ -659,13 +706,14 @@ class HealthProbeMixin:
                             if merged_tk and changed_tk:
                                 synced_browser = persist_refreshed_session(
                                     aid, "tiktok", merged_tk,
+                                    expected_revision=revision,
                                     expected_state=state,
                                     expected_creator_state=creator_state,
                                     scope="read",
                                     keepalive_note="TikTok 浏览器登录态已同步至直连快照",
                                 )
                         if not synced_browser:
-                            synced_browser = await self._sync_browser_session_state(
+                            synced_browser = await sync_browser(
                                 aid, "tiktok", identity, state,
                                 expected_creator_state=creator_state,
                                 scope="read",
@@ -676,8 +724,11 @@ class HealthProbeMixin:
                             keepalive_notes.append("TikTok Cookie 已同步")
 
                 elif platform == "bilibili":
-                    bmode = str(getattr(
-                        self.cfg.engine, "bilibili_read_mode", "hybrid") or "hybrid").lower()
+                    bmode = (
+                        "browser"
+                        if adspower_force_browser
+                        else str(getattr(self.cfg.engine, "bilibili_read_mode", "hybrid") or "hybrid").lower()
+                    )
                     u, err = {}, ""
                     used_browser = False
                     if bmode in {"api", "hybrid"} and state:
@@ -689,12 +740,12 @@ class HealthProbeMixin:
                             account_seed=getattr(identity, "fp_seed", "") or str(aid),
                         )
                         async with bcli.session_scope():
-                            u, err = await bcli.fetch_self_profile()
+                            u, err = await bcli.fetch_self_profile(include_stats=not lightweight)
                             if u:
                                 if getattr(self.cfg.engine, "bilibili_auto_cookie_refresh", True):
                                     ref = await bcli.maybe_refresh_cookies(state)
                                     if ref.get("refreshed") and ref.get("state"):
-                                        if self._sync_api_session_state(
+                                        if sync_api(
                                             aid, "bilibili", ref["state"], True,
                                             expected_state=state,
                                             scope="read",
@@ -703,7 +754,18 @@ class HealthProbeMixin:
                                             cookie_refreshed = True
                                             keepalive_notes.append("B站官方 Cookie 续期成功")
                                     elif ref.get("missing_refresh_token"):
-                                        if bmode == "hybrid":
+                                        bili_browser_at = getattr(self, "_bili_browser_refresh_at", None)
+                                        if bili_browser_at is None:
+                                            bili_browser_at = {}
+                                            self._bili_browser_refresh_at = bili_browser_at
+                                        last_bili_browser = float(bili_browser_at.get(aid, 0.0) or 0.0)
+                                        can_browser_refresh = (
+                                            interactive_read
+                                            or not last_bili_browser
+                                            or (time.monotonic() - last_bili_browser) >= 43200.0
+                                        )
+                                        if bmode == "hybrid" and can_browser_refresh:
+                                            bili_browser_at[aid] = time.monotonic()
                                             bu, _berr = await fetch_bili_self_profile(self.browser, identity)
                                             if bu:
                                                 u = bu
@@ -714,7 +776,7 @@ class HealthProbeMixin:
                                         else:
                                             keepalive_notes.append("B站建议续期，缺少 ac_time_value")
                                     elif ref.get("changed") and ref.get("state"):
-                                        if self._sync_api_session_state(
+                                        if sync_api(
                                             aid, "bilibili", ref["state"], True,
                                             expected_state=state,
                                             scope="read",
@@ -724,7 +786,7 @@ class HealthProbeMixin:
                                             keepalive_notes.append("B站响应 Cookie 已同步")
                                 else:
                                     b_state, b_changed = bcli.export_refreshed_state(state)
-                                    if self._sync_api_session_state(
+                                    if sync_api(
                                         aid, "bilibili", b_state, b_changed,
                                         expected_state=state,
                                         scope="read",
@@ -740,7 +802,7 @@ class HealthProbeMixin:
                         u, err = await fetch_bili_self_profile(self.browser, identity)
                         used_browser = True
                     if u and used_browser:
-                        if await self._sync_browser_session_state(
+                        if await sync_browser(
                             aid, "bilibili", identity, state,
                             expected_creator_state=creator_state,
                             scope="read",
@@ -751,7 +813,11 @@ class HealthProbeMixin:
                                 keepalive_notes.append("B站浏览器登录态已同步")
 
                 elif platform == "rednote":
-                    rmode = self._rednote_read_mode()
+                    rmode = (
+                        "browser"
+                        if adspower_force_browser
+                        else self._rednote_read_mode(identity)
+                    )
                     u, err = {}, ""
                     rn_state = state or creator_state
                     used_browser = False
@@ -767,7 +833,7 @@ class HealthProbeMixin:
                                     rn_new, rn_changed = rcli.export_refreshed_state(
                                         rn_state, scope=rn_scope
                                     )
-                                    if self._sync_api_session_state(
+                                    if sync_api(
                                         aid, "rednote", rn_new, rn_changed,
                                         expected_state=(state if rn_scope == "read" else ""),
                                         expected_creator_state=(creator_state if rn_scope == "creator" else ""),
@@ -782,7 +848,7 @@ class HealthProbeMixin:
                                             creator_state, proxy=proxy,
                                             user_agent=self._direct_request_ua(identity),
                                         )
-                                        if c_ok and self._sync_api_session_state(
+                                        if c_ok and sync_api(
                                             aid, "rednote", c_new, c_changed,
                                             expected_creator_state=creator_state,
                                             scope="creator",
@@ -796,6 +862,8 @@ class HealthProbeMixin:
                                 if exc.category == "auth":
                                     u, err = {}, "logged_out"
                                 elif rmode == "api":
+                                    if not still_current():
+                                        return stale
                                     self.risk.record_failure(
                                         aid, OperationKind.READ_LIGHT, exc)
                                     return {"ok": False, "error": str(exc)}
@@ -808,7 +876,7 @@ class HealthProbeMixin:
                             )
                             if chk:
                                 u, err = {"ok": 1}, ""
-                                if self._sync_api_session_state(
+                                if sync_api(
                                     aid, "rednote", c_new, c_changed,
                                     expected_creator_state=creator_state,
                                     scope="creator",
@@ -828,7 +896,7 @@ class HealthProbeMixin:
                         u, err = await fetch_rednote_self_profile(self.browser, identity)
                         used_browser = True
                     if u and used_browser:
-                        if await self._sync_browser_session_state(
+                        if await sync_browser(
                             aid, "rednote", identity, state,
                             expected_creator_state=creator_state,
                             scope="read",
@@ -838,8 +906,11 @@ class HealthProbeMixin:
                             keepalive_notes.append("Rednote 浏览器登录态已同步")
 
                 elif platform == "instagram":
-                    imode = str(getattr(
-                        self.cfg.engine, "instagram_read_mode", "hybrid") or "hybrid").lower()
+                    imode = (
+                        "browser"
+                        if adspower_force_browser
+                        else str(getattr(self.cfg.engine, "instagram_read_mode", "hybrid") or "hybrid").lower()
+                    )
                     u, err = {}, ""
                     used_browser = False
                     if imode in {"api", "hybrid"} and state:
@@ -855,7 +926,7 @@ class HealthProbeMixin:
                             u, err = await icli.fetch_self_profile()
                         if u:
                             ig_new, ig_changed = icli.export_refreshed_state(state)
-                            if self._sync_api_session_state(
+                            if sync_api(
                                 aid, "instagram", ig_new, ig_changed,
                                 expected_state=state,
                                 scope="read",
@@ -871,7 +942,7 @@ class HealthProbeMixin:
                         u, err = await fetch_ig_self_profile(self.browser, identity)
                         used_browser = True
                     if u and used_browser:
-                        if await self._sync_browser_session_state(
+                        if await sync_browser(
                             aid, "instagram", identity, state,
                             expected_creator_state=creator_state,
                             scope="read",
@@ -900,7 +971,7 @@ class HealthProbeMixin:
                             u, err = await tcli.fetch_self_profile()
                         if u:
                             tw_new, tw_changed = tcli.export_refreshed_state(state)
-                            if self._sync_api_session_state(
+                            if sync_api(
                                 aid, "twitter", tw_new, tw_changed,
                                 expected_state=state,
                                 scope="read",
@@ -917,7 +988,7 @@ class HealthProbeMixin:
                         u, err = await fetch_twitter_self_profile(self.browser, identity)
                         used_browser = True
                     if u and used_browser:
-                        if await self._sync_browser_session_state(
+                        if await sync_browser(
                             aid, "twitter", identity, state,
                             expected_creator_state=creator_state,
                             scope="read",
@@ -928,8 +999,11 @@ class HealthProbeMixin:
                             keepalive_notes.append("X 浏览器登录态已同步")
 
                 elif platform == "facebook":
-                    fmode = str(getattr(
-                        self.cfg.engine, "facebook_read_mode", "hybrid") or "hybrid").lower()
+                    fmode = (
+                        "browser"
+                        if adspower_force_browser
+                        else str(getattr(self.cfg.engine, "facebook_read_mode", "hybrid") or "hybrid").lower()
+                    )
                     u, err = {}, ""
                     used_browser = False
                     if fmode in {"api", "hybrid"} and state:
@@ -943,7 +1017,7 @@ class HealthProbeMixin:
                             u, err = await fcli.fetch_self_profile()
                         if u and fcli.cookie_changed and fcli.has_login_cookies:
                             fb_new = build_facebook_storage_state(fcli.cookies)
-                            if self._sync_api_session_state(
+                            if sync_api(
                                 aid, "facebook", fb_new, True,
                                 expected_state=state,
                                 scope="read",
@@ -960,7 +1034,7 @@ class HealthProbeMixin:
                         u, err = await fetch_facebook_self_profile(self.browser, identity)
                         used_browser = True
                     if u and used_browser:
-                        if await self._sync_browser_session_state(
+                        if await sync_browser(
                             aid, "facebook", identity, state,
                             expected_creator_state=creator_state,
                             scope="read",
@@ -971,8 +1045,11 @@ class HealthProbeMixin:
                             keepalive_notes.append("Facebook 浏览器登录态已同步")
 
                 elif platform == "youtube":
-                    ymode = str(getattr(
-                        self.cfg.engine, "youtube_read_mode", "hybrid") or "hybrid").lower()
+                    ymode = (
+                        "browser"
+                        if adspower_force_browser
+                        else str(getattr(self.cfg.engine, "youtube_read_mode", "hybrid") or "hybrid").lower()
+                    )
                     u, err = {}, ""
                     used_browser = False
                     if ymode in {"api", "hybrid"} and state:
@@ -992,7 +1069,7 @@ class HealthProbeMixin:
                         u, err = await fetch_youtube_self_profile(self.browser, identity)
                         used_browser = True
                     if u and used_browser:
-                        if await self._sync_browser_session_state(
+                        if await sync_browser(
                             aid, "youtube", identity, state,
                             expected_creator_state=creator_state,
                             scope="read",
@@ -1005,13 +1082,15 @@ class HealthProbeMixin:
                 else:
                     u, err = await fetch_self_profile(self.browser, identity)
                     if u:
-                        if await self._sync_browser_session_state(
+                        if await sync_browser(
                             aid, platform, identity, state,
                             expected_creator_state=creator_state,
                             scope="read",
                         ):
                             cookie_refreshed = True
 
+                if not still_current():
+                    return stale
                 if u:
                     self._record_keepalive_streak(aid, ok=True)
                     self.risk.record_success(aid, OperationKind.READ_LIGHT)
@@ -1029,6 +1108,8 @@ class HealthProbeMixin:
         except _AccountCheckBusy:
             return {"ok": False, "deferred": True, "reason": "account_busy", "signal": "account_busy"}
         except Exception as exc:
+            if not still_current():
+                return stale
             self._record_keepalive_streak(aid, ok=False, detail=str(exc))
             self.risk.record_failure(aid, OperationKind.READ_LIGHT, exc)
             return {"ok": False, "error": str(exc)}
@@ -1041,6 +1122,13 @@ class HealthProbeMixin:
             account = session.get(DouyinAccount, aid)
             if not account:
                 return {"ok": False, "error": "account_missing"}
+            if account.login_revision != revision:
+                return stale
+            if platform == "xhs":
+                if web_ok is not None:
+                    account.xhs_read_expired = not web_ok
+                if creator_ok is not None:
+                    account.xhs_creator_expired = not creator_ok
             was_active = was_active_before or (account.status == "active")
             now_utc = datetime.utcnow()
             if u:
@@ -1077,18 +1165,37 @@ class HealthProbeMixin:
                     else ("已同步最新登录态" if cookie_refreshed else "登录态有效")
                 )
                 account.keepalive_note = final_note[:200]
+                yt_channel_changed = False
                 if platform == "youtube":
                     if account.sec_uid and "@" in account.sec_uid and not account.sec_uid.startswith("@"):
                         account.sec_uid = ""
                     if account.douyin_id and "@" in account.douyin_id and not account.douyin_id.startswith("@"):
                         account.douyin_id = ""
+                    if account.uid and ("/signin" in account.uid or (account.uid.isdigit() and len(account.uid) >= 15)):
+                        account.uid = ""
+                    old_uid = str(account.uid or "").strip()
+                    new_uid = str(parsed.get("uid") or "").strip()
+                    old_sec = str(account.sec_uid or "").strip()
+                    new_sec = str(parsed.get("sec_uid") or parsed.get("unique_id") or "").strip()
+                    if old_uid.startswith("UC") and new_uid.startswith("UC"):
+                        yt_channel_changed = old_uid != new_uid
+                    elif old_sec.startswith("@") and new_sec.startswith("@"):
+                        yt_channel_changed = old_sec.lower() != new_sec.lower()
+                    elif old_sec.startswith("UC") and new_sec.startswith("UC"):
+                        yt_channel_changed = old_sec != new_sec
                 if parsed.get("nickname"):
                     account.nickname = parsed["nickname"]
-                account.sec_uid = parsed.get("sec_uid") or account.sec_uid
-                if parsed.get("uid"):
-                    account.uid = str(parsed["uid"])
-                account.douyin_id = parsed.get("douyin_id") or account.douyin_id
-                account.avatar = parsed.get("avatar") or account.avatar
+                if yt_channel_changed:
+                    account.sec_uid = str(parsed.get("sec_uid") or parsed.get("uid") or "")
+                    account.uid = str(parsed.get("uid") or "")
+                    account.douyin_id = str(parsed.get("douyin_id") or parsed.get("sec_uid") or parsed.get("uid") or "")
+                    account.avatar = str(parsed.get("avatar") or "")
+                else:
+                    account.sec_uid = parsed.get("sec_uid") or account.sec_uid
+                    if parsed.get("uid"):
+                        account.uid = str(parsed["uid"])
+                    account.douyin_id = parsed.get("douyin_id") or account.douyin_id
+                    account.avatar = parsed.get("avatar") or account.avatar
                 if platform == "kuaishou" and u.get("_creator_only") and not u.get("_has_stats"):
                     account.follower_count = int(parsed.get("follower_count") or 0) or account.follower_count
                     account.following_count = int(parsed.get("following_count") or 0) or account.following_count
@@ -1097,11 +1204,13 @@ class HealthProbeMixin:
                     if parsed.get("gender"):
                         account.gender = str(parsed.get("gender") or "")
                 elif platform in {"kuaishou", "bilibili", "instagram", "twitter"}:
-                    account.follower_count = int(parsed.get("follower_count") or 0)
-                    account.following_count = int(parsed.get("following_count") or 0)
-                    account.aweme_count = int(parsed.get("aweme_count") or 0)
-                    account.total_favorited = int(parsed.get("total_favorited") or 0)
-                    account.gender = str(parsed.get("gender") or "")
+                    if parsed.get("has_stats", True):
+                        account.follower_count = int(parsed.get("follower_count") or 0)
+                        account.following_count = int(parsed.get("following_count") or 0)
+                        account.aweme_count = int(parsed.get("aweme_count") or 0)
+                        account.total_favorited = int(parsed.get("total_favorited") or 0)
+                    if parsed.get("gender"):
+                        account.gender = str(parsed.get("gender") or "")
                 elif platform == "tiktok":
                     works_cnt = len(session.exec(
                         select(AccountWork.id).where(AccountWork.account_id == aid)
@@ -1159,29 +1268,37 @@ class HealthProbeMixin:
                     if parsed.get("gender"):
                         account.gender = str(parsed.get("gender") or "")
                 elif platform == "youtube":
-                    works_cnt = len(session.exec(
-                        select(AccountWork.id).where(AccountWork.account_id == aid)
-                    ).all())
-                    following_cnt = len(session.exec(
-                        select(FollowEdge.id).where(
-                            FollowEdge.account_id == aid,
-                            FollowEdge.direction == "following",
-                        )
-                    ).all())
                     raw_subs = int(parsed.get("follower_count") or 0)
-                    if raw_subs > 0:
+                    raw_works = int(parsed.get("aweme_count") or 0)
+                    raw_following = int(parsed.get("following_count") or 0)
+                    if yt_channel_changed:
                         account.follower_count = raw_subs
-                    account.following_count = max(
-                        int(parsed.get("following_count") or 0),
-                        int(account.following_count or 0),
-                        following_cnt,
-                    )
-                    account.aweme_count = max(
-                        int(parsed.get("aweme_count") or 0),
-                        int(account.aweme_count or 0),
-                        works_cnt,
-                    )
-                    account.total_favorited = int(parsed.get("total_favorited") or 0) or account.total_favorited
+                        account.following_count = raw_following
+                        account.aweme_count = raw_works
+                        account.total_favorited = int(parsed.get("total_favorited") or 0)
+                    else:
+                        works_cnt = len(session.exec(
+                            select(AccountWork.id).where(AccountWork.account_id == aid)
+                        ).all())
+                        following_cnt = len(session.exec(
+                            select(FollowEdge.id).where(
+                                FollowEdge.account_id == aid,
+                                FollowEdge.direction == "following",
+                            )
+                        ).all())
+                        if raw_subs > 0:
+                            account.follower_count = raw_subs
+                        account.following_count = max(
+                            raw_following,
+                            int(account.following_count or 0),
+                            following_cnt,
+                        )
+                        account.aweme_count = max(
+                            raw_works,
+                            int(account.aweme_count or 0),
+                            works_cnt,
+                        )
+                        account.total_favorited = int(parsed.get("total_favorited") or 0) or account.total_favorited
                 else:
                     account.follower_count = parsed.get("follower_count") or account.follower_count
                     account.aweme_count = parsed.get("aweme_count") or account.aweme_count
@@ -1320,6 +1437,66 @@ class HealthProbeMixin:
         until = last_at + timedelta(seconds=backoff_sec)
         return until if until > now_utc else None
 
+    def _effective_keepalive_interval_seconds(
+        self,
+        platform: str,
+        *,
+        expiring_soon: bool = False,
+    ) -> int:
+        """计算指定平台的有效自动保活周期（秒）；全局为 0 时关闭自动保活。"""
+        global_interval = max(0, int(getattr(self.cfg.engine, "account_check_interval_seconds", 7200) or 0))
+        if global_interval <= 0:
+            return 0
+        pf = str(platform or "").strip().lower()
+        if pf == "shipinhao":
+            sph = max(0, int(getattr(self.cfg.engine, "shipinhao_keepalive_interval_seconds", 3600) or 0))
+            base = sph if sph > 0 else global_interval
+        elif pf == "xhs":
+            xhs_i = max(0, int(getattr(self.cfg.engine, "xhs_keepalive_interval_seconds", 14400) or 0))
+            base = xhs_i if xhs_i > 0 else global_interval
+        elif pf == "twitter":
+            tw_i = max(0, int(getattr(self.cfg.engine, "twitter_keepalive_interval_seconds", 14400) or 0))
+            base = tw_i if tw_i > 0 else global_interval
+        else:
+            base = global_interval
+        if expiring_soon:
+            # 临期账号适度提前检查（周期减半，最低不低于 30 分钟），避免击穿降频保护
+            base = min(base, max(1800, base // 2))
+        return base
+
+    def _account_keepalive_due(
+        self,
+        account: DouyinAccount,
+        now_utc: datetime,
+        effective_interval: int,
+    ) -> bool:
+        """按数据库持久化时间戳判定账号是否到期（跨重启稳定记忆，并跳过近期已活跃账号）。"""
+        if effective_interval <= 0:
+            return False
+        anchors = [
+            ts for ts in (
+                getattr(account, "last_keepalive_at", None),
+                getattr(account, "last_active_at", None),
+                getattr(account, "last_cookie_refresh_at", None),
+            )
+            if ts is not None
+        ]
+        last_touch = max(anchors) if anchors else getattr(account, "created_at", None)
+        if last_touch is None:
+            return True
+        rc = getattr(self.cfg, "risk_control", None)
+        jitter_on = bool(
+            rc is None
+            or (getattr(rc, "enabled", True) and getattr(rc, "jitter_enabled", True))
+        )
+        deadline = periodic_deadline(
+            last_touch,
+            effective_interval,
+            key=f"keepalive:{account.id}",
+            jitter=0.25 if jitter_on else 0.0,
+        )
+        return deadline is None or now_utc >= deadline
+
     def enqueue_keepalive_accounts(
         self,
         *,
@@ -1329,6 +1506,7 @@ class HealthProbeMixin:
         """将指定或全部有效账号加入后台保活队列，按既有风控错峰节律平滑执行。"""
         pf = str(platform or "").strip().lower()
         target_ids = {int(i) for i in (account_ids or []) if i}
+        cooldown_map = getattr(self, "_keepalive_attempt_cooldown", None)
         added = 0
         with get_session() as session:
             manual_review_ids: set[int] = set()
@@ -1352,6 +1530,8 @@ class HealthProbeMixin:
                     continue
                 if target_ids and account.id not in target_ids:
                     continue
+                if isinstance(cooldown_map, dict):
+                    cooldown_map.pop(int(account.id), None)
                 if account.id not in self._pending_account_checks:
                     self._pending_account_checks.add(account.id)
                     added += 1
@@ -1370,6 +1550,7 @@ class HealthProbeMixin:
             probe,
             allow_invalid_probe=True,
             interactive_read=True,
+            lightweight=False,
         )
         with get_session() as session:
             acc = session.get(DouyinAccount, account_id)
@@ -1414,28 +1595,27 @@ class HealthProbeMixin:
                 probes.append(self._account_probe_tuple(account))
         completed = 0
         for probe in probes[:3]:
-            result = await self._probe_account_health(probe)
+            result = await self._probe_account_health(probe, lightweight=True)
             if result.get("ok"):
                 completed += 1
         return completed
 
     async def _check_accounts(self):
         import random
-        interval = self.cfg.engine.account_check_interval_seconds
-        if interval <= 0:
+        interval = max(0, int(getattr(self.cfg.engine, "account_check_interval_seconds", 7200) or 0))
+        mono_now = time.monotonic()
+        auto_scan_due = bool(
+            interval > 0
+            and (self._last_acct_check <= 0.0 or (mono_now - self._last_acct_check) >= 60.0)
+        )
+        if not auto_scan_due and not self._pending_account_checks:
             return
-        now = time.time()
-        target_interval = getattr(self, "_next_acct_check_interval", float(interval))
-        sweep_due = now - self._last_acct_check >= target_interval
 
-        # 微信视频号会话有效期较短，支持独立更紧凑的保活周期
-        sph_interval = int(getattr(self.cfg.engine, "shipinhao_keepalive_interval_seconds", 900) or 0)
-        sph_target = getattr(self, "_next_shipinhao_check_interval", float(sph_interval))
-        last_sph = getattr(self, "_last_shipinhao_check", 0.0)
-        sph_due = bool(sph_interval > 0 and (now - last_sph >= sph_target))
+        cooldown_map = getattr(self, "_keepalive_attempt_cooldown", None)
+        if cooldown_map is None:
+            cooldown_map = {}
+            self._keepalive_attempt_cooldown = cooldown_map
 
-        if not sweep_due and not sph_due and not self._pending_account_checks:
-            return
         with get_session() as session:
             now_utc = datetime.utcnow()
             manual_review_ids: set[int] = set()
@@ -1457,61 +1637,55 @@ class HealthProbeMixin:
                 and account.id not in manual_review_ids
             ]
             probes = [self._account_probe_tuple(account) for account in rows]
-            priority_ids = {
-                account.id for account in rows
-                if account.id and (
-                    account.platform == "shipinhao"
-                    or inspect_session_expiry(
-                        account.platform, account.storage_state, account.creator_storage_state
-                    ).get("expiring_soon")
-                )
-            }
-            shipinhao_ids = {account.id for account in rows if account.id and account.platform == "shipinhao"}
-            # X (Twitter) 与小红书支持独立降频保活间隔（默认 4 小时），避免每 30 分钟机械心跳触发风控；
-            # 开启夜间静默时跳过自动后台探活，同时跳过近期刚发帖/活跃过的账号；
-            # 任何平台连续保活失败、代理异常或处于风险/网络冷却期时均按退避策略延后自动探活。
-            tw_interval = int(getattr(self.cfg.engine, "twitter_keepalive_interval_seconds", 14400) or 0)
-            xhs_interval = int(getattr(self.cfg.engine, "xhs_keepalive_interval_seconds", 14400) or 0)
+            priority_ids: set[int] = set()
+            due_ids: set[int] = set()
+            effective_intervals: dict[int, int] = {}
+
             quiet_on = bool(getattr(self.cfg.engine, "quiet_hours_enabled", False))
-            throttled_deferred_ids: set[int] = set(risk_cooling_ids)
+            quiet_reads = bool(getattr(self.cfg.engine, "quiet_hours_include_reads", False))
+
             for account in rows:
                 if not account.id:
                     continue
+                aid = int(account.id)
+                expiring_soon = bool(
+                    inspect_session_expiry(
+                        account.platform, account.storage_state, account.creator_storage_state
+                    ).get("expiring_soon")
+                )
+                if account.platform == "shipinhao" or expiring_soon:
+                    priority_ids.add(aid)
+                eff_interval = self._effective_keepalive_interval_seconds(
+                    account.platform, expiring_soon=expiring_soon
+                )
+                effective_intervals[aid] = eff_interval
+                if not auto_scan_due or eff_interval <= 0:
+                    continue
+                if aid in risk_cooling_ids:
+                    continue
                 if account.proxy and account.proxy_status in {"bad", "auth_error", "blocked", "disabled"}:
-                    throttled_deferred_ids.add(account.id)
                     continue
-                if self._keepalive_failure_backoff_until(session, account, now_utc, interval) is not None:
-                    throttled_deferred_ids.add(account.id)
+                if float(cooldown_map.get(aid, 0.0) or 0.0) > mono_now:
                     continue
-                if account.platform not in {"twitter", "xhs"}:
+                if self._keepalive_failure_backoff_until(session, account, now_utc, eff_interval) is not None:
                     continue
                 if quiet_on and not self.risk._in_active_window(account, now_utc):
-                    throttled_deferred_ids.add(account.id)
-                    continue
-                pf_interval = tw_interval if account.platform == "twitter" else xhs_interval
-                if account.id in priority_ids or pf_interval <= 0:
-                    continue
-                last_ka = getattr(account, "last_keepalive_at", None)
-                last_act = getattr(account, "last_active_at", None)
-                if last_act is not None and (last_ka is None or last_act > last_ka):
-                    last_ka = last_act
-                if last_ka is not None:
-                    elapsed_ka = (now_utc - last_ka).total_seconds()
-                    if elapsed_ka < float(pf_interval) * random.uniform(0.85, 1.25):
-                        throttled_deferred_ids.add(account.id)
+                    if account.platform in {"twitter", "xhs"} or quiet_reads:
+                        continue
+                if self._account_keepalive_due(account, now_utc, eff_interval):
+                    due_ids.add(aid)
 
         eligible = {probe[0] for probe in probes}
         self._pending_account_checks.intersection_update(eligible)
-        if sweep_due:
-            self._last_acct_check = now
-            self._next_acct_check_interval = float(interval) * random.uniform(0.84, 1.32)
-            self._pending_account_checks.update(eligible - throttled_deferred_ids)
-        if sph_due:
-            self._last_shipinhao_check = now
-            self._next_shipinhao_check_interval = float(sph_interval) * random.uniform(0.85, 1.25)
-            self._pending_account_checks.update(shipinhao_ids - throttled_deferred_ids)
+        if auto_scan_due:
+            self._last_acct_check = mono_now
+            self._last_shipinhao_check = mono_now
+            self._pending_account_checks.update(due_ids)
 
-        # 临期账号与易失效平台（视频号）排在前面优先保活，其余同档随机错峰
+        if not self._pending_account_checks:
+            return
+
+        # 临期账号与视频号排在前面优先保活，其余同档随机错峰
         priority_probes = [p for p in probes if p[0] in priority_ids]
         normal_probes = [p for p in probes if p[0] not in priority_ids]
         random.shuffle(priority_probes)
@@ -1520,20 +1694,27 @@ class HealthProbeMixin:
 
         checked_in_tick = 0
         for probe in ordered_probes:
-            if probe[0] not in self._pending_account_checks:
+            aid = probe[0]
+            if aid not in self._pending_account_checks:
                 continue
             if checked_in_tick > 0:
-                await asyncio.sleep(random.uniform(1.4, 3.8))
-            result = await self._probe_account_health(probe)
+                await asyncio.sleep(random.uniform(2.0, 5.0))
+            result = await self._probe_account_health(probe, lightweight=True)
             checked_in_tick += 1
             transient_defer = (
                 result.get("deferred")
-                and result.get("signal") in {"account_busy", "operation_pacing", "kind_gap"}
+                and result.get("signal") in {"account_busy", "operation_pacing", "kind_gap", "session_changed"}
             )
             if not transient_defer:
-                self._pending_account_checks.discard(probe[0])
-            # 单轮最多探活 3 个账号，避免整批账号在同一分钟密集请求平台接口
-            if checked_in_tick >= 3:
+                self._pending_account_checks.discard(aid)
+                if result.get("ok"):
+                    cooldown_map.pop(aid, None)
+                else:
+                    eff_sec = effective_intervals.get(aid, interval or 7200)
+                    retry_cd = min(1800.0, max(600.0, float(eff_sec) * 0.25))
+                    cooldown_map[aid] = time.monotonic() + retry_cd
+            # 单轮最多探活 2 个账号，避免整批账号在同一分钟密集请求平台接口或并发拉起多浏览器
+            if checked_in_tick >= 2:
                 break
 
     # ── 本账号作品健康监控与每日数据快照 ──

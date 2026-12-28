@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CreatorHub</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="icon" href="/static/favicon.ico" sizes="any">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#f5f5f7">
 <script src="/static/appearance.js"></script>
@@ -149,8 +151,8 @@
   <div class="sidebar-mobile-head"><b>工作台导航</b><button class="ghost" id="nav-close" type="button" aria-label="关闭导航"><svg aria-hidden="true"><use href="#i-x"/></svg></button></div>
   <nav class="nav" aria-label="主导航">
     <button class="navitem" data-tab="overview" onclick="switchTab('overview', true)"><svg><use href="#i-overview"/></svg><span class="nav-label">指挥概览</span></button>
+    <button class="navitem" data-tab="agent" onclick="switchTab('agent', true)"><svg><use href="#i-automation"/></svg><span class="nav-label">AI 助手</span></button>
     <button class="navitem" data-tab="media-hub" onclick="switchTab('media-hub', true)"><svg><use href="#i-image"/></svg><span class="nav-label">汇总预览库</span></button>
-    <button class="navitem" data-tab="remix-studio" onclick="switchTab('remix-studio', true)"><svg><use href="#i-film"/></svg><span class="nav-label">视频二创</span></button>
     <button class="navitem" data-tab="accounts" onclick="switchTab('accounts', true)"><svg><use href="#i-card"/></svg><span class="nav-label">账号矩阵</span><span class="nav-badge" id="tb-acc">0</span></button>
     <div class="nav-sep" id="nav-sep-collect">采集与监控</div>
     <button class="navitem" data-tab="feed-collections" onclick="switchTab('feed-collections', true)"><svg><use href="#i-sparkles"/></svg><span class="nav-label">首页推荐流</span><span class="nav-badge" id="tb-feed">0</span></button>
@@ -167,6 +169,7 @@
     <button class="navitem single-pf-only notsh-only tk-hide rn-hide" data-tab="autocomment" onclick="switchTab('autocomment', true)"><svg><use href="#i-automation"/></svg><span class="nav-label">自动评论</span><span class="nav-badge" id="tb-ac">0</span></button>
     <button class="navitem" data-tab="queue" onclick="switchTab('queue', true)"><svg><use href="#i-list"/></svg><span class="nav-label">任务队列</span><span class="nav-badge" id="tb-queue">0</span></button>
     <button class="navitem" data-tab="share-download" onclick="switchTab('share-download', true)"><svg><use href="#i-download"/></svg><span class="nav-label">链接下载</span></button>
+    <button class="navitem single-pf-only xhs-rn-only" data-tab="link-convert" onclick="switchTab('link-convert', true)"><svg><use href="#i-link"/></svg><span class="nav-label">链接转化</span></button>
     <div class="nav-sep">安全与系统</div>
     <button class="navitem" data-tab="risk-control" onclick="switchTab('risk-control', true)"><svg><use href="#i-shield"/></svg><span class="nav-label">风控中心</span><span class="nav-badge" id="tb-risk">0</span></button>
     <button class="navitem" data-tab="notifications" onclick="switchTab('notifications', true)"><svg><use href="#i-bell"/></svg><span class="nav-label">通知渠道</span></button>

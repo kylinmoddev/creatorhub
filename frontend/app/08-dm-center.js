@@ -69,8 +69,11 @@ function syncDmPlatformUI() {
     hint.innerHTML = `<span class="ic-text"><svg aria-hidden="true"><use href="#i-msg"/></svg><b>网页私信</b></span>：${esc(text)}`;
   }
   if (syncBtn) {
-    syncBtn.disabled = !!unsupported;
-    syncBtn.title = unsupported || "同步当前账号的私信会话";
+    const liveDm = HUB_ACC ? window.CreatorHubProgress?.getTask?.("dm_sync:" + HUB_ACC) : null;
+    const dmSyncing = Boolean(HUB_ACC && (_WATCHED_DM_SYNCS.has("dm_sync:" + HUB_ACC) || (liveDm && ["queued", "running"].includes(liveDm.status))));
+    syncBtn.disabled = !!unsupported || dmSyncing;
+    syncBtn.title = unsupported || (dmSyncing ? "正在后台同步当前账号私信…" : "同步当前账号的私信会话");
+    syncBtn.innerHTML = dmSyncing ? `<span class="spin"></span>后台同步中` : `${ic("i-refresh")}同步私信`;
   }
 }
 
@@ -103,21 +106,64 @@ function convRow(c) {
     ${c.unread_count ? `<span class="unread">${c.unread_count}</span>` : ""}
   </div>`;
 }
+const _WATCHED_DM_SYNCS = new Set();
+window.addEventListener("creatorhub:progress:update", e => {
+  const task = e?.detail?.task;
+  if (!task || task.category !== "dm_sync") return;
+  if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "hub") {
+    syncDmPlatformUI();
+  }
+  if (!["completed", "failed", "canceled", "skipped"].includes(task.status)) return;
+  if (_WATCHED_DM_SYNCS.has(task.task_key)) {
+    _WATCHED_DM_SYNCS.delete(task.task_key);
+    const r = task.extra?.result;
+    if (task.status === "failed") {
+      toast("私信同步失败:" + (task.error || "未知错误"), "err", 7000);
+    } else if (task.status === "skipped" || r?.skipped) {
+      if (r?.cached) toast(`检查间隔保护中，已展示 ${r.fetched} 个现有会话`, "ok");
+      else toast(`检查间隔保护中：${r?.reason || task.error || "请稍后再试"}`, "info");
+    } else if (r) {
+      toast(`同步完成：${r.fetched} 个会话，新增消息 ${r.added}`, "ok");
+    }
+  }
+  if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "hub" && String(HUB_ACC) === String(task.account_id)) {
+    syncDmPlatformUI();
+    refreshDmConvs();
+    refreshDmAutomation();
+  }
+});
 async function syncDm() {
   if (!HUB_ACC) { toast("请先选择账号", "err"); return; }
   const unsupported = dmUnsupportedReason(PLATFORM);
   if (unsupported) { toast(unsupported, "info", 6000); return; }
-  await withBusy(evtBtn(), "同步中", async () => {
-    try {
-      const r = await api("/api/accounts/" + HUB_ACC + "/dm/sync", { method: "POST" });
-      if (r.skipped && r.cached) toast(`检查间隔保护中，已展示 ${r.fetched} 个现有会话`, "ok");
-      else if (r.skipped) toast(`检查间隔保护中，请稍后再试`, "ok");
-      else toast(`同步完成：${r.fetched} 个会话，新增消息 ${r.added}`, "ok");
+  const btn = evtBtn() || $("dm-sync-btn");
+  const restore = btnLoading(btn, "提交中");
+  try {
+    const r = await api("/api/accounts/" + HUB_ACC + "/dm/sync?async_mode=true", { method: "POST", quiet: true });
+    if (r && r.async && r.queued) {
+      if (r.task_key) _WATCHED_DM_SYNCS.add(r.task_key);
+      restore();
+      syncDmPlatformUI();
+      toast(
+        r.already_running
+          ? "该账号私信正在后台同步中，可在顶栏「活动中心」查看进度"
+          : "已开始后台同步私信，可在顶栏「活动中心」查看进度",
+        "info",
+        4200,
+      );
+      return;
     }
-    catch (e) { toast("同步失败:" + e.message, "err"); }
-  });
-  refreshDmConvs();
-  refreshDmAutomation();
+    if (r.skipped && r.cached) toast(`检查间隔保护中，已展示 ${r.fetched} 个现有会话`, "ok");
+    else if (r.skipped) toast(`检查间隔保护中，请稍后再试`, "ok");
+    else toast(`同步完成：${r.fetched} 个会话，新增消息 ${r.added}`, "ok");
+    refreshDmConvs();
+    refreshDmAutomation();
+  } catch (e) {
+    toast("同步失败:" + e.message, "err");
+  } finally {
+    restore();
+    syncDmPlatformUI();
+  }
 }
 async function openDmConv(convId) {
   DM_CONV = convId;
@@ -365,51 +411,56 @@ function accOptions(list, ph, opts = {}) {
   return `<option value="">${ph}</option>` +
     ordered.map(a => `<option value="${a.id}">${esc(a.nickname)}${a.has_creator ? " · 创作号" : ""}${_accountRoleTag(a, !!opts.preferCrawler)}${a.status === "invalid" ? "（登录失效）" : ""}</option>`).join("");
 }
+// 首次进入平台才默认选第一个账号。后台同步时保留选择；原账号失效则留空，避免悄悄换号。
+function syncAccountOptions(sel, list, placeholder, { preferCrawler = false, defaultId = "", localOnly = false } = {}) {
+  const current = sel.value;
+  const firstLoad = sel.dataset.accountPlatform !== PLATFORM;
+  const options = accOptions(list, placeholder, { preferCrawler });
+  if (!firstLoad && sel._accountOptions === options && sel._localOnly === localOnly) return;
+  sel._accountOptions = options;
+  sel._localOnly = localOnly;
+  sel.innerHTML = options;
+  sel.value = localOnly ? "" : list.some(a => String(a.id) === current) ? current
+    : firstLoad ? String(defaultId || "") : "";
+  if (list.length || localOnly) sel.dataset.accountPlatform = PLATFORM;
+  sel._csSync?.();
+}
+function monitorAccounts(platform) {
+  return _preferCrawlAccounts(ACCOUNTS.filter(a => a.platform === platform && a.status === "active"
+    && (a.has_monitor_session ?? (!MONITOR_ACCOUNT_REQUIRED.includes(platform) || platform === "douyin" || a.has_storage || a.has_creator))));
+}
+function collectionAccounts(platform, accounts = ACCOUNTS) {
+  return _preferCrawlAccounts(accounts.filter(a => a.platform === platform && a.status === "active"
+    && a.has_storage && a.account_role !== "publish"));
+}
 function populateAccountSelect() {
   const sel = $("t-acc"); if (!sel) return;
-  const current = sel.value;
   const required = MONITOR_ACCOUNT_REQUIRED.includes(PLATFORM);
   const channels = PLATFORM === "shipinhao";
   const platformName = PF_NAME[PLATFORM] || "当前平台";
-  const list = required
-    ? _preferCrawlAccounts(ACCOUNTS.filter(a => a.status === "active" && (a.has_storage || a.has_creator)))
-    : _preferCrawlAccounts(ACCOUNTS);
-  sel.innerHTML = accOptions(
-    list,
+  const list = monitorAccounts(PLATFORM);
+  syncAccountOptions(sel, list,
     required ? (list.length ? `请选择${platformName}账号(必选)` : `暂无可用${platformName}账号`) : channels ? "默认走本机微信客户端（无需账号）" : "不指定账号（匿名抓取）",
-    { preferCrawler: true },
+    { preferCrawler: true, localOnly: channels, defaultId: required && list.find(a => a.account_role !== "publish")?.id },
   );
-  // 需登录平台默认优先选中非 publish 角色的活跃账号
-  if (channels) sel.value = "";
-  else if (list.some(a => String(a.id) === current)) sel.value = current;
-  else if (required && list.length) sel.value = String(list[0].id);
-  else sel.value = "";
   if ($("t-acc-wrap")) $("t-acc-wrap").style.display = channels ? "none" : "";
-  if (sel._csSync) sel._csSync();
 }
 function collectionRequiresAccount(platform = PLATFORM) {
   return platform !== "shipinhao";
 }
 function populateCollectionAccount() {
   const sel = $("col-account"); if (!sel) return;
-  const current = sel.value;
   const platformName = PF_NAME[PLATFORM] || "平台";
   const requiresAccount = collectionRequiresAccount(PLATFORM);
   const channels = PLATFORM === "shipinhao";
-  const list = _preferCrawlAccounts(ACCOUNTS.filter(a => a.platform === PLATFORM && a.status !== "invalid" && a.has_storage));
+  const list = collectionAccounts(PLATFORM);
   const placeholder = requiresAccount
-    ? (list.length ? `请选择${platformName}账号` : `暂无可用${platformName}账号`)
+    ? (list.length ? `请选择${platformName}账号` : "请先登录采集号或混合号")
     : "使用本机微信通道（无需网页账号）";
-  sel.innerHTML = accOptions(list, placeholder, { preferCrawler: true });
+  syncAccountOptions(sel, list, placeholder, { preferCrawler: true, localOnly: !requiresAccount, defaultId: list[0]?.id });
   sel.required = requiresAccount;
   if ($("col-account-wrap")) $("col-account-wrap").style.display = (channels && !requiresAccount) ? "none" : "";
-  if (!requiresAccount) {
-    setFieldError(sel, "");
-    sel.value = "";
-  } else if (list.some(a => String(a.id) === current)) sel.value = current;
-  else if (list.length) sel.value = String(list[0].id);
-  else sel.value = "";
-  if (sel._csSync) sel._csSync();
+  if (!requiresAccount) setFieldError(sel, "");
 }
 function onWatchKindChange() {
   applyWatchForm(true);
@@ -440,40 +491,26 @@ function applyWatchForm(resetFeedback = false) {
 }
 function populateWatchAccount() {
   const sel = $("w-acc"); if (!sel) return;
-  const current = sel.value;
   const channels = PLATFORM === "shipinhao";
   const required = WATCH_ACCOUNT_REQUIRED.includes(PLATFORM);
   const creatorOnly = PLATFORM === "douyin" && $("w-mode") && $("w-mode").value === "creator";
-  const baseList = required
-    ? ACCOUNTS.filter(a => a.status === "active" && (a.has_storage || a.has_creator))
-    : creatorOnly ? ACCOUNTS.filter(a => a.has_creator) : ACCOUNTS;
+  const baseList = ACCOUNTS.filter(a => a.status === "active" && (creatorOnly ? a.has_creator
+    : !required || a.has_storage || a.has_creator));
   const list = creatorOnly ? baseList : _preferCrawlAccounts(baseList);
   const ph = required
     ? (list.length ? `请选择${PF_NAME[PLATFORM] || "当前平台"}账号(必选)` : `暂无可用${PF_NAME[PLATFORM] || "当前平台"}账号`)
     : (creatorOnly ? (list.length ? "请选择创作者账号(必选)" : "无创作者账号,请先创作者登录") : channels ? "默认走本机微信客户端（无需账号）" : "不指定账号");
-  sel.innerHTML = accOptions(list, ph, { preferCrawler: !creatorOnly });
-  if (channels) sel.value = "";
-  else if (list.some(a => String(a.id) === current)) sel.value = current;
-  else if ((required || creatorOnly) && list.length) sel.value = String(list[0].id);
-  else sel.value = "";
+  syncAccountOptions(sel, list, ph, { preferCrawler: !creatorOnly, localOnly: channels, defaultId: (required || creatorOnly) && list[0]?.id });
   if ($("w-acc-wrap")) $("w-acc-wrap").style.display = channels ? "none" : "";
-  if (sel._csSync) sel._csSync();
 }
 function populateDanmakuAccount() {
   const sel = $("d-w-acc"); if (!sel) return;
-  const current = sel.value;
   const pf = PLATFORM === "bilibili" ? "bilibili" : "douyin";
   const creatorOnly = pf === "douyin" && $("d-w-mode") && $("d-w-mode").value === "creator";
-  const baseList = creatorOnly
-    ? ACCOUNTS.filter(a => a.platform === "douyin" && a.has_creator)
-    : ACCOUNTS.filter(a => a.platform === pf);
+  const baseList = ACCOUNTS.filter(a => a.platform === pf && a.status === "active" && (!creatorOnly || a.has_creator));
   const list = creatorOnly ? baseList : _preferCrawlAccounts(baseList);
   const ph = creatorOnly ? (list.length ? "请选择创作者账号(必选)" : "无创作者账号,请先创作者登录") : "不指定账号";
-  sel.innerHTML = accOptions(list, ph, { preferCrawler: !creatorOnly });
-  if (list.some(a => String(a.id) === current)) sel.value = current;
-  else if (creatorOnly && list.length) sel.value = String(list[0].id);
-  else sel.value = "";
-  if (sel._csSync) sel._csSync();
+  syncAccountOptions(sel, list, ph, { preferCrawler: !creatorOnly, defaultId: creatorOnly && list[0]?.id });
 }
 function applyDanmakuForm(resetFeedback = false) {
   const isBili = PLATFORM === "bilibili";
@@ -507,32 +544,67 @@ function applyDanmakuForm(resetFeedback = false) {
   if (probeWrap) probeWrap.hidden = mode === "creator" || isBili;
   populateDanmakuAccount();
 }
+const _WATCHED_PROFILE_REFRESHES = new Set();
+function _toastProfileRefreshResult(r) {
+  if (!r) return;
+  if (r.skipped) {
+    toast("本次未执行资料刷新:" + (r.reason || "账号当前不可探测"), "info");
+    return;
+  }
+  if (["xhs", "rednote"].includes(r.platform || PLATFORM) && r.login_scope === "creator" && !r.has_read_login) {
+    toast("创作平台登录有效，资料已更新；主站读取登录尚未配置", "info", 8000);
+    return;
+  }
+  const refreshedPlatform = r.platform || PLATFORM;
+  const idLbl = refreshedPlatform === "xhs" ? " · 小红书号 "
+    : refreshedPlatform === "kuaishou" ? " · 快手号 "
+    : refreshedPlatform === "shipinhao" ? " · 视频号 "
+    : refreshedPlatform === "tiktok" ? " · TikTok号 "
+    : refreshedPlatform === "rednote" ? " · Rednote号 " : refreshedPlatform === "bilibili" ? " · UID " : " · 抖音号 ";
+  toast("资料已更新，登录状态已恢复:" + (r.nickname || "") + (r.douyin_id ? idLbl + r.douyin_id : ""), "ok");
+}
+window.addEventListener("creatorhub:progress:update", e => {
+  const task = e?.detail?.task;
+  if (!task || task.category !== "account_probe" || task.extra?.kind !== "account_refresh") return;
+  if (!["completed", "failed", "canceled", "skipped"].includes(task.status)) return;
+  if (_WATCHED_PROFILE_REFRESHES.has(task.task_key)) {
+    _WATCHED_PROFILE_REFRESHES.delete(task.task_key);
+    const r = task.extra?.result;
+    if (task.status === "failed") {
+      toast("刷新失败:" + (task.error || "未知错误"), "err", 7000);
+    } else if (task.status === "skipped") {
+      toast("本次未执行资料刷新:" + (r?.reason || task.error || "账号当前不可探测"), "info");
+    } else {
+      _toastProfileRefreshResult(r);
+    }
+  }
+  refreshAccounts({ quiet: true });
+  window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+});
 async function refreshProfile(id) {
   const btn = evtBtn();
-  await withBusy(btn, "\u83b7\u53d6\u4e2d", async () => {
-    try {
-      const r = await api("/api/accounts/" + id + "/refresh-profile", { method: "POST" });
-      if (r.skipped) {
-        toast("\u672c\u6b21\u672a\u6267\u884c\u8d44\u6599\u5237\u65b0:" + (r.reason || "\u8d26\u53f7\u5f53\u524d\u4e0d\u53ef\u63a2\u6d4b"), "info");
-        return;
-      }
-      if (["xhs", "rednote"].includes(r.platform || PLATFORM) && r.login_scope === "creator" && !r.has_read_login) {
-        toast("创作平台登录有效，资料已更新；主站读取登录尚未配置", "info", 8000);
-        return;
-      }
-      const refreshedPlatform = r.platform || PLATFORM;
-      const idLbl = refreshedPlatform === "xhs" ? " · 小红书号 "
-        : refreshedPlatform === "kuaishou" ? " · 快手号 "
-        : refreshedPlatform === "shipinhao" ? " · 视频号 "
-        : refreshedPlatform === "tiktok" ? " · TikTok号 "
-        : refreshedPlatform === "rednote" ? " · Rednote号 " : refreshedPlatform === "bilibili" ? " · UID " : " · 抖音号 ";
-      toast("\u8d44\u6599\u5df2\u66f4\u65b0\uff0c\u767b\u5f55\u72b6\u6001\u5df2\u6062\u590d:" + (r.nickname || "") + (r.douyin_id ? idLbl + r.douyin_id : ""), "ok");
-    } catch (e) {
-      toast("\u5237\u65b0\u5931\u8d25:" + e.message, "err");
+  const restore = btnLoading(btn, "提交中");
+  try {
+    const r = await api("/api/accounts/" + id + "/refresh-profile?async_mode=true", { method: "POST", quiet: true });
+    if (r && r.async && r.queued) {
+      if (r.task_key) _WATCHED_PROFILE_REFRESHES.add(r.task_key);
+      toast(
+        r.already_running
+          ? "该账号正在后台刷新资料，可在顶栏「活动中心」查看进度"
+          : "已开始后台刷新账号资料，可在顶栏「活动中心」查看实时进度",
+        "info",
+        4200,
+      );
+      return;
     }
-  });
-  await refreshAccounts();
-  window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+    _toastProfileRefreshResult(r);
+    await refreshAccounts({ quiet: true });
+    window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+  } catch (e) {
+    toast("刷新失败:" + e.message, "err");
+  } finally {
+    restore();
+  }
 }
 async function setProxy(id) {
   const a = findAnyAccount(id);

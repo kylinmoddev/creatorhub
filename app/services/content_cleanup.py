@@ -10,10 +10,8 @@ from sqlmodel import select
 from app.db import get_session
 from app.engine.downloader import Downloader
 from app.models import (ContentMediaCleanup, ContentRecord, ContentTranscript,
-                        KeywordCollectionContent, PublishTask, RemixJob, RemixProject,
-                        ShareDownloadRecord)
+                        KeywordCollectionContent, PublishTask, ShareDownloadRecord)
 from app.publish_assets import RETAIN_ASSET_STATUSES, file_version, publish_assets
-from app.remix.schema import RemixSpec
 
 
 def schedule_content_cleanup(session, record: ContentRecord | KeywordCollectionContent) -> list[int]:
@@ -85,10 +83,6 @@ def _cleanup_references(session):
             references.add(Path(cover).expanduser().resolve())
     for paths in session.exec(select(ShareDownloadRecord.files_json)):
         references.update(path.resolve() for path in paths_from_json(paths))
-    for paths, cover in session.exec(select(RemixJob.output_paths_json, RemixJob.cover_path)):
-        references.update(path.resolve() for path in paths_from_json(paths))
-        if cover:
-            references.add(Path(cover).expanduser().resolve())
     for media, raw_path, md, srt in session.exec(select(
             ContentTranscript.media_paths_json, ContentTranscript.local_media_path,
             ContentTranscript.sidecar_md_path, ContentTranscript.sidecar_srt_path)):
@@ -98,44 +92,7 @@ def _cleanup_references(session):
 
 
 def _remix_references(session) -> tuple[set[Path], set[tuple[str, int]]]:
-    paths: set[Path] = set()
-    sources: set[tuple[str, int]] = set()
-
-    def add_paths(*values):
-        paths.update(Path(value).expanduser().resolve()
-                     for value in values if isinstance(value, str) and value.strip())
-
-    # Projects have no archive flag. A saved project remains editable until deleted,
-    # including drafts with disabled scenes that can be enabled again.
-    projects = select(RemixProject.source_kind, RemixProject.source_id,
-                      RemixProject.spec_json, RemixProject.canvas_graph_json)
-    for kind, source_id, spec_json, canvas_json in session.exec(projects):
-        if source_id:
-            sources.add((kind, source_id))
-        spec = RemixSpec.model_validate_json(spec_json or "{}")
-        for scene in spec.scenes:
-            visual = scene.visual
-            if visual.kind in {"video_clip", "image_slide"}:
-                add_paths(visual.source_path)
-                if visual.source_id:
-                    sources.add((visual.source_kind, visual.source_id))
-            add_paths(scene.audio_source_path)
-        add_paths(spec.audio_global.bgm_path, spec.cover.custom_path, spec.brand_assets.logo_path,
-                  spec.brand_assets.intro_path, spec.brand_assets.outro_path)
-
-        canvas = json.loads(canvas_json or "{}")
-        nodes = canvas.get("nodes", []) if isinstance(canvas, dict) else []
-        if not isinstance(nodes, list):
-            raise ValueError("无效的二创画布节点")
-        for node in nodes:
-            data = node.get("data") if isinstance(node, dict) else None
-            if not isinstance(data, dict):
-                continue
-            add_paths(data.get("path"), data.get("output_path"), data.get("tail_frame_path"))
-            refs = data.get("ref_inputs")
-            if isinstance(refs, list):
-                add_paths(*(ref.get("path") for ref in refs if isinstance(ref, dict)))
-    return paths, sources
+    return set(), set()
 
 
 def clean_content_media(ids: list[int] | None = None, *, limit: int = 100) -> dict:

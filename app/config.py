@@ -28,11 +28,11 @@ class EngineConfig:
     danmaku_max_probe_points: int = 120       # 单条视频最多探测的时间点数
     danmaku_max_records_per_scan: int = 1000  # 单轮最多入库弹幕数,0=不限
     danmaku_max_records_total: int = 0        # 每个监控最多保留记录数,0=不限
-    account_check_interval_seconds: int = 1800  # 登录态独立体检/保活间隔(0=关闭)，不受普通活跃时间影响
-    idle_keepalive_hours: float = 6.0  # 兼容历史闲置保活配置；不再用于延迟登录态体检
+    account_check_interval_seconds: int = 7200  # 全局登录态体检/保活间隔(秒,默认2小时,0=关闭)；跨重启记忆并跳过近期已活跃账号
+    idle_keepalive_hours: float = 6.0  # 兼容历史闲置保活配置；已由每账号有效保活周期 + 活跃时间跳过机制统一替代
     keepalive_cookie_sync_enabled: bool = True       # 体检/保活成功后自动将最新响应/浏览器 Cookie 同步落库
     bilibili_auto_cookie_refresh: bool = True        # B站检测到需续期时自动执行官方 RSA-OAEP Cookie 续期
-    shipinhao_keepalive_interval_seconds: int = 900  # 视频号独立保活间隔(秒,0=跟随 account_check_interval_seconds)
+    shipinhao_keepalive_interval_seconds: int = 3600 # 视频号独立保活间隔(秒,默认1小时;0=跟随 account_check_interval_seconds)
     xhs_keepalive_interval_seconds: int = 14400      # 小红书独立保活间隔(秒,默认4小时降频防机械心跳;0=跟随全局)
     twitter_keepalive_interval_seconds: int = 14400  # X (Twitter) 独立保活间隔(秒,默认4小时降频防机械心跳;0=跟随全局)
     keepalive_notify_on_invalid: bool = True         # 账号登录态由有效转为失效时通过通知渠道告警
@@ -70,8 +70,8 @@ class EngineConfig:
     resident_browser_sessions: bool = True
     browser_session_idle_seconds: int = 1800
     xhs_cdp_idle_seconds: int | None = None
-    # 小红书读取默认使用常驻签名客户端直连；browser 保留为页面兼容模式。
-    xhs_read_mode: str = "api"               # api | browser
+    # 小红书读取通道: hybrid=常驻签名直连优先、失败或软降级空列表时自动回退浏览器(默认推荐); api=仅直连; browser=仅页面
+    xhs_read_mode: str = "hybrid"            # hybrid | api | browser
     xhs_publish_role_force_browser: bool = True  # 小红书发布主号(account_role=publish)强制走浏览器读取/体检，不混用裸 HTTP 直连
     # 海外小红书(Rednote)读取通道: hybrid=XYS/XYW+b1 直连优先、普通兼容失败回退页面(默认推荐); api=仅直连; browser=仅页面
     rednote_read_mode: str = "hybrid"        # hybrid | api | browser
@@ -271,11 +271,6 @@ def load_config(path: str | None = None) -> Config:
                                      if k in EngineConfig.__dataclass_fields__})
         if cfg.engine.xhs_browser_mode == "playwright":
             cfg.engine.xhs_browser_mode = "patchright"
-        xhs_read_mode = str(
-            cfg.engine.xhs_read_mode or "api").strip().lower()
-        cfg.engine.xhs_read_mode = (
-            xhs_read_mode if xhs_read_mode in {"browser", "api"}
-            else "api")
         for pub_name in ("xhs_publish_mode", "rednote_publish_mode"):
             pub_val = str(getattr(cfg.engine, pub_name, "browser") or "browser").strip().lower()
             setattr(cfg.engine, pub_name, pub_val if pub_val in {"browser", "api"} else "browser")
@@ -294,6 +289,7 @@ def load_config(path: str | None = None) -> Config:
         proxy_port = int(cfg.engine.channels_proxy_port or 2023)
         cfg.engine.channels_proxy_port = proxy_port if 1024 <= proxy_port <= 65535 else 2023
         for name, default in (
+                ("xhs_read_mode", "hybrid"),
                 ("rednote_read_mode", "hybrid"),
                 ("bilibili_read_mode", "hybrid"),
                 ("bilibili_write_mode", "hybrid"),

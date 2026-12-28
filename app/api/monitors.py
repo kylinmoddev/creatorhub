@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+from typing import Any
+
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field as PydanticField
 from sqlalchemy import func, or_
@@ -12,7 +14,15 @@ from sqlmodel import select
 from app import runtime as app_runtime
 from app.db import get_session
 from app.engine.cadence import row_deadline
-from app.models import ContentRecord, DouyinAccount, MonitorTarget
+from app.models import ContentRecord, DouyinAccount, MonitorTarget, NotificationChannel
+from app.monitor_notify import (
+    bound_channel_summaries,
+    dump_channel_ids,
+    dump_notify_payload,
+    load_channels_map,
+    parse_channel_ids_json,
+    parse_notify_payload_json,
+)
 from app.progress_hub import progress_hub
 from app.platforms.bilibili import resolve_bili_mid
 from app.platforms.douyin import resolve_sec_uid
@@ -27,35 +37,15 @@ from app.platforms.xhs import resolve_user as xhs_resolve_user
 from app.scheduling import utc_iso
 from app.services import collections as collections_service
 from app.services import contents as contents_service
+from app.services import download_paths as download_paths_service
 from app.services import metadata as metadata_service
+from app.services.task_rules import (
+    TargetIn, monitor_account, validate_monitor_input,
+    validate_monitor_strategy as _validate_monitor_strategy,
+)
 from app.submissions import replay_if_exists, submit_once
 
 router = APIRouter()
-
-
-class TargetIn(BaseModel):
-    url_or_secuid: str                       # 创作者主页链接 / 分享文案 / ID
-    platform: str = "douyin"                # 平台标识
-    target_kind: str = "creator"            # 仅支持 creator（创作者主页）
-    account_id: int | None = None
-    interval_seconds: int = 300
-    initial_backfill_count: int | None = None
-    download_dir: str = ""
-    video_quality: str = ""
-    download_enabled: bool = True
-    media_filter: str = "all"
-    download_keywords: list[str] | str = PydanticField(default_factory=list)
-    max_scrolls: int = 0
-    max_items_per_scan: int = 0
-    record_media_filter: str = "all"
-    min_like_count: int = 0
-    min_comment_count: int = 0
-    recent_days: int = 0
-    include_keywords: list[str] = PydanticField(default_factory=list)
-    exclude_keywords: list[str] = PydanticField(default_factory=list)
-    alias: str = ""
-    group_name: str = ""
-    tags: list[str] = PydanticField(default_factory=list)
 
 
 class TargetUpdate(BaseModel):
@@ -74,31 +64,47 @@ class TargetUpdate(BaseModel):
     recent_days: int | None = None
     include_keywords: list[str] | None = None
     exclude_keywords: list[str] | None = None
+    notify_enabled: bool | None = None
+    notify_channel_ids: list[int] | None = None
+    notify_payload: dict[str, Any] | None = None
     account_id: int | None = None
     alias: str | None = None
     group_name: str | None = None
     tags: list[str] | None = None
 
 
-def _validate_monitor_strategy(*, max_scrolls: int | None,
-                               max_items_per_scan: int | None,
-                               record_media_filter: str | None,
-                               min_like_count: int | None,
-                               min_comment_count: int | None,
-                               recent_days: int | None) -> None:
-    if max_scrolls is not None and not 0 <= max_scrolls <= 100:
-        raise HTTPException(400, "抓取深度须为 0~100；0 表示使用平台默认值")
-    if max_items_per_scan is not None and not 0 <= max_items_per_scan <= 1000:
-        raise HTTPException(400, "每轮作品上限须为 0~1000；0 表示使用平台默认值")
-    if record_media_filter is not None and record_media_filter not in (
-            "all", "video", "images"):
-        raise HTTPException(400, "作品类型筛选须为 all、video 或 images")
-    if min_like_count is not None and not 0 <= min_like_count <= 1_000_000_000:
-        raise HTTPException(400, "最低点赞数须为 0~1000000000")
-    if min_comment_count is not None and not 0 <= min_comment_count <= 1_000_000_000:
-        raise HTTPException(400, "最低评论数须为 0~1000000000")
-    if recent_days is not None and not 0 <= recent_days <= 3650:
-        raise HTTPException(400, "发布时间范围须为 0~3650 天；0 表示不限")
+class TargetBatchIn(BaseModel):
+    url_or_secuids: list[str] = PydanticField(default_factory=list)
+    platform: str = "douyin"
+    target_kind: str = "creator"
+    account_id: int | None = None
+    interval_seconds: int = 300
+    initial_backfill_count: int | None = None
+    download_dir: str = ""
+    video_quality: str = ""
+    download_enabled: bool = True
+    media_filter: str = "all"
+    download_keywords: list[str] | str = PydanticField(default_factory=list)
+    max_scrolls: int = 0
+    max_items_per_scan: int = 0
+    record_media_filter: str = "all"
+    min_like_count: int = 0
+    min_comment_count: int = 0
+    recent_days: int = 0
+    include_keywords: list[str] = PydanticField(default_factory=list)
+    exclude_keywords: list[str] = PydanticField(default_factory=list)
+    notify_enabled: bool = True
+    notify_channel_ids: list[int] = PydanticField(default_factory=list)
+    notify_payload: dict[str, Any] | None = None
+    group_name: str = ""
+    tags: list[str] = PydanticField(default_factory=list)
+
+
+class TargetBatchUpdateIn(BaseModel):
+    ids: list[int] = PydanticField(default_factory=list)
+    enabled: bool | None = None
+    account_id: int | None = None
+    clear_account: bool = False
 
 
 def _ensure_creator_monitor_available(session, *, platform: str, sec_uid: str,
@@ -120,15 +126,20 @@ def _ensure_creator_monitor_available(session, *, platform: str, sec_uid: str,
         raise HTTPException(409, detail)
 
 
-@router.post("/api/monitors")
-async def add_monitor(body: TargetIn, request: Request = None):
+async def _create_monitor_one(body: TargetIn, request: Request | None = None) -> dict:
     with get_session() as session:
-        replay = replay_if_exists(session, request=request, scope="monitor", body=body)
-        if replay is not None:
-            return replay
-    platform = body.platform if body.platform in ("douyin", "xhs", "rednote", "kuaishou", "shipinhao", "tiktok", "bilibili", "instagram", "twitter", "facebook", "youtube") else "douyin"
-    if str(body.target_kind or "creator").strip().lower() != "creator":
-        raise HTTPException(400, "主页作品监控仅支持监控创作者主页；按关键词搜索请使用「关键词采集」")
+        if request is not None:
+            replay = replay_if_exists(session, request=request, scope="monitor", body=body)
+            if replay is not None:
+                return replay
+        validate_monitor_input(body)
+        monitor_account(session, body.platform, body.account_id, allow_own=True)
+    platform = body.platform
+    backfill_count = (app_runtime.cfg.engine.monitor_initial_backfill_count
+                      if body.initial_backfill_count is None
+                      else body.initial_backfill_count)
+    if not -1 <= backfill_count <= 1000:
+        raise HTTPException(400, "首次回填数须为 -1(尽可能全量)或 0~1000")
     sec_uid = xsec_token = ""
     nickname = avatar = ""
     target_input = metadata_service._clean_platform_target_input(body.url_or_secuid, platform)
@@ -146,7 +157,7 @@ async def add_monitor(body: TargetIn, request: Request = None):
             resolve_rednote_user, target_input, app_runtime.cfg.engine.user_agent, proxy=eff_proxy
         )
         if not ref:
-            raise HTTPException(400, "无法解析海外小红书 user_id,请粘贴 www.rednote.com/zh/user/profile/... 主页链接或 24 位 user_id")
+            raise HTTPException(400, "无法解析海外小红书 user_id，请粘贴 rednote.com / xiaohongshu.com 主页链接、xhslink 短链或 24 位 user_id")
         sec_uid, xsec_token = ref.user_id, ref.xsec_token
     elif platform == "kuaishou":
         sec_uid = await metadata_service._call_resolver(
@@ -223,77 +234,19 @@ async def add_monitor(body: TargetIn, request: Request = None):
         if not sec_uid:
             raise HTTPException(400, "无法解析 sec_uid,请粘贴完整分享文案、主页链接 / v.douyin.com 短链 / sec_uid")
 
-    dl = body.download_dir.strip()
-    if not 1 <= body.interval_seconds <= 86400:
-        raise HTTPException(400, "监控间隔须为 1~86400 秒")
-    if body.media_filter not in ("all", "video", "images"):
-        raise HTTPException(400, "媒体筛选须为 all、video 或 images")
-    _validate_monitor_strategy(
-        max_scrolls=body.max_scrolls,
-        max_items_per_scan=body.max_items_per_scan,
-        record_media_filter=body.record_media_filter,
-        min_like_count=body.min_like_count,
-        min_comment_count=body.min_comment_count,
-        recent_days=body.recent_days)
-    if dl:
-        try:
-            Path(dl).expanduser().mkdir(parents=True, exist_ok=True)
-        except Exception as e:
-            raise HTTPException(400, f"下载目录不可用: {e}")
+    dl_raw = body.download_dir
     with get_session() as s:
         def create():
-            if platform in {"douyin", "xhs", "rednote", "tiktok", "instagram", "twitter", "facebook", "youtube"}:
-                platform_name = {
-                    "douyin": "抖音",
-                    "xhs": "小红书",
-                    "rednote": "海外小红书",
-                    "tiktok": "TikTok",
-                    "instagram": "Instagram",
-                    "twitter": "Twitter",
-                    "facebook": "Facebook",
-                    "youtube": "YouTube",
-                }.get(platform, platform)
-                if not body.account_id:
-                    raise HTTPException(
-                        400, f"{platform_name}主页作品监控必须选择已登录账号")
-                monitor_acc = s.get(DouyinAccount, body.account_id)
-                if (not monitor_acc or monitor_acc.platform != platform
-                        or monitor_acc.status != "active"):
-                    raise HTTPException(400, f"所选{platform_name}账号不存在或登录态已失效")
-                if (platform in {"xhs", "rednote", "tiktok", "instagram", "twitter", "facebook", "youtube"}
-                        and not (monitor_acc.storage_state
-                                 or monitor_acc.creator_storage_state
-                                 or monitor_acc.cookie)):
-                    raise HTTPException(400, f"所选 {platform_name} 账号缺少登录会话，请重新登录")
-            elif body.account_id:
-                monitor_acc = s.get(DouyinAccount, body.account_id)
-                if not monitor_acc or monitor_acc.platform != platform or monitor_acc.status != "active":
-                    raise HTTPException(400, "所选账号不存在、登录态已失效或与监控平台不匹配")
-            else:
-                monitor_acc = None
-            if (
-                monitor_acc is not None
-                and str(monitor_acc.account_role or "hybrid").strip().lower() == "publish"
-                and not (
-                    (monitor_acc.sec_uid and monitor_acc.sec_uid == sec_uid)
-                    or (monitor_acc.uid and monitor_acc.uid == sec_uid)
-                    or (monitor_acc.douyin_id and monitor_acc.douyin_id == sec_uid)
-                )
-            ):
-                raise HTTPException(
-                    400,
-                    "该账号角色设为「发布主号 (publish)」，禁止绑定外部竞品主页监控以免高频巡检牵连主号；请改选「仅采集号 (crawler)」或「混合号 (hybrid)」",
-                )
+            monitor_acc = monitor_account(s, platform, body.account_id, sec_uid=sec_uid, allow_own=True)
             _ensure_creator_monitor_available(
                 s, platform=platform, sec_uid=sec_uid, account_id=body.account_id)
             q = body.video_quality.strip()
-            if q and q not in metadata_service.QUALITY_CHOICES:
-                raise HTTPException(400, f"画质取值无效: {q}")
-            backfill_count = (app_runtime.cfg.engine.monitor_initial_backfill_count
-                              if body.initial_backfill_count is None
-                              else body.initial_backfill_count)
-            if backfill_count < -1 or backfill_count > 1000:
-                raise HTTPException(400, "首次回填数须为 -1(尽可能全量)或 0~1000")
+            try:
+                dl, _ = download_paths_service.ensure_writable_download_dir(
+                    dl_raw, allow_empty=True, collapse_default=False
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
             t = MonitorTarget(platform=platform, target_kind="creator", keyword="",
                               sec_uid=sec_uid, xsec_token=xsec_token,
                               nickname=nickname,
@@ -317,12 +270,181 @@ async def add_monitor(body: TargetIn, request: Request = None):
                               include_keywords=metadata_service._dump_meta_tags(
                                   metadata_service._meta_tags(body.include_keywords)),
                               exclude_keywords=metadata_service._dump_meta_tags(
-                                  metadata_service._meta_tags(body.exclude_keywords)))
+                                  metadata_service._meta_tags(body.exclude_keywords)),
+                              notify_enabled=bool(body.notify_enabled),
+                              notify_channel_ids_json=dump_channel_ids(body.notify_channel_ids),
+                              notify_payload_json=dump_notify_payload("monitor", body.notify_payload, strict=True))
             s.add(t); s.flush()
-            return _target_dict(t, monitor_acc)
+            ch_map = load_channels_map(s, parse_channel_ids_json(t.notify_channel_ids_json))
+            return _target_dict(t, monitor_acc, ch_map)
 
-        payload, _created = submit_once(s, request=request, scope="monitor", body=body, create=create)
+        if request is not None:
+            payload, _created = submit_once(s, request=request, scope="monitor", body=body, create=create)
+            return payload
+        payload = create()
+        s.commit()
         return payload
+
+
+@router.post("/api/monitors")
+async def add_monitor(body: TargetIn, request: Request = None):
+    return await _create_monitor_one(body, request=request)
+
+
+@router.post("/api/monitors/batch")
+async def batch_add_monitors(body: TargetBatchIn):
+    raw_items = list(dict.fromkeys(str(x or "").strip() for x in body.url_or_secuids if str(x or "").strip()))
+    if not raw_items:
+        raise HTTPException(400, "请至少输入一条创作者主页链接或 ID")
+    if len(raw_items) > 100:
+        raise HTTPException(400, "单次批量导入最多支持 100 条主页监控")
+    probe = TargetIn(
+        url_or_secuid=raw_items[0],
+        platform=body.platform,
+        target_kind=body.target_kind,
+        account_id=body.account_id,
+        interval_seconds=body.interval_seconds,
+        initial_backfill_count=body.initial_backfill_count,
+        download_dir=body.download_dir,
+        video_quality=body.video_quality,
+        download_enabled=body.download_enabled,
+        media_filter=body.media_filter,
+        download_keywords=body.download_keywords,
+        max_scrolls=body.max_scrolls,
+        max_items_per_scan=body.max_items_per_scan,
+        record_media_filter=body.record_media_filter,
+        min_like_count=body.min_like_count,
+        min_comment_count=body.min_comment_count,
+        recent_days=body.recent_days,
+        include_keywords=body.include_keywords,
+        exclude_keywords=body.exclude_keywords,
+        notify_enabled=body.notify_enabled,
+        notify_channel_ids=body.notify_channel_ids,
+        notify_payload=body.notify_payload,
+        alias="",
+        group_name=body.group_name,
+        tags=body.tags,
+    )
+    validate_monitor_input(probe)
+    dump_notify_payload("monitor", body.notify_payload, strict=True)
+    try:
+        download_paths_service.ensure_writable_download_dir(
+            body.download_dir, allow_empty=True, collapse_default=False
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    with get_session() as session:
+        monitor_account(session, body.platform, body.account_id, allow_own=True)
+
+    created_items: list[dict] = []
+    errors: list[dict[str, str]] = []
+    skipped_duplicate = 0
+    failed = 0
+    for raw in raw_items:
+        item_body = TargetIn(
+            url_or_secuid=raw,
+            platform=body.platform,
+            target_kind=body.target_kind,
+            account_id=body.account_id,
+            interval_seconds=body.interval_seconds,
+            initial_backfill_count=body.initial_backfill_count,
+            download_dir=body.download_dir,
+            video_quality=body.video_quality,
+            download_enabled=body.download_enabled,
+            media_filter=body.media_filter,
+            download_keywords=body.download_keywords,
+            max_scrolls=body.max_scrolls,
+            max_items_per_scan=body.max_items_per_scan,
+            record_media_filter=body.record_media_filter,
+            min_like_count=body.min_like_count,
+            min_comment_count=body.min_comment_count,
+            recent_days=body.recent_days,
+            include_keywords=body.include_keywords,
+            exclude_keywords=body.exclude_keywords,
+            notify_enabled=body.notify_enabled,
+            notify_channel_ids=body.notify_channel_ids,
+            notify_payload=body.notify_payload,
+            alias="",
+            group_name=body.group_name,
+            tags=body.tags,
+        )
+        try:
+            created_items.append(await _create_monitor_one(item_body, request=None))
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                skipped_duplicate += 1
+            else:
+                failed += 1
+                errors.append({"input": raw[:120], "error": str(exc.detail)})
+        except Exception as exc:
+            failed += 1
+            errors.append({"input": raw[:120], "error": str(exc)[:160]})
+    return {
+        "ok": True,
+        "total": len(raw_items),
+        "created": len(created_items),
+        "skipped_duplicate": skipped_duplicate,
+        "failed": failed,
+        "items": created_items,
+        "errors": errors[:30],
+    }
+
+
+@router.post("/api/monitors/batch-update")
+async def batch_update_monitors(body: TargetBatchUpdateIn):
+    target_ids = list(dict.fromkeys(int(i) for i in body.ids if int(i) > 0))
+    if not target_ids:
+        raise HTTPException(400, "请先选择要修改的主页监控")
+    if len(target_ids) > 500:
+        raise HTTPException(400, "单次最多批量修改 500 条监控")
+    if body.enabled is None and body.account_id is None and not body.clear_account:
+        raise HTTPException(400, "未指定要批量修改的配置项")
+    if body.account_id is not None and body.clear_account:
+        raise HTTPException(400, "不能同时指定新账号与解绑账号")
+
+    updated = 0
+    skipped = 0
+    errors: list[dict[str, Any]] = []
+    with get_session() as s:
+        if body.account_id is not None:
+            acc = s.get(DouyinAccount, body.account_id)
+            if not acc or acc.status != "active":
+                raise HTTPException(400, "目标账号不存在或登录态已失效，请重新登录后再批量换号")
+        for tid in target_ids:
+            t = s.get(MonitorTarget, tid)
+            if not t:
+                skipped += 1
+                continue
+            label = t.alias or t.nickname or t.sec_uid or f"#{tid}"
+            if (t.target_kind or "creator") != "creator":
+                skipped += 1
+                errors.append({"id": tid, "name": label, "error": "历史关键词监控已下线，不支持批量修改"})
+                continue
+            eff_aid = None if body.clear_account else (
+                body.account_id if body.account_id is not None else t.account_id
+            )
+            try:
+                if body.clear_account or body.account_id is not None:
+                    monitor_account(s, t.platform, eff_aid, sec_uid=t.sec_uid, allow_own=True)
+                    _ensure_creator_monitor_available(
+                        s, platform=t.platform, sec_uid=t.sec_uid,
+                        account_id=eff_aid, exclude_id=t.id,
+                    )
+                if body.enabled is True:
+                    monitor_account(s, t.platform, eff_aid, sec_uid=t.sec_uid, allow_own=True)
+            except HTTPException as exc:
+                skipped += 1
+                errors.append({"id": tid, "name": label, "error": str(exc.detail)})
+                continue
+            if body.clear_account or body.account_id is not None:
+                t.account_id = eff_aid
+            if body.enabled is not None:
+                t.enabled = bool(body.enabled)
+            s.add(t)
+            s.flush()
+            updated += 1
+        s.commit()
+    return {"ok": True, "updated": updated, "skipped": skipped, "errors": errors[:20]}
 
 
 @router.put("/api/monitors/{tid}")
@@ -334,12 +456,12 @@ async def update_monitor(tid: int, body: TargetUpdate):
         if (t.target_kind or "creator") != "creator":
             raise HTTPException(400, "历史关键词监控已下线，仅支持查看或删除；按关键词搜索请使用「关键词采集」")
         if body.download_dir is not None:
-            dl = body.download_dir.strip()
-            if dl:
-                try:
-                    Path(dl).expanduser().mkdir(parents=True, exist_ok=True)
-                except Exception as e:
-                    raise HTTPException(400, f"下载目录不可用: {e}")
+            try:
+                dl, _ = download_paths_service.ensure_writable_download_dir(
+                    body.download_dir, allow_empty=True, collapse_default=False
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
             t.download_dir = dl
         if body.interval_seconds is not None:
             if not 1 <= body.interval_seconds <= 86400:
@@ -395,30 +517,14 @@ async def update_monitor(tid: int, body: TargetUpdate):
             t.include_keywords = metadata_service._dump_meta_tags(metadata_service._meta_tags(body.include_keywords))
         if body.exclude_keywords is not None:
             t.exclude_keywords = metadata_service._dump_meta_tags(metadata_service._meta_tags(body.exclude_keywords))
+        if body.notify_enabled is not None:
+            t.notify_enabled = bool(body.notify_enabled)
+        if body.notify_channel_ids is not None:
+            t.notify_channel_ids_json = dump_channel_ids(body.notify_channel_ids)
+        if body.notify_payload is not None:
+            t.notify_payload_json = dump_notify_payload("monitor", body.notify_payload, strict=True)
         if body.account_id is not None:
-            acc = s.get(DouyinAccount, body.account_id)
-            if not acc or acc.platform != t.platform or acc.status != "active":
-                raise HTTPException(400, "账号不存在、登录态失效或与监控平台不匹配")
-            if (t.platform in {"xhs", "rednote", "tiktok", "instagram", "twitter", "facebook", "youtube"}
-                    and not (acc.storage_state or acc.creator_storage_state or acc.cookie)):
-                pname_t = {
-                    "xhs": "小红书", "rednote": "海外小红书",
-                    "instagram": "Instagram", "twitter": "Twitter",
-                    "facebook": "Facebook", "youtube": "YouTube",
-                }.get(t.platform, "TikTok")
-                raise HTTPException(400, f"所选 {pname_t} 账号缺少登录会话，请重新登录")
-            if (
-                str(acc.account_role or "hybrid").strip().lower() == "publish"
-                and not (
-                    (acc.sec_uid and acc.sec_uid == t.sec_uid)
-                    or (acc.uid and acc.uid == t.sec_uid)
-                    or (acc.douyin_id and acc.douyin_id == t.sec_uid)
-                )
-            ):
-                raise HTTPException(
-                    400,
-                    "该账号角色设为「发布主号 (publish)」，禁止绑定外部竞品主页监控以免高频巡检牵连主号；请改选「仅采集号 (crawler)」或「混合号 (hybrid)」",
-                )
+            monitor_account(s, t.platform, body.account_id, sec_uid=t.sec_uid, allow_own=True)
             _ensure_creator_monitor_available(
                 s, platform=t.platform, sec_uid=t.sec_uid,
                 account_id=body.account_id, exclude_id=t.id)
@@ -431,28 +537,15 @@ async def update_monitor(tid: int, body: TargetUpdate):
             t.tags = metadata_service._dump_meta_tags(metadata_service._meta_tags(body.tags))
         s.add(t); s.commit(); s.refresh(t)
         acc_row = s.get(DouyinAccount, t.account_id) if t.account_id else None
-        return _target_dict(t, acc_row)
-
-
-_ACCOUNT_REQUIRED_MONITOR_PLATFORMS = frozenset({
-    "douyin", "xhs", "rednote", "tiktok",
-    "instagram", "twitter", "facebook", "youtube",
-})
+        ch_map = load_channels_map(s, parse_channel_ids_json(t.notify_channel_ids_json))
+        return _target_dict(t, acc_row, ch_map)
 
 
 def _ensure_monitor_account_active(s, target: MonitorTarget, *, action: str) -> None:
-    if target.account_id:
-        acc = s.get(DouyinAccount, target.account_id)
-        if not acc or acc.platform != target.platform or acc.status != "active":
-            raise HTTPException(
-                400,
-                f"绑定账号不存在或登录态已失效，无法{action}；请先重新登录或在「编辑」中更换有效账号",
-            )
-    elif target.platform in _ACCOUNT_REQUIRED_MONITOR_PLATFORMS:
-        raise HTTPException(
-            400,
-            f"该平台主页作品监控必须绑定有效账号，无法{action}；请先在「编辑」中绑定已登录账号",
-        )
+    try:
+        monitor_account(s, target.platform, target.account_id, sec_uid=target.sec_uid, allow_own=True)
+    except HTTPException as exc:
+        raise HTTPException(400, f"{action}前请检查绑定账号：{exc.detail}") from None
 
 
 @router.get("/api/monitors")
@@ -474,9 +567,13 @@ async def list_monitors(platform: str | None = None):
             }
             if acc_ids else {}
         )
+        all_ch_ids: set[int] = set()
+        for t in ts:
+            all_ch_ids.update(parse_channel_ids_json(getattr(t, "notify_channel_ids_json", "[]")))
+        ch_map = load_channels_map(s, all_ch_ids)
         out = []
         for t in ts:
-            d = _target_dict(t, acc_map.get(int(t.account_id)) if t.account_id else None)
+            d = _target_dict(t, acc_map.get(int(t.account_id)) if t.account_id else None, ch_map)
             d["content_count"] = counts.get(t.id, 0)
             out.append(d)
         return out
@@ -692,7 +789,11 @@ async def target_contents(tid: int):
         return contents_service._content_records(s, rows)
 
 
-def _target_dict(t: MonitorTarget, acc: DouyinAccount | None = None) -> dict:
+def _target_dict(
+    t: MonitorTarget,
+    acc: DouyinAccount | None = None,
+    channels_map: dict[int, NotificationChannel] | None = None,
+) -> dict:
     nickname = (tiktok_display_text(t.nickname)
                 if t.platform == "tiktok" else t.nickname)
     if t.platform in {"tiktok", "instagram", "twitter"} and not nickname and t.sec_uid and not t.sec_uid.isdigit():
@@ -707,6 +808,8 @@ def _target_dict(t: MonitorTarget, acc: DouyinAccount | None = None) -> dict:
     else:
         account_status = ""
         account_nickname = ""
+    notify_channel_ids = parse_channel_ids_json(getattr(t, "notify_channel_ids_json", "[]"))
+    notify_payload = parse_notify_payload_json("monitor", getattr(t, "notify_payload_json", "{}"))
     return {
         "id": t.id, "platform": t.platform, "target_kind": t.target_kind,
         "keyword": t.keyword,
@@ -727,6 +830,10 @@ def _target_dict(t: MonitorTarget, acc: DouyinAccount | None = None) -> dict:
         "recent_days": t.recent_days,
         "include_keywords": metadata_service._load_meta_tags(t.include_keywords),
         "exclude_keywords": metadata_service._load_meta_tags(t.exclude_keywords),
+        "notify_enabled": bool(getattr(t, "notify_enabled", True)),
+        "notify_channel_ids": notify_channel_ids,
+        "bound_channels": bound_channel_summaries(notify_channel_ids, channels_map or {}),
+        "notify_payload": notify_payload,
         "account_id": t.account_id,
         "account_status": account_status,
         "account_nickname": account_nickname,

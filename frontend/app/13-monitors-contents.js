@@ -1,56 +1,132 @@
 // 13-monitors-contents.js — 主页作品监控目标管理、已捕获内容库检索、批量操作与本地文件定位。
+let _MON_BATCH_MODE = false;
+function toggleMonitorBatchMode(force) {
+  _MON_BATCH_MODE = typeof force === "boolean" ? force : !_MON_BATCH_MODE;
+  const singleWrap = $("t-single-wrap"), batchWrap = $("t-batch-wrap"), btn = $("t-batch-toggle");
+  const aliasInput = $("t-alias"), feedback = $("t-url-feedback");
+  if (singleWrap) singleWrap.hidden = _MON_BATCH_MODE;
+  if (batchWrap) batchWrap.hidden = !_MON_BATCH_MODE;
+  if (btn) {
+    btn.classList.toggle("is-active", _MON_BATCH_MODE);
+    const label = btn.querySelector("span");
+    if (label) label.textContent = _MON_BATCH_MODE ? "返回单条输入" : "多行批量导入";
+  }
+  if (aliasInput) {
+    aliasInput.disabled = _MON_BATCH_MODE;
+    if (_MON_BATCH_MODE) aliasInput.value = "";
+    aliasInput.placeholder = _MON_BATCH_MODE ? "批量导入时跳过管理别名" : "如：体育主号";
+  }
+  if (feedback) {
+    feedback.textContent = _MON_BATCH_MODE
+      ? "每行一条创作者主页链接、分享文案或 ID（最多 100 条），共用下方账号、频率、下载与通知配置，重复项自动跳过"
+      : "支持完整分享文案、主页长链、平台短链或用户 ID";
+  }
+  if (_MON_BATCH_MODE) $("t-urls-batch")?.focus();
+  else $("t-url")?.focus();
+}
 async function addMonitor() {
   const btn = evtBtn() || document.querySelector('button[onclick="addMonitor()"]');
   if (btn?.disabled) return;
-  await withBusy(btn, "识别中", async () => {
-  const normalizedTarget = await normalizeMonitorTarget(null, { quiet: true, toastErrors: true });
-  if (normalizedTarget === null) return;
-  const url_or_secuid = $("t-url").value.trim();
-  if (!url_or_secuid) { toast("请输入创作者主页链接 / 短链 / ID", "err"); return; }
-  if (MONITOR_ACCOUNT_REQUIRED.includes(PLATFORM) && !$("t-acc").value) {
-    const platformName = PF_NAME[PLATFORM] || "当前平台";
-    const available = ACCOUNTS.filter(a => a.status === "active" && (a.has_storage || a.has_creator));
-    if (!available.length) { toast(`请先在「账号矩阵」里完成${platformName}登录`, "err"); switchTab("accounts"); return; }
-    toast(`${platformName}主页作品监控必须选择一个已登录账号`, "err"); return;
+  const platform = PLATFORM;
+  const account = $("t-acc").value;
+  if (MONITOR_ACCOUNT_REQUIRED.includes(platform) && !account) {
+    toast($("t-acc").options.length > 1 ? "请选择监控账号" : "请先在账号矩阵登录" + PF_NAME[platform] + "账号", "err");
+    return;
   }
+  let interval;
+  try { interval = monitorIntervalSeconds("t-interval"); }
+  catch (error) { toast(error.message, "err"); return; }
+  const invalid = checkTaskNumbers(["t-recent-days", "t-min-likes", "t-min-comments"]);
+  if (invalid) { invalid.focus(); return; }
   const downloadMode = $("t-download").value;
-  $("add-msg").textContent = "解析中…";
-  await withBusy(btn, "解析中", async () => {
+  const sharedPayload = {
+    platform: PLATFORM, target_kind: "creator",
+    account_id: PLATFORM === "shipinhao" ? null : ($("t-acc").value ? +$("t-acc").value : null),
+    interval_seconds: interval,
+    initial_backfill_count: !["xhs", "rednote"].includes(PLATFORM)
+      ? ($("t-backfill").value === "" ? null : +$("t-backfill").value) : 0,
+    download_dir: downloadMode === "none" ? "" : $("t-dir").value.trim(),
+    video_quality: QUALITY_PLATFORMS.includes(PLATFORM) && downloadMode !== "none" && downloadMode !== "images" ? $("t-quality").value : "",
+    download_enabled: downloadMode !== "none",
+    media_filter: downloadMode === "none" ? "all" : downloadMode,
+    download_keywords: downloadMode === "none" ? [] : parseDownloadKeywords($("t-dl-keywords")?.value),
+    max_scrolls: +$("t-max-scrolls").value,
+    max_items_per_scan: +$("t-max-items").value,
+    record_media_filter: $("t-record-media").value,
+    recent_days: Math.max(0, +$("t-recent-days").value || 0),
+    min_like_count: Math.max(0, +$("t-min-likes").value || 0),
+    min_comment_count: Math.max(0, +$("t-min-comments").value || 0),
+    include_keywords: parseDanmakuKeywords($("t-include-keywords").value),
+    exclude_keywords: parseDanmakuKeywords($("t-exclude-keywords").value),
+    group_name: getMetaValue("t-group").trim(),
+    tags: parseTags(getMetaValue("t-tags")),
+    ...readMonitorNotifyEditor("t-notify-cfg"),
+  };
+
+  if (_MON_BATCH_MODE) {
+    const rawLines = [...new Set(
+      ($("t-urls-batch")?.value || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+    )];
+    if (!rawLines.length) {
+      toast("请在文本框内每行粘贴一个创作者主页链接、短链或 ID", "err");
+      $("t-urls-batch")?.focus();
+      return;
+    }
+    if (rawLines.length > 100) {
+      toast(`单次批量导入最多 100 条（当前 ${rawLines.length} 条），请分批提交`, "err");
+      return;
+    }
+    $("add-msg").textContent = `正在批量解析 ${rawLines.length} 条主页目标…`;
+    await withBusy(btn, "批量导入中", async () => {
+      try {
+        const r = await api("/api/monitors/batch", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url_or_secuids: rawLines, ...sharedPayload }),
+        });
+        const created = Number(r.created || 0);
+        const dup = Number(r.skipped_duplicate || 0);
+        const failed = Number(r.failed || 0);
+        const failedInputs = Array.isArray(r.errors) ? r.errors.map(e => e.input).filter(Boolean) : [];
+        if ($("t-urls-batch")) $("t-urls-batch").value = failed > 0 ? failedInputs.join("\n") : "";
+        const summary = `新增 ${created} 条` + (dup ? `，跳过重复 ${dup} 条` : "") + (failed ? `，失败 ${failed} 条` : "");
+        $("add-msg").textContent = summary;
+        const firstErr = failed > 0 && r.errors?.[0]?.error ? `（首个失败原因：${r.errors[0].error}）` : "";
+        toast(`批量导入完成：${summary}${firstErr}`, failed && !created ? "err" : (failed ? "info" : "ok"), failed ? 7000 : 4000);
+        if (created > 0) globalThis.CreatorHubWorkbench?.completed?.("monitors");
+      } catch (e) {
+        $("add-msg").textContent = "批量导入失败: " + e.message;
+        toast("批量导入失败:" + e.message, "err");
+      }
+      refreshMonitors();
+    });
+    return;
+  }
+
+  if (!$("t-url").value.trim()) { toast("请输入创作者主页链接 / 短链 / ID", "err"); $("t-url").focus(); return; }
+  await withBusy(btn, "识别中", async () => {
     try {
+      const normalizedTarget = await normalizeMonitorTarget(null, { quiet: true, toastErrors: true });
+      if (!normalizedTarget || platform !== PLATFORM || account !== $("t-acc").value) return;
+      const url_or_secuid = $("t-url").value.trim();
+      $("add-msg").textContent = "解析中…";
       await api("/api/monitors", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          url_or_secuid, platform: PLATFORM, target_kind: "creator",
-          account_id: PLATFORM === "shipinhao" ? null : ($("t-acc").value ? +$("t-acc").value : null),
-          interval_seconds: monitorIntervalSeconds("t-interval"),
-          initial_backfill_count: !["xhs", "rednote"].includes(PLATFORM)
-            ? ($("t-backfill").value === "" ? null : +$("t-backfill").value) : 0,
-          download_dir: downloadMode === "none" ? "" : $("t-dir").value.trim(),
-          video_quality: QUALITY_PLATFORMS.includes(PLATFORM) && downloadMode !== "none" && downloadMode !== "images" ? $("t-quality").value : "",
-          download_enabled: downloadMode !== "none",
-          media_filter: downloadMode === "none" ? "all" : downloadMode,
-          download_keywords: downloadMode === "none" ? [] : parseDownloadKeywords($("t-dl-keywords")?.value),
-          max_scrolls: +$("t-max-scrolls").value,
-          max_items_per_scan: +$("t-max-items").value,
-          record_media_filter: $("t-record-media").value,
-          recent_days: Math.max(0, +$("t-recent-days").value || 0),
-          min_like_count: Math.max(0, +$("t-min-likes").value || 0),
-          min_comment_count: Math.max(0, +$("t-min-comments").value || 0),
-          include_keywords: parseDanmakuKeywords($("t-include-keywords").value),
-          exclude_keywords: parseDanmakuKeywords($("t-exclude-keywords").value),
-          alias: $("t-alias").value.trim(), group_name: getMetaValue("t-group").trim(),
-          tags: parseTags(getMetaValue("t-tags")),
+          url_or_secuid,
+          ...sharedPayload,
+          alias: $("t-alias").value.trim(),
         }),
       });
       ["t-url", "t-dir", "t-alias", "t-dl-keywords"].forEach(id => { if ($(id)) $(id).value = ""; });
       setMetaValue("t-group", ""); setMetaValue("t-tags", "");
+      resetMonitorNotifyEditor("t-notify-cfg", "monitor");
       resetMonitorTargetState();
+      updateTaskSummary();
       $("add-msg").textContent = "已添加 ✓";
       toast("已开始主页作品监控", "ok");
       globalThis.CreatorHubWorkbench?.completed?.("monitors");
     } catch (e) { $("add-msg").textContent = "失败: " + e.message; toast("添加失败:" + e.message, "err"); }
-  });
-  refreshMonitors();
+    refreshMonitors();
   });
 }
 function numericSelectOptions(current, choices, unit = "") {
@@ -72,8 +148,10 @@ function monitorIntervalText(seconds) {
   if (left) parts.push(`${left} 秒`);
   return parts.join(" ");
 }
-function monitorIntervalOptions(current, allowGlobal = false) {
-  const choices = [1, 5, 10, 15, 30, 60, 300, 600, 1800, 3600, 21600, 86400]
+const HOME_INTERVALS = [60, 300, 600, 900, 1800, 3600, 21600, 86400];
+function monitorIntervalOptions(current, allowGlobal = false, home = false) {
+  const choices = (home ? HOME_INTERVALS
+    : [1, 5, 10, 15, 30, 60, 300, 600, 1800, 3600, 21600, 86400])
     .map(seconds => [seconds, `每 ${monitorIntervalText(seconds)}`]);
   if (allowGlobal) choices.unshift([0, "跟随全局设置"]);
   const selected = choices.some(([seconds]) => seconds === Number(current)) ? String(current) : "custom";
@@ -83,7 +161,7 @@ function monitorIntervalOptions(current, allowGlobal = false) {
 }
 function setupMonitorInterval(id, seconds, allowGlobal = false) {
   const select = $(id);
-  select.innerHTML = monitorIntervalOptions(seconds, allowGlobal);
+  select.innerHTML = monitorIntervalOptions(seconds, allowGlobal, ["t-interval", "em-interval"].includes(id));
   select.dataset.allowGlobalInterval = String(allowGlobal);
   select.insertAdjacentHTML("afterend", `<div id="${id}-custom" class="monitor-interval-custom" hidden>
     <div class="form-field"><label for="${id}-amount">间隔数值</label>
@@ -116,25 +194,27 @@ function setupMonitorInterval(id, seconds, allowGlobal = false) {
   amount.addEventListener("input", () => setFieldError(amount, ""));
   sync();
 }
-function monitorIntervalSeconds(id) {
+function monitorIntervalSeconds(id, quiet = false) {
   const select = $(id), custom = select.value === "custom";
   const input = custom ? $(id + "-amount") : select;
+  if (!input && quiet) return null;
   const raw = input.value.trim();
   const scale = custom ? Number($(id + "-unit").value) : 1;
   const seconds = Number(raw) * scale, rounded = Math.round(seconds);
   if (!custom && raw === "0" && select.dataset.allowGlobalInterval === "true") return 0;
   if (!raw || ![1, 60].includes(scale) || !Number.isFinite(seconds)
       || rounded < 1 || rounded > 86400 || Math.abs(seconds - rounded) > 1e-6) {
+    if (quiet) return null;
     const message = "请输入 1–86400 秒的间隔，换算后须为整秒";
     setFieldError(input, message); input.focus();
     uiEditorError(message, input.id);
   }
-  setFieldError(input, "");
+  if (!quiet) setFieldError(input, "");
   return rounded;
 }
 async function editMonitor(id) {
   const item = monitorById(id); if (!item) return;
-  const accounts = _preferCrawlAccounts(ACCOUNTS.filter(a => a.platform === item.platform && a.status !== "invalid"));
+  const accounts = monitorAccounts(item.platform);
   const supportsQuality = QUALITY_PLATFORMS.includes(item.platform);
   const accountOptions = accOptions(accounts, item.account_id ? "保持当前绑定" : "不指定账号", { preferCrawler: true });
   const intervalOptions = monitorIntervalOptions(item.interval_seconds || 300);
@@ -203,6 +283,7 @@ async function editMonitor(id) {
         min_comment_count: Math.max(0, +$("em-min-comments").value || 0),
         include_keywords: parseDanmakuKeywords($("em-include-keywords").value),
         exclude_keywords: parseDanmakuKeywords($("em-exclude-keywords").value),
+        ...readMonitorNotifyEditor("em-notify-cfg"),
       };
       if ($("em-backfill")) result.initial_backfill_count = +$("em-backfill").value;
       return result;
@@ -255,8 +336,16 @@ async function editMonitor(id) {
           <input id="em-dl-keywords" maxlength="600" placeholder="多个词用逗号分隔，任一命中即下载，不区分大小写">
           <div class="field-help">未命中关键词的作品照常入库元数据（仅记录），不下载媒体。</div></div>
         <div id="em-dir-wrap"><label class="field" for="em-dir">下载目录</label>
-          <input id="em-dir" value="${esc(item.download_dir || "")}" placeholder="留空跟随全局默认"></div>
+          <div class="dir-picker-row is-compact">
+            <input id="em-dir" value="${esc(item.download_dir || "")}" placeholder="留空跟随全局默认" autocomplete="off" spellcheck="false">
+            <button type="button" class="ghost sm dir-pick-btn" onclick="pickDownloadDir('em-dir', { title: '选择监控目标下载目录' })" title="选择外部文件夹"><svg aria-hidden="true"><use href="#i-folder"/></svg><span>选择</span></button>
+          </div></div>
+      </fieldset>
+      <fieldset class="monitor-config-group">
+        <legend>通知渠道与推送内容</legend>
+        <div id="em-notify-cfg"></div>
       </fieldset>`;
+    mountMonitorNotifyEditor("em-notify-cfg", "monitor", item);
     enhanceMetaControl($("em-group"), "group"); enhanceMetaControl($("em-tags"), "tags");
     setMetaValue("em-group", item.group_name || ""); setMetaValue("em-tags", itemTags(item).join(","));
     setupMonitorInterval("em-interval", item.interval_seconds || 300);
@@ -359,6 +448,77 @@ function updateMonSelBar() {
   const sa = $("mon-selall");
   if (sa) { sa.checked = allSel; sa.indeterminate = selectedInView > 0 && !allSel; sa.disabled = ids.length === 0; }
 }
+async function monBatchToggle(enabled) {
+  if (!selMon.size) return;
+  const ids = [...selMon];
+  const btn = evtBtn();
+  const label = enabled ? "启用" : "暂停";
+  await withBusy(btn, `${label}中`, async () => {
+    try {
+      const r = await api("/api/monitors/batch-update", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids, enabled: Boolean(enabled) }),
+      });
+      const updated = Number(r.updated || 0);
+      const skipped = Number(r.skipped || 0);
+      const firstErr = skipped && r.errors?.[0]?.error ? `（${r.errors[0].error}）` : "";
+      toast(`已批量${label} ${updated} 个主页监控` + (skipped ? `，跳过 ${skipped} 个${firstErr}` : ""), skipped && !updated ? "err" : "ok", skipped ? 6000 : 3500);
+      await refreshMonitors();
+    } catch (e) { toast(`批量${label}失败:` + e.message, "err"); }
+  });
+}
+async function monBatchReplaceAccount() {
+  if (!selMon.size) return;
+  if (PLATFORM === "shipinhao") {
+    toast("视频号主页监控走本机微信通道，无需切换网页账号", "info");
+    return;
+  }
+  const ids = [...selMon];
+  const required = MONITOR_ACCOUNT_REQUIRED.includes(PLATFORM);
+  const list = monitorAccounts(PLATFORM);
+  if (required && !list.length) {
+    toast(`当前平台暂无可用的${PF_NAME[PLATFORM] || ""}账号，请先在「账号矩阵」中登录`, "err");
+    return;
+  }
+  const placeholder = required
+    ? `请选择新的${PF_NAME[PLATFORM] || ""}账号`
+    : "解绑账号（改为匿名抓取）";
+  const value = await new Promise(res => {
+    _uiResolve = res; _uiCancelVal = null;
+    _uiGetVal = () => {
+      const raw = $("bm-account")?.value || "";
+      if (!raw) {
+        if (required) uiEditorError("请先选择一个可用账号", "bm-account");
+        return { clear_account: true };
+      }
+      return { account_id: +raw };
+    };
+    $("ui-body").innerHTML = `
+      <div>
+        <label class="field" for="bm-account">为选中的 ${ids.length} 个主页作品监控更换抓取账号</label>
+        <select id="bm-account">${accOptions(list, placeholder, { preferCrawler: true })}</select>
+        <p class="field-help" style="margin-top:8px">更换后将按新账号执行后续轮询，已采作品与本地素材保持不变；若目标账号下已存在同一主页监控将自动跳过。</p>
+      </div>`;
+    if (required && list.length) {
+      const preferred = list.find(a => String(a.account_role || "hybrid").toLowerCase() !== "publish") || list[0];
+      $("bm-account").value = String(preferred.id);
+    }
+    enhanceSelect($("bm-account"));
+    _uiOpen("批量更换抓取账号", `将同时修改选中的 ${ids.length} 条主页作品监控的绑定账号。`, {
+      okText: "确认换号", icon: "i-user",
+      submit: payload => api("/api/monitors/batch-update", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids, ...payload }),
+      }),
+    });
+  });
+  if (value === null) return;
+  const updated = Number(value.updated || 0);
+  const skipped = Number(value.skipped || 0);
+  const firstErr = skipped && value.errors?.[0]?.error ? `（${value.errors[0].error}）` : "";
+  toast(`已为 ${updated} 个主页监控更换账号` + (skipped ? `，跳过 ${skipped} 个${firstErr}` : ""), skipped && !updated ? "err" : "ok", skipped ? 6000 : 3500);
+  await refreshMonitors();
+}
 async function monBatchDelete() {
   if (!selMon.size) return;
   const ids = [...selMon];
@@ -425,11 +585,15 @@ function monRow(t) {
     : t.enabled
     ? `<span class="pill active">监控中</span>`
     : `<span class="pill paused">已暂停</span>`;
+  const liveScan = window.CreatorHubProgress?.getTask?.("monitor_scan:" + t.id);
+  const scanRunning = _WATCHED_MONITOR_SCANS.has("monitor_scan:" + t.id)
+    || Boolean(liveScan && ["queued", "running"].includes(liveScan.status));
   return `<tr${selected ? ' class="is-selected"' : ""}>
     <td class="task-check-cell"><label class="task-selection" title="选择此主页作品监控"><input type="checkbox" data-id="${t.id}" aria-label="选择主页作品监控 ${esc(plainLabel)}" onchange="monToggleOne(${t.id}, this.checked)"${selected ? " checked" : ""}></label></td>
-    <td><div class="user-cell">${t.avatar ? `<img class="avatar" src="${esc(safeMediaUrl(t.avatar))}" alt="" referrerpolicy="no-referrer">` : `<span class="wb-avatar-fallback" style="width:30px;height:30px;flex:0 0 30px;font-size:13px;border-radius:50%" aria-hidden="true">${esc((plainLabel || "监").replace(/^#/, "").slice(0, 1))}</span>`}<div><span title="${esc(plainLabel)}">${label}</span>${t.alias ? `<div class="alias-line" title="${esc(t.alias)}">${esc(t.alias)}</div>` : ""}${accTag}</div></div></td>
+    <td><div class="user-cell">${t.avatar ? `<img class="avatar" src="${esc(safeMediaUrl(t.avatar))}" alt="" referrerpolicy="no-referrer">` : `<span class="wb-avatar-fallback" style="width:30px;height:30px;flex:0 0 30px;font-size:13px;border-radius:50%" aria-hidden="true">${esc((plainLabel || "监").replace(/^#/, "").slice(0, 1))}</span>`}<div><span title="${esc(plainLabel)}">${label}</span>${t.alias ? `<div class="alias-line" title="${esc(t.alias)}">${esc(t.alias)}</div>` : ""}${accTag}${monitorNotifyRowBadge(t)}</div></div></td>
     <td>${metaChips(t)}</td>
-    <td class="num"><button type="button" class="ghost sm monitor-record-link" data-monitor-records="${t.id}" onclick="showMonitorRecords(${t.id})">查看记录 <span>${t.content_count || 0}</span></button></td>
+    <td class="num"><button type="button" class="ghost sm monitor-record-link" data-monitor-records="${t.id}" onclick="showMonitorRecords(${t.id})">查看记录 <span>${t.content_count || 0}</span></button>
+      ${t.content_count ? `<button type="button" class="ghost sm" onclick="openMediaLibrary('monitor',null,${t.id})" title="查看该监控的本地素材">任务素材</button>` : ""}</td>
     <td class="num">${monitorIntervalText(t.interval_seconds)}</td>
     <td class="wrap" style="max-width:240px">
       <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center"><span class="pill q bare">${downloadLabel}</span>${showQualityPill ? `<span class="pill q bare">${QMAP[t.video_quality] || "默认画质"}</span>` : ""}${monitorStrategySummary(t)}</div>
@@ -437,7 +601,7 @@ function monRow(t) {
     <td class="mut">${t.last_scan_at ? new Date(t.last_scan_at + "Z").toLocaleString() : "—"}${t.last_error ? ` <span class="warn-ic" title="${esc(t.last_error)}">${ic("i-info")}</span>` : ""}${isLegacyKeyword || accBlocked ? "" : autoRunHint(t.next_auto_run_at)}</td>
     <td>${statusPill}</td>
     <td class="acttd">
-      ${isLegacyKeyword ? "" : `<button class="ghost sm" onclick="runNow(${t.id})">立即抓取</button>
+      ${isLegacyKeyword ? "" : `<button class="ghost sm"${scanRunning ? " disabled" : ""} onclick="runNow(${t.id})">${scanRunning ? '<span class="spin"></span>后台抓取中' : "立即抓取"}</button>
       <button class="ghost sm" onclick="editMonitor(${t.id})">编辑</button>
       <button class="ghost sm" onclick="toggleMon(${t.id})">${t.enabled ? "暂停" : "启用"}</button>`}
       <button class="ghost sm danger" onclick="delMon(${t.id})">${ic("i-trash")}删除</button>
@@ -478,6 +642,7 @@ function renderMonitorRows() {
   updateMonSelBar();
 }
 async function refreshMonitors() {
+  if (typeof initInlineMonitorNotifyEditors === "function") initInlineMonitorNotifyEditors();
   const isCurrent = beginViewRequest("monitors");
   let ts;
   try { ts = await api("/api/monitors?platform=" + PLATFORM); }
@@ -492,6 +657,7 @@ async function refreshMonitors() {
   renderMonitorRows();
 }
 const _WATCHED_MONITOR_SCANS = new Set();
+const _WATCHED_CONTENT_DOWNLOADS = new Set();
 function renderInlineDownloadProgHtml(recordId, downloadStatus = "", liveTask = null) {
   const prog = window.CreatorHubProgress;
   const task = liveTask || prog?.getTask?.("download:content:" + recordId);
@@ -607,41 +773,54 @@ window.addEventListener("creatorhub:progress:update", e => {
         else toast(`抓取完成,检查 ${r.scanned ?? r.new} 条，筛除 ${r.filtered || 0} 条，新增 ${r.new} 条`, "ok");
       }
     }
+    if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "monitors" && MONITORS.length) {
+      renderMonitorRows();
+    }
     return;
   }
-  if (task.category === "monitor_download" && typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "monitors") {
+  if (task.category === "monitor_download") {
     const recId = Number(task.extra?.record_id || String(task.task_key || "").split(":")[2] || 0);
-    if (!recId) return;
-    syncInlineDownloadPill(recId, task.status);
-    document.querySelectorAll(`[data-dl-prog="${recId}"]`).forEach(slot => {
-      slot.innerHTML = renderInlineDownloadProgHtml(recId, ["queued", "running"].includes(task.status) ? "downloading" : "", task);
-    });
-    if (["completed", "failed", "canceled"].includes(task.status)) {
-      scheduleLiveContentsRefresh(450);
+    if (_WATCHED_CONTENT_DOWNLOADS.has(task.task_key) && ["completed", "failed", "canceled"].includes(task.status)) {
+      _WATCHED_CONTENT_DOWNLOADS.delete(task.task_key);
+      if (task.status === "completed") toast("作品下载完成 ✓", "ok");
+      else if (task.status === "failed") toast("下载失败:" + (task.error || "下载未完成"), "err", 7000);
+    }
+    if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "monitors" && recId) {
+      syncInlineDownloadPill(recId, task.status);
+      document.querySelectorAll(`[data-dl-prog="${recId}"]`).forEach(slot => {
+        slot.innerHTML = renderInlineDownloadProgHtml(recId, ["queued", "running"].includes(task.status) ? "downloading" : "", task);
+      });
+      if (["completed", "failed", "canceled"].includes(task.status)) {
+        scheduleLiveContentsRefresh(450);
+      }
     }
   }
 });
 async function runNow(id) {
   const btn = evtBtn();
-  await withBusy(btn, "发起中", async () => {
-    try {
-      const r = await api("/api/monitors/" + id + "/run-now?async_mode=true", { method: "POST" });
-      if (r.async && r.queued) {
-        if (r.task_key) _WATCHED_MONITOR_SCANS.add(r.task_key);
-        toast(r.already_running ? "该监控正在后台抓取中，可在右上角「活动中心」查看进度" : "已开始后台抓取，可在右上角「活动中心」查看实时进度", "info", 4500);
-        return;
-      }
-      if (r.skipped) toast(r.reason || "本轮已跳过，请查看监控状态", "info", 6000);
-      else if (r.partial) toast(`部分完成：已获取 ${r.captured ?? r.new} 条作品，${r.failed || 0} 条详情失败。${r.error || ""}`, "info", 10000);
-      else if (r.error) toast("抓取未成功:" + r.error, "err", 10000);
-      else if (r.refreshed) toast(`抓取完成，新增 ${r.new} 条记录；已刷新 ${r.refreshed} 条失败记录的访问参数，可在作品记录中手动重试。`, "info", 10000);
-      else if ((r.scanned ?? 0) === 0 && (r.new ?? 0) === 0 && !r.filtered && (r.backfill_count === 0 || monitorById(id)?.initial_backfill_count === 0)) {
-        toast("未抓取到作品：当前「首次历史回填」为“不回填历史(0 条)”，仅监控新建之后的新发布；可在「编辑」中改为“最近 5 条”后重抓。", "info", 8000);
-      }
-      else toast(`抓取完成,检查 ${r.scanned ?? r.new} 条，筛除 ${r.filtered || 0} 条，新增 ${r.new} 条`, "ok");
-      refreshMonitors(); refreshContents();
-    } catch (e) { toast("抓取失败:" + e.message, "err"); }
-  });
+  const restore = btnLoading(btn, "提交中");
+  try {
+    const r = await api("/api/monitors/" + id + "/run-now?async_mode=true", { method: "POST", quiet: true });
+    if (r.async && r.queued) {
+      if (r.task_key) _WATCHED_MONITOR_SCANS.add(r.task_key);
+      renderMonitorRows();
+      toast(r.already_running ? "该监控正在后台抓取中，可在右上角「活动中心」查看进度" : "已开始后台抓取，可在右上角「活动中心」查看实时进度", "info", 4500);
+      return;
+    }
+    if (r.skipped) toast(r.reason || "本轮已跳过，请查看监控状态", "info", 6000);
+    else if (r.partial) toast(`部分完成：已获取 ${r.captured ?? r.new} 条作品，${r.failed || 0} 条详情失败。${r.error || ""}`, "info", 10000);
+    else if (r.error) toast("抓取未成功:" + r.error, "err", 10000);
+    else if (r.refreshed) toast(`抓取完成，新增 ${r.new} 条记录；已刷新 ${r.refreshed} 条失败记录的访问参数，可在作品记录中手动重试。`, "info", 10000);
+    else if ((r.scanned ?? 0) === 0 && (r.new ?? 0) === 0 && !r.filtered && (r.backfill_count === 0 || monitorById(id)?.initial_backfill_count === 0)) {
+      toast("未抓取到作品：当前「首次历史回填」为“不回填历史(0 条)”，仅监控新建之后的新发布；可在「编辑」中改为“最近 5 条”后重抓。", "info", 8000);
+    }
+    else toast(`抓取完成,检查 ${r.scanned ?? r.new} 条，筛除 ${r.filtered || 0} 条，新增 ${r.new} 条`, "ok");
+    refreshMonitors(); refreshContents();
+  } catch (e) {
+    toast("抓取失败:" + e.message, "err");
+  } finally {
+    restore();
+  }
 }
 async function toggleMon(id) { try { await api("/api/monitors/" + id + "/toggle", { method: "POST" }); refreshMonitors(); } catch (e) { toast("操作失败:" + e.message, "err"); } }
 async function delMon(id) { if (await uiConfirm({ title: "删除监控", message: "删除该监控?", okText: "删除", danger: true })) { try { await api("/api/monitors/" + id, { method: "DELETE" }); selMon.delete(id); toast("监控已删除", "ok"); refreshMonitors(); } catch (e) { toast("删除失败:" + e.message, "err"); } } }
@@ -723,6 +902,7 @@ function updateContentSelBar() {
   const ids = [...document.querySelectorAll(CONTENT_CBS)].map(cb => +cb.dataset.id).filter(Boolean);
   const allSel = ids.length > 0 && ids.every(id => selContent.has(id));
   const selectedOnPage = ids.filter(id => selContent.has(id)).length;
+  $("content-reuse").hidden = selectedOnPage === n && !CONTENTS.some(r => selContent.has(r.id) && r.download_status === "done" && r.local_path?.trim());
   const btn = $("content-selall-btn"); if (btn) btn.textContent = allSel ? "取消全选" : "全选";
   const sa = $("content-selall"); if (sa) { sa.checked = allSel; sa.indeterminate = selectedOnPage > 0 && !allSel; }
 }
@@ -791,8 +971,8 @@ function updateCommentSelBar() {
 }
 async function commentBatchDelete() {
   if (!selComment.size) return;
-  if (!await uiConfirm({ title: "批量删除评论", message: `删除选中的 ${selComment.size} 条评论?`, okText: "删除", danger: true })) return;
-  try { const r = await api("/api/comments/batch-delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: [...selComment] }) }); toast(`已删除 ${r.deleted} 条评论`, "ok"); selComment.clear(); refreshComments(); }
+  if (!await uiConfirm({ title: "批量删除评论", message: `确认删除选中的 ${selComment.size} 条评论吗？已去重游标会保留，不会重复采集旧评论。`, okText: "删除", danger: true })) return;
+  try { const r = await api("/api/comments/batch-delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: [...selComment] }) }); toast(`已删除 ${r.deleted} 条评论（去重游标已保留）`, "ok"); selComment.clear(); refreshComments(); refreshWatches(); }
   catch (e) { toast("批量删除失败:" + e.message, "err"); }
 }
 
@@ -839,6 +1019,7 @@ function noteCard(r) {
         ${(hasLocal || ((PLATFORM === "twitter" || PLATFORM === "facebook") && r.desc)) ? `<button type="button" class="ghost sm ncard-icon-btn" onclick="openMediaInHubForTranscript('monitor',${r.id})" title="提取文案与AI拆解" aria-label="提取文案">${ic("i-captions")}</button>` : ""}
         ${hasLocal ? `<button type="button" class="ghost sm ncard-icon-btn" onclick="revealContentPath(${r.id},this)" title="打开文件夹" aria-label="打开文件夹">${ic("i-folder")}</button>` : ""}
         ${["failed", "skipped"].includes(r.download_status) ? `<button type="button" class="ghost sm" onclick="retryDl(${r.id})">${r.download_status === "skipped" ? "下载" : "重试"}</button>` : ""}
+        ${hasLocal ? `<button type="button" class="ghost sm" onclick="openMediaLibrary('monitor',${r.id})">复用素材</button>` : ""}
         ${canPickRepost ? `<button type="button" class="ghost sm" onclick="pickRepostTarget(${r.id})">转发</button>` : ""}
         ${(PLATFORM === "xhs" && r.download_status === "done") ? `<button type="button" class="ghost sm" onclick="repostDouyin(${r.id})">发抖音</button>` : ""}
         <button type="button" class="ghost sm danger ncard-icon-btn" onclick="delContent(${r.id})" title="删除" aria-label="删除">${ic("i-trash")}</button>
@@ -1018,6 +1199,7 @@ async function refreshContents(resetPage = false) {
       <td class="content-action-cell acttd">
         <div class="content-action-buttons">
           <button type="button" class="ghost sm content-icon-btn" onclick="openPreview(${r.id})" data-tip="站内预览" title="站内预览" aria-label="预览作品">${ic("i-eye")}</button>
+          ${hasLocal ? `<button type="button" class="ghost sm content-icon-btn" onclick="openMediaLibrary('monitor',${r.id})" title="复用素材" aria-label="复用素材">${ic("i-library")}</button>` : ""}
           ${(hasLocal || ((PLATFORM === "twitter" || PLATFORM === "facebook") && r.desc)) ? `<button type="button" class="ghost sm content-icon-btn" onclick="openMediaInHubForTranscript('monitor',${r.id})" data-tip="提取文案与AI拆解" title="提取文案与AI拆解" aria-label="提取文案">${ic("i-captions")}</button>` : ""}
           ${hasLocal ? `<button type="button" class="ghost sm content-icon-btn local-path-action reveal" onclick="revealContentPath(${r.id},this)" data-tip="在文件夹中显示" title="在文件夹中显示" aria-label="在文件夹中显示">${ic("i-folder")}</button>` : ""}
           ${["failed", "skipped"].includes(r.download_status) ? `<button type="button" class="ghost sm" onclick="retryDl(${r.id})">${r.download_status === "skipped" ? "下载" : "重试"}</button>` : ""}
@@ -1033,14 +1215,32 @@ async function refreshContents(resetPage = false) {
 }
 async function retryDl(id) {
   const btn = evtBtn();
-  await withBusy(btn, "重试中", async () => {
-    try {
-      const result = await api("/api/contents/" + id + "/retry-download", { method: "POST" });
-      if (!result.ok) throw new Error(result.error || "下载未完成");
-      toast("重试成功，作品已下载", "ok");
-    } catch (e) { toast("重试失败:" + e.message, "err", 7000); }
-  });
-  await refreshContents();
+  const restore = btnLoading(btn, "提交中");
+  try {
+    const result = await api("/api/contents/" + id + "/retry-download?async_mode=true", { method: "POST", quiet: true });
+    if (result?.async && result?.queued) {
+      if (result.task_key) _WATCHED_CONTENT_DOWNLOADS.add(result.task_key);
+      syncInlineDownloadPill(id, "queued");
+      document.querySelectorAll(`[data-dl-prog="${id}"]`).forEach(slot => {
+        slot.innerHTML = renderInlineDownloadProgHtml(id, "downloading");
+      });
+      toast(
+        result.already_running
+          ? "该作品正在后台下载队列中，可在右上角「活动中心」查看进度"
+          : "已加入后台下载队列，可在右上角「活动中心」查看实时进度",
+        "info",
+        4000,
+      );
+      return;
+    }
+    if (!result.ok) throw new Error(result.error || "下载未完成");
+    toast("重试成功，作品已下载", "ok");
+    await refreshContents();
+  } catch (e) {
+    toast("重试失败:" + e.message, "err", 7000);
+  } finally {
+    restore();
+  }
 }
 async function delContent(id) {
   if (!await uiConfirm({ title: "删除作品", message: "删除这条作品记录及其已下载的本地文件?", okText: "删除", danger: true })) return;
