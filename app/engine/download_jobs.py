@@ -299,30 +299,51 @@ class MediaDownloadMixin:
             extra=extra,
         )
 
-    def _settle_interrupted_target_downloads(self, target_id: int) -> int:
-        """扫描异常中止时，回收该目标下未由独立手动队列接管的 pending/downloading 下载记录。"""
+    @staticmethod
+    def _can_auto_retry_download(record: ContentRecord, target_ids: set[int]) -> bool:
+        if record.target_id not in target_ids or (record.retry_count or 0) >= MAX_AUTO_RETRY:
+            return False
+        if record.platform in {"xhs", "rednote"}:
+            media = _loads(record.media_json)
+            return isinstance(media, list) and any(
+                isinstance(item, dict) and isinstance(item.get("url"), str)
+                and item["url"].strip() for item in media
+            )
+        return True
+
+    def _settle_interrupted_downloads(
+        self, session, *, target_id: int | None = None, allow_retry: bool = True,
+    ) -> list[int]:
+        """Release orphaned monitor downloads using the regular retry queue when eligible."""
         inflight: set[int] = self.__dict__.setdefault("_manual_dl_inflight", set())
         task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_content_download_tasks", {})
+        stmt = select(ContentRecord).where(ContentRecord.download_status.in_(("pending", "downloading")))
+        if target_id is not None:
+            stmt = stmt.where(ContentRecord.target_id == target_id)
+        records = session.exec(stmt).all()
+        targets = set(session.exec(select(MonitorTarget.id)).all()) if records and allow_retry else set()
         settled_ids: list[int] = []
+        for rec in records:
+            rid = rec.id
+            live = task_map.get(rid) if rid is not None else None
+            if rid is None or rid in inflight or (live is not None and not live.done()):
+                continue
+            retry = allow_retry and self._can_auto_retry_download(rec, targets)
+            rec.download_status = "failed" if retry else "skipped"
+            rec.next_retry_at = None
+            if not (rec.error or "").strip():
+                rec.error = ("下载已中断，等待自动或手动重试" if retry
+                             else "下载已中断，可在作品库手动重试")
+            session.add(rec)
+            settled_ids.append(rid)
+        return settled_ids
+
+    def _settle_interrupted_target_downloads(self, target_id: int, *, allow_retry: bool = False) -> int:
+        """扫描异常中止时，回收该目标下未由独立手动队列接管的 pending/downloading 下载记录。"""
         with get_session() as s:
-            rows = s.exec(
-                select(ContentRecord)
-                .where(ContentRecord.target_id == target_id)
-                .where(ContentRecord.download_status.in_(("pending", "downloading")))
-            ).all()
-            for rec in rows:
-                rid = rec.id
-                if rid is None:
-                    continue
-                if rid in inflight:
-                    continue
-                live = task_map.get(rid)
-                if live is not None and not live.done():
-                    continue
-                rec.download_status = "skipped"
-                rec.next_retry_at = None
-                s.add(rec)
-                settled_ids.append(rid)
+            settled_ids = self._settle_interrupted_downloads(
+                s, target_id=target_id, allow_retry=allow_retry,
+            )
             if settled_ids:
                 s.commit()
         for rid in settled_ids:

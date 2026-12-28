@@ -363,9 +363,9 @@ def init_db(db_path: str):
                 final_fp = _compute_schema_fingerprint(_live_sqlite_ddl_digest(connection))
                 connection.execute(
                     text(
-                        "INSERT INTO appsetting (key, value, updated_at) "
-                        "VALUES ('_schema_fingerprint', :fp, CURRENT_TIMESTAMP) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP"
+                        "INSERT INTO appsetting (key, value) "
+                        "VALUES ('_schema_fingerprint', :fp) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
                     ),
                     {"fp": final_fp},
                 )

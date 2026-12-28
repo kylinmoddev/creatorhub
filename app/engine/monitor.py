@@ -246,7 +246,7 @@ class MonitorEngine(
 
     _PUBLISH_WAKE_TABLES = frozenset({"publishtask", "douyinaccount"})
     _SCHEDULER_WAKE_TABLES = frozenset({
-        "monitortarget", "commentwatch", "danmakuwatch", "growthwatch",
+        "monitortarget", "commentwatch", "danmakuwatch", "workgrowthwatch",
         "feedcollectiontask", "commentrule", "commenttask", "accountactiontask",
         "keywordcollectionjob", "douyinaccount", "proxypool",
         "contentrecord", "keywordcollectioncontent", "feedwork",
@@ -332,7 +332,9 @@ class MonitorEngine(
                     job.finished_at = None
                 s.add(job)
                 recovered.append(f"collection:{job.id}")
-            # 缺少原下载上下文时只保留记录，不把未知状态的下载重新送进自动重试。
+            # 监控下载按目标与重试预算决定转入自动重试队列(failed)还是仅保留(skipped)；
+            # 关键词采集与推荐流缺少原下载上下文时落为 skipped，避免重启后意外自动重放。
+            target_ids = set(s.exec(select(MonitorTarget.id)).all())
             for model, queue, prefix in (
                     (ContentRecord, "monitor_downloads", "content"),
                     (KeywordCollectionContent, "collection_downloads", "collection"),
@@ -343,15 +345,21 @@ class MonitorEngine(
                     if not abandoned(queue, row, row.download_status):
                         continue
                     if model is ContentRecord:
-                        row.download_status = "skipped"
+                        retry = self._can_auto_retry_download(row, target_ids)
+                        row.download_status = "failed" if retry else "skipped"
                         row.next_retry_at = None
-                        row.error = row.error or "下载已中断，可在作品记录中重新下载"
+                        if not (row.error or "").strip():
+                            row.error = ("下载已中断，等待自动或手动重试" if retry
+                                         else "下载已中断，可在作品库手动重试")
                     elif model is KeywordCollectionContent:
-                        row.download_status = "failed"
-                        row.error = row.error or "下载已中断，可重新下载"
+                        row.download_status = "skipped"
+                        if not (row.error or "").strip():
+                            row.error = "下载已中断，可在采集结果中手动重试"
                     else:
-                        row.download_status = "failed"
-                        row.download_error = row.download_error or "下载已中断，可重新下载"
+                        row.download_status = "skipped"
+                        if not str(row.download_error or "").strip():
+                            row.download_error = "服务重启时下载已中断，可在推荐流结果中重新下载"
+                    s.add(row)
                     recovered.append(f"download:{prefix}:{row.id}")
             if recovered:
                 s.commit()
@@ -829,7 +837,7 @@ class MonitorEngine(
 
     def _monitor_poll_seconds(self) -> int:
         """有启用的秒级监控时细化调度(1s)；有活跃任务/账号时 15s；完全空载时 60s（配合写库事件 <5ms 唤醒）。"""
-        from app.models import CommentRule, FeedCollectionTask, GrowthWatch
+        from app.models import CommentRule, FeedCollectionTask, WorkGrowthWatch
 
         with get_session() as session:
             for model in (MonitorTarget, CommentWatch, DanmakuWatch):
@@ -845,7 +853,7 @@ class MonitorEngine(
                     DanmakuWatch.interval_seconds == 0).limit(1)
                 if session.exec(inherited).first() is not None:
                     return 1
-            for enabled_model in (MonitorTarget, CommentWatch, DanmakuWatch, GrowthWatch, FeedCollectionTask, CommentRule):
+            for enabled_model in (MonitorTarget, CommentWatch, DanmakuWatch, WorkGrowthWatch, FeedCollectionTask, CommentRule):
                 if session.exec(select(enabled_model.id).where(enabled_model.enabled == True).limit(1)).first() is not None:  # noqa: E712
                     return 15
             for pending_model in (CommentTask, AccountActionTask, KeywordCollectionJob, PublishTask):

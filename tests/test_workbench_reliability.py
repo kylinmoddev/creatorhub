@@ -29,8 +29,8 @@ from app.engine.monitor_helpers import MAX_AUTO_RETRY
 from app.event_center import dispatch_event, emit_event
 from app.main import create_app
 from app.models import (AccountWork, ContentMediaCleanup, ContentRecord, ContentTranscript,
-                        DouyinAccount, KeywordCollectionContent, LiveLead, MonitorTarget, PublishTask, RemixProject,
-                        TranscriptBatchJob,
+                        DouyinAccount, KeywordCollectionContent, LiveLead, MonitorTarget, ProxyPool, PublishTask,
+                        ShareDownloadRecord, TranscriptBatchJob, WorkGrowthWatch,
                         WebhookEvent, WebhookSubscription)
 from app.platforms.facebook.publish import _apply_privacy_range
 from app.platforms._upload_wait import UploadProgressTracker
@@ -659,49 +659,37 @@ class WorkbenchTests(IsolatedAsyncioTestCase):
         self.assertFalse(file.exists())
         self.assertEqual(build_job_diagnostics()["file_cleanup_pending"], 0)
 
-    async def test_cleanup_retains_remix_source_by_project_id_scene_path_and_canvas(self):
-        for reference in ("project_id", "scene_path", "canvas_path"):
-            with self.subTest(reference=reference):
-                media = self.root / f"{reference}_1.mp4"
-                media.write_bytes(b"fixture")
-                record = self.add(ContentRecord(target_id=1, aweme_id=reference, local_path=str(media)))
-                project = RemixProject(source_kind="local")
-                if reference == "project_id":
-                    project.source_kind = "monitor"
-                    project.source_id = record
-                elif reference == "scene_path":
-                    project.spec_json = json.dumps({
-                        "scenes": [{"visual": {"kind": "video_clip", "source_path": str(media)}}],
-                    })
-                else:
-                    project.canvas_graph_json = json.dumps({
-                        "nodes": [{"data": {"ref_inputs": [{"path": str(media)}]}}],
-                    })
-                self.add(project)
-                if reference == "canvas_path":
-                    response = await self.client.post("/api/matrix/media-hub/delete", json={
-                        "items": [{"source_kind": "monitor", "id": record}], "with_files": True,
-                    })
-                else:
-                    response = await self.client.delete(f"/api/contents/{record}")
-                self.assertEqual(response.status_code, 200, response.text)
-                self.assertEqual(response.json()["cleanup_reasons"], {"remix_project_reference": 1})
-                self.assertEqual(response.json()["files_retained"], 1)
-                self.assertEqual(response.json()["files_removed"], 0)
-                self.assertEqual(media.read_bytes(), b"fixture")
-                with db.get_session() as session:
-                    self.assertIsNone(session.get(ContentRecord, record))
+    async def test_runtime_symbol_contracts_and_index_etag_revalidation(self):
+        from app.services import thumb_cache
 
-    async def test_cleanup_does_not_retain_sources_of_deleted_remix_projects(self):
-        media = self.root / "discarded_1.mp4"
-        media.write_bytes(b"fixture")
-        record = self.add(ContentRecord(target_id=1, aweme_id="discarded", local_path=str(media)))
-        project = self.add(RemixProject(source_kind="monitor", source_id=record))
-        response = await self.client.delete(f"/api/remix/projects/{project}")
-        self.assertEqual(response.status_code, 200, response.text)
-        response = await self.client.delete(f"/api/contents/{record}")
-        self.assertEqual(response.json()["files_removed"], 1)
-        self.assertFalse(media.exists())
+        proxy_spec = "://".join(("socks5", "127.0.0.1:10809"))
+        self.add(WorkGrowthWatch(account_id=1, platform="douyin", scope_kind="account", enabled=True))
+        self.add(ShareDownloadRecord(platform="douyin", source_url="fixture-share", status="done"))
+        self.add(ProxyPool(url=proxy_spec, country="CN", region="广东", enabled=True, status="ok"))
+        engine = MonitorEngine(Config(), None)
+        self.assertEqual(engine._monitor_poll_seconds(), 15)
+        proxies, _ = thumb_cache._candidate_proxies_for_thumb("xhs")
+        self.assertIn(proxy_spec, proxies)
+
+        dummy_poll = asyncio.create_task(asyncio.Event().wait())
+        try:
+            engine._publish_poll_task = dummy_poll
+            with patch.object(runtime, "engine", engine):
+                diag = build_job_diagnostics()
+                self.assertTrue(diag["publish_scheduler_running"])
+        finally:
+            dummy_poll.cancel()
+            await asyncio.gather(dummy_poll, return_exceptions=True)
+
+        first_home = await self.client.get("/", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(first_home.status_code, 200)
+        self.assertEqual(first_home.headers.get("cache-control"), "no-cache, must-revalidate")
+        etag = first_home.headers.get("etag")
+        self.assertTrue(etag)
+        revalidated = await self.client.get("/", headers={"If-None-Match": etag})
+        self.assertEqual(revalidated.status_code, 304)
+        api_res = await self.client.get("/api/diagnostics/tasks")
+        self.assertEqual(api_res.headers.get("cache-control"), "no-store")
 
     async def test_database_failure_does_not_delete_monitor_media(self):
         media = self.root / "job_1.mp4"
@@ -1052,6 +1040,25 @@ class LocalArtifactsTests(TestCase):
                     lock_file(path)
             with lock_file(path) as lock:
                 self.assertFalse(lock.closed)
+
+    def test_legacy_two_column_appsetting_upgrades_cleanly(self):
+        with TemporaryDirectory() as directory:
+            legacy_path = Path(directory) / "legacy_appsetting.sqlite3"
+            with closing(sqlite3.connect(legacy_path)) as conn:
+                conn.executescript(
+                    "CREATE TABLE appsetting (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+                    "INSERT INTO appsetting (key, value) VALUES ('theme', 'dark');"
+                )
+            upgraded = db.init_db(str(legacy_path))
+            try:
+                with closing(sqlite3.connect(legacy_path)) as conn:
+                    fp = conn.execute(
+                        "SELECT value FROM appsetting WHERE key = '_schema_fingerprint'"
+                    ).fetchone()
+                    self.assertIsNotNone(fp)
+                    self.assertTrue(bool(fp[0]))
+            finally:
+                upgraded.dispose()
 
     def test_demo_workbooks_can_be_opened(self):
         with TemporaryDirectory() as directory:

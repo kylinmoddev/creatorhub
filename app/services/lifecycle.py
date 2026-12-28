@@ -241,13 +241,13 @@ async def _workbench_lifespan(app: FastAPI):
         try:
             from sqlalchemy import func
             from sqlmodel import select
-            from app.models import AppSetting, DanmakuRecord, ShareDownloadJob
+            from app.models import AppSetting, DanmakuRecord, ShareDownloadRecord
 
             need_dm_backfill = True
             need_sd_backfill = True
             with get_session() as session:
                 dm_max_id = int(session.exec(select(func.max(DanmakuRecord.id))).one() or 0)
-                sd_max_id = int(session.exec(select(func.max(ShareDownloadJob.id))).one() or 0)
+                sd_max_id = int(session.exec(select(func.max(ShareDownloadRecord.id))).one() or 0)
                 marker_row = session.get(AppSetting, "_startup_backfill_v14")
                 if marker_row and marker_row.value == f"{dm_max_id}:{sd_max_id}":
                     need_dm_backfill = False
@@ -276,7 +276,7 @@ async def _workbench_lifespan(app: FastAPI):
             if (need_dm_backfill or need_sd_backfill) and dm_ok and sd_ok:
                 with get_session() as session:
                     dm_after = int(session.exec(select(func.max(DanmakuRecord.id))).one() or 0)
-                    sd_after = int(session.exec(select(func.max(ShareDownloadJob.id))).one() or 0)
+                    sd_after = int(session.exec(select(func.max(ShareDownloadRecord.id))).one() or 0)
                     row = session.get(AppSetting, "_startup_backfill_v14")
                     val = f"{dm_after}:{sd_after}"
                     if row is None:
@@ -367,7 +367,7 @@ async def _workbench_lifespan(app: FastAPI):
         def _on_lifecycle_db_wake(tables: set[str] | None = None) -> None:
             if not tables or (tables & {"webhookevent", "webhooksubscription"}):
                 webhook_wake.set()
-            if not tables or (tables & {"contentmediacleanup", "publishtask", "remixproject"}):
+            if not tables or (tables & {"contentmediacleanup", "publishtask"}):
                 cleanup_wake.set()
 
         unreg_lifecycle_wake = progress_hub.register_db_wake(_on_lifecycle_db_wake)

@@ -76,8 +76,10 @@ class LocalAccessMiddleware:
                             (b"x-frame-options", b"DENY"),
                             (b"referrer-policy", b"no-referrer")]
                 if not path.startswith("/static/"):
-                    headers = [(k, v) for k, v in headers if k.lower() != b"cache-control"]
-                    headers.append((b"cache-control", b"no-store"))
+                    has_etag = any(k.lower() == b"etag" for k, _ in headers)
+                    if api or not has_etag:
+                        headers = [(k, v) for k, v in headers if k.lower() != b"cache-control"]
+                        headers.append((b"cache-control", b"no-store"))
                 message = {**message, "headers": headers}
             await send(message)
         # Pure ASGI: do not buffer media, exports or SSE streams.

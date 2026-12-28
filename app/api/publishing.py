@@ -22,6 +22,7 @@ from app.db import get_session
 from app.models import DouyinAccount, PublishTask
 from app.platforms.bilibili import VIDEO_MANAGE_URL as BILI_MANAGE_URL
 from app.platforms.channels.options import normalize_channels_options, validate_channels_options
+from app.platforms.douyin.publish_access import resolve_douyin_publish_access
 from app.platforms.facebook import validate_facebook_publish_files
 from app.platforms.instagram.publish import IMAGE_EXTS as IG_IMAGE_EXTS, VIDEO_EXTS as IG_VIDEO_EXTS
 from app.platforms.kuaishou import MANAGE_URL as KS_MANAGE_URL
@@ -35,7 +36,7 @@ from app.scheduling import utc_iso
 from app.services import login_sessions as login_sessions_service
 from app.services import metadata as metadata_service
 from app.services import media_library
-from app.services.publish_rules import VISIBILITIES, check_visibility, uses_default_visibility
+from app.services.publish_rules import VISIBILITIES, check_visibility, resolve_visibility, uses_default_visibility
 from app.submissions import submit_once
 
 router = APIRouter()
@@ -413,7 +414,9 @@ def _validate_non_xhs_publish_files(platform: str, media_type: str,
 
 
 def prepare_publish(acc: DouyinAccount | None, body: PublishIn, *, now: datetime,
-                    delay_minutes: int = 0, matrix: bool = False):
+                    delay_minutes: int = 0, matrix: bool = False,
+                    explicit_visibility: bool | None = None,
+                    default_visibility: str = "public"):
     """Pure preparation: both preflight and creation consume this same candidate."""
     pf = acc.platform if acc else ""
     draft = body.save_as_draft
@@ -427,6 +430,10 @@ def prepare_publish(acc: DouyinAccount | None, body: PublishIn, *, now: datetime
         issue("账号", "账号不存在或平台不支持")
     elif (acc.account_role or "").strip().lower() == "crawler":
         issue("账号", "仅采集账号不可发布，请更换账号")
+    elif pf == "douyin":
+        access = resolve_douyin_publish_access(app_runtime.cfg, acc)
+        if not access.channel:
+            issue("账号", access.reason, warn=draft)
     else:
         if acc.status != "active":
             issue("账号", "登录状态异常，请重新登录" if not draft else "入队前需重新登录", warn=draft)
@@ -442,8 +449,23 @@ def prepare_publish(acc: DouyinAccount | None, body: PublishIn, *, now: datetime
         full = build_tweet_caption(title, body.desc, body.topics, limit=100000)
         if full != build_tweet_caption(title, body.desc, body.topics, long_text=bool(body.tw_options.get("long_text"))):
             issue("文案", "标题、正文与话题合并后超长，推文会被截短", warn=True)
+
+    bili_opts, yt_opts, fb_opts = dict(body.bili_options), dict(body.yt_options), dict(body.fb_options)
+    if pf == "facebook" and fb_opts.get("privacy") in ("only_me", "self"):
+        fb_opts["privacy"] = "private"
+    vis_explicit = ("visibility" in body.model_fields_set) if explicit_visibility is None else explicit_visibility
+    resolved_vis = body.visibility
     try:
-        check_visibility(pf, body.visibility, body)
+        resolved_vis = resolve_visibility(
+            pf, body.visibility, body,
+            explicit_visibility=vis_explicit,
+            default=default_visibility,
+        )
+        if pf == "youtube":
+            yt_opts.pop("publish_as_private", None)
+            yt_opts["visibility"] = resolved_vis
+        elif pf == "facebook" and not uses_default_visibility(pf, body):
+            fb_opts["privacy"] = resolved_vis
     except ValueError as exc:
         issue("可见范围", exc)
 
@@ -454,10 +476,6 @@ def prepare_publish(acc: DouyinAccount | None, body: PublishIn, *, now: datetime
         )
         if err:
             issue("挂载", err)
-
-    bili_opts, yt_opts, fb_opts = dict(body.bili_options), dict(body.yt_options), dict(body.fb_options)
-    if pf == "facebook" and fb_opts.get("privacy") in ("only_me", "self"):
-        fb_opts["privacy"] = "private"
     cover = ""
     try:
         cover = _resolve_task_cover_path(pf, body.cover_path, bili_opts, yt_opts)
@@ -524,7 +542,7 @@ def prepare_publish(acc: DouyinAccount | None, body: PublishIn, *, now: datetime
         "name": (acc.alias or acc.nickname or "") if acc else "",
         "status": "blocked" if blocked else "warn" if issues else "ok",
         "mode": "local" if draft else action, "issues": issues,
-        "title": title, "visibility": body.visibility, "media_type": body.media_type,
+        "title": title, "visibility": resolved_vis, "media_type": body.media_type,
         "platform_default_visibility": uses_default_visibility(pf, body),
         "media_count": len(paths), "has_cover": bool(cover),
         "scheduled_at": None if blocked else utc_iso(when),
@@ -537,7 +555,7 @@ def prepare_publish(acc: DouyinAccount | None, body: PublishIn, *, now: datetime
         platform=pf, account_id=body.account_id, media_type=body.media_type,
         title=title, desc=body.desc, topics=body.topics.strip(), location=body.location.strip()[:60],
         cover_path=cover, publish_action=action, status="draft" if draft else "pending",
-        visibility=body.visibility, allow_save=body.allow_save, allow_comment=body.allow_comment,
+        visibility=resolved_vis, allow_save=body.allow_save, allow_comment=body.allow_comment,
         allow_duet=body.allow_duet, allow_stitch=body.allow_stitch,
         bili_options_json=json.dumps(bili_opts, ensure_ascii=False),
         ig_options_json=json.dumps(body.ig_options, ensure_ascii=False),
@@ -558,6 +576,15 @@ def preflight_report(rows, warnings=()):
 
 def block_reason(row):
     return "；".join(it["message"] for it in row["issues"] if it["level"] == "blocked")
+
+
+@router.get("/api/publish/douyin-access")
+def get_douyin_publish_access(account_ids: list[int] = Query(...)):
+    with get_session() as session:
+        return {
+            aid: resolve_douyin_publish_access(app_runtime.cfg, session.get(DouyinAccount, aid))._asdict()
+            for aid in dict.fromkeys(account_ids)
+        }
 
 
 @router.post("/api/publish/preflight")
@@ -616,6 +643,22 @@ def _prepare_saved_publish(session, task: PublishTask, edit: PublishUpdate | Non
         for name, column in _PUBLISH_JSON_FIELDS.items():
             if name not in changes:
                 values[name] = json.loads(getattr(task, column) or ("[]" if name == "media_paths" else "{}"))
+        if edit is not None and "visibility" in fields:
+            if task.platform == "youtube" and "yt_options" not in fields and isinstance(values.get("yt_options"), dict):
+                values["yt_options"] = {
+                    k: v for k, v in values["yt_options"].items()
+                    if k not in {"visibility", "publish_as_private"}
+                }
+            elif task.platform == "facebook" and "fb_options" not in fields and isinstance(values.get("fb_options"), dict):
+                values["fb_options"] = {
+                    k: v for k, v in values["fb_options"].items()
+                    if k != "privacy"
+                }
+            elif task.platform == "bilibili" and "bili_options" not in fields and isinstance(values.get("bili_options"), dict):
+                values["bili_options"] = {
+                    k: v for k, v in values["bili_options"].items()
+                    if k != "is_only_self"
+                }
         values.update(changes)
         values["save_as_draft"] = bool(edit and edit.keep_draft)
         values["scheduled_at"] = None if run_now else utc_iso(task.scheduled_at)
@@ -636,7 +679,11 @@ def _prepare_saved_publish(session, task: PublishTask, edit: PublishUpdate | Non
             opts[key] = body.cover_path
         elif option in changes and key in opts:
             body.cover_path = str(opts[key] or "")
-    row, candidate = prepare_publish(account, body, now=datetime.utcnow())
+    row, candidate = prepare_publish(
+        account, body, now=datetime.utcnow(),
+        explicit_visibility=(("visibility" in fields) if edit is not None else True),
+        default_visibility=task.visibility or "public",
+    )
     if candidate is None:
         raise HTTPException(422, block_reason(row))
     return candidate
@@ -659,14 +706,24 @@ def update_publish(tid: int, body: PublishUpdate):
                 continue
             column = _PUBLISH_JSON_FIELDS.get(name, name)
             setattr(t, column, getattr(candidate, column))
+        t.visibility = candidate.visibility
         if "scheduled_at" in body.model_fields_set:
             t.scheduled_at_is_utc = True
+        if t.platform == "youtube" and ("visibility" in body.model_fields_set or "yt_options" in body.model_fields_set):
+            t.yt_options_json = candidate.yt_options_json
+        elif t.platform == "facebook" and ("visibility" in body.model_fields_set or "fb_options" in body.model_fields_set):
+            t.fb_options_json = candidate.fb_options_json
         if t.platform in {"youtube", "bilibili"}:
             option = "yt_options" if t.platform == "youtube" else "bili_options"
             if "cover_path" in body.model_fields_set or getattr(body, option) is not None:
                 t.cover_path = candidate.cover_path
                 column = _PUBLISH_JSON_FIELDS[option]
                 setattr(t, column, getattr(candidate, column))
+        if {"media_paths", "cover_path", "yt_options", "bili_options"} & body.model_fields_set:
+            try:
+                t.asset_revision = publish_asset_revision(t)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
         if candidate.status == "draft" or t.status != "pending":
             t.status = candidate.status
             t.error = ""

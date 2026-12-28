@@ -45,8 +45,9 @@ from app.models import (
 
 from app.platforms.douyin.open_cli import read_account_cli_meta
 from app.progress_hub import progress_hub
+from app.publish_assets import publish_asset_revision
 from app.scheduling import utc_iso
-from app.submissions import submit_once
+from app.submissions import get_submission_receipt, submit_once
 from app.services.task_rules import has_collection_session, has_publish_session, login_attention
 from app.services import browser_runtimes as browser_runtimes_service
 from app.services import contents as contents_service
@@ -2405,7 +2406,10 @@ def _delete_share_record_files(rec: ShareDownloadRecord) -> int:
 @router.post("/api/matrix/media-hub/delete")
 def delete_media_hub_items(body: MediaHubDeleteIn):
     """统一删除汇总预览库中的单条或批量素材（支持同步清理对应本地媒体、封面与文案文件）。"""
-    from app.api.transcripts import cleanup_transcript_local_files
+    from app.api.transcripts import transcript_cleanup_paths
+    from app.services.content_cleanup import (
+        clean_content_media, paths_from_json, schedule_content_cleanup, schedule_media_cleanup,
+    )
     from app.transcript.pipeline import ACTIVE_TRANSCRIPT_STATUSES, cancel_transcript
 
     cleaned: list[tuple[str, int]] = []
@@ -2447,7 +2451,7 @@ def delete_media_hub_items(body: MediaHubDeleteIn):
             pass
 
     deleted = 0
-    files_removed = 0
+    cleanup_ids: list[int] = []
     affected_col_job_ids: set[int] = set()
     with_files = bool(body.with_files)
 
@@ -2458,7 +2462,9 @@ def delete_media_hub_items(body: MediaHubDeleteIn):
                 if not tr or tr.source_kind != "local":
                     continue
                 if with_files:
-                    files_removed += cleanup_transcript_local_files(tr, delete_uploaded_media=True)
+                    cleanup_ids.extend(schedule_media_cleanup(
+                        session, transcript_cleanup_paths(tr, delete_uploaded_media=True),
+                        source_kind=sk, source_id=sid))
                 session.delete(tr)
                 deleted += 1
                 continue
@@ -2472,7 +2478,9 @@ def delete_media_hub_items(body: MediaHubDeleteIn):
             ).all()
             for tr in rel_trs:
                 if with_files:
-                    files_removed += cleanup_transcript_local_files(tr, delete_uploaded_media=False)
+                    cleanup_ids.extend(schedule_media_cleanup(
+                        session, transcript_cleanup_paths(tr, delete_uploaded_media=False),
+                        source_kind=sk, source_id=sid))
                 session.delete(tr)
 
             if sk == "monitor":
@@ -2480,7 +2488,7 @@ def delete_media_hub_items(body: MediaHubDeleteIn):
                 if not rec:
                     continue
                 if with_files:
-                    files_removed += _delete_prefixed_work_files(rec.local_path, rec.aweme_id)
+                    cleanup_ids.extend(schedule_content_cleanup(session, rec))
                 session.delete(rec)
                 deleted += 1
             elif sk == "collection":
@@ -2495,7 +2503,7 @@ def delete_media_hub_items(body: MediaHubDeleteIn):
                 for c in cmts:
                     session.delete(c)
                 if with_files:
-                    files_removed += _delete_prefixed_work_files(rec.local_path, rec.aweme_id)
+                    cleanup_ids.extend(schedule_content_cleanup(session, rec))
                 session.delete(rec)
                 deleted += 1
             elif sk == "share":
@@ -2503,7 +2511,8 @@ def delete_media_hub_items(body: MediaHubDeleteIn):
                 if not rec:
                     continue
                 if with_files:
-                    files_removed += _delete_share_record_files(rec)
+                    cleanup_ids.extend(schedule_media_cleanup(
+                        session, paths_from_json(rec.files_json), source_kind=sk, source_id=sid))
                 session.delete(rec)
                 deleted += 1
             elif sk == "own":
@@ -2539,7 +2548,7 @@ def delete_media_hub_items(body: MediaHubDeleteIn):
 
         session.commit()
 
-    return {"ok": True, "deleted": deleted, "files_removed": files_removed}
+    return {"ok": True, "deleted": deleted, **clean_content_media(cleanup_ids)}
 
 
 # ─────────────────── 跨平台多账号矩阵错峰群发 ───────────────────
@@ -2604,6 +2613,20 @@ def create_matrix_batch_publish(body: MatrixBatchPublishIn, request: Request = N
         return result
 
 
+@router.get("/api/matrix/publish-batch/receipt")
+def matrix_publish_receipt(request: Request):
+    with get_session() as session:
+        receipt = get_submission_receipt(
+            session, scope="matrix-publish", key=request.headers.get("idempotency-key", ""),
+        )
+    if receipt is None:
+        raise HTTPException(404, "尚无此批次的入队回执")
+    return {
+        "created_count": receipt["created_count"],
+        "task_ids": [task["id"] for task in receipt.get("tasks", [])],
+    }
+
+
 def prepare_matrix(session, body: MatrixBatchPublishIn):
     ids = list(dict.fromkeys(body.account_ids))
     if not ids or any(aid <= 0 for aid in ids):
@@ -2623,9 +2646,14 @@ def prepare_matrix(session, body: MatrixBatchPublishIn):
             values["media_paths"] = body.account_media_overrides[aid]
         if body.account_cover_overrides.get(aid):
             values["cover_path"] = body.account_cover_overrides[aid]
+        explicit_vis = bool(
+            (options is not None and "visibility" in options.model_fields_set and options.visibility is not None)
+            or "visibility" in body.model_fields_set
+        )
         candidate = PublishIn(account_id=aid, **values)
         row, task = prepare_publish(
-            acc, candidate, now=now, delay_minutes=body.stagger_minutes * len(candidates), matrix=True,
+            acc, candidate, now=now, delay_minutes=body.stagger_minutes * len(candidates),
+            matrix=True, explicit_visibility=explicit_vis,
         )
         rows.append(row)
         if task is not None:
@@ -2653,6 +2681,11 @@ def _create_matrix_tasks(session, body: MatrixBatchPublishIn):
     if skipped and (body.require_all or not candidates):
         first = skipped[0]
         raise HTTPException(422, f"本批未创建，账号 #{first['account_id']}：{first['reason']}")
+    for task in candidates:
+        try:
+            task.asset_revision = publish_asset_revision(task)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
     session.add_all(candidates)
     session.flush()
     return {

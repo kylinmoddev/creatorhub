@@ -249,7 +249,7 @@ def build_job_diagnostics(*, now: datetime | None = None) -> dict[str, Any]:
     engine = app_runtime.engine
     monitor_tick = getattr(engine, "_last_loop_tick_at", None)
     publish_tick = getattr(engine, "_last_publish_tick_at", None)
-    scheduler = getattr(engine, "_publish_scheduler_task", None)
+    scheduler = getattr(engine, "_publish_poll_task", None) or getattr(engine, "_publish_scheduler_task", None)
     ready_at = type_coerce(func.min(func.max(
         PublishTask.created_at,
         func.coalesce(PublishTask.scheduled_at, PublishTask.created_at),

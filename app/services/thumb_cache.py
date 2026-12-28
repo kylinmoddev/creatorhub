@@ -344,20 +344,16 @@ def _candidate_proxies_for_thumb(platform: str, explicit_proxy: str = "") -> tup
                     for p_url in _pool_urls(s, app_runtime.cfg, platform=platform):
                         _add(p_url)
                 else:
-                    # 国内平台仅当池中显式为该国内平台指定了专属代理节点时才纳入，避免误用全局海外节点拉取国内 CDN
-                    from app.models import ProxyPoolEntry
+                    # 国内平台仅当池中节点已确认为中国大陆出口时才纳入，避免误用未测或全局海外节点拉取国内 CDN
+                    from app.models import ProxyPool
+                    from app.profiles import is_mainland_geo
                     dom_pool = s.exec(
-                        select(ProxyPoolEntry).where(ProxyPoolEntry.enabled == True)  # noqa: E712
+                        select(ProxyPool).where(ProxyPool.enabled == True)  # noqa: E712
                     ).all()
                     for row in dom_pool:
                         if row.status in {"bad", "auth_error", "blocked", "disabled"}:
                             continue
-                        try:
-                            import json as _json
-                            pfs = _json.loads(row.platforms or "[]")
-                        except Exception:
-                            pfs = []
-                        if isinstance(pfs, list) and platform in pfs:
+                        if is_mainland_geo(row.country, row.region, row.city):
                             _add(row.url)
                 if overseas and not cands:
                     other_overseas = s.exec(
