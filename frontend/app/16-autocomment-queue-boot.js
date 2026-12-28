@@ -2133,12 +2133,16 @@ async function refreshOverviewSummary() {
     if ($(id)) $(id).textContent = fmtNum(data[key]);
   }
 }
-let POLL_RUNNING = false, POLL_TIMER = null, POLL_DELAY = 8000;
+function _basePollDelay() {
+  return window.CreatorHubProgress?.isConnected?.() ? 45000 : 8000;
+}
+let POLL_RUNNING = false, POLL_TIMER = null, POLL_DELAY = 8000, _SSE_LOOP_DEBOUNCE = null;
 async function loop() {
   if (POLL_RUNNING) return;
   clearTimeout(POLL_TIMER);
+  const idleDelay = _basePollDelay();
   if (INFLIGHT > 0 || document.hidden || globalThis.CreatorHubWorkbench?.isInteracting?.()) {
-    POLL_TIMER = setTimeout(loop, POLL_DELAY);
+    POLL_TIMER = setTimeout(loop, idleDelay);
     return;
   }
   POLL_RUNNING = true;
@@ -2165,7 +2169,7 @@ async function loop() {
   try {
     const results = await Promise.allSettled(jobs.map(fn => Promise.resolve().then(() => fn())));
     const failed = _apiFailures > failuresBefore || results.some(result => result.status === "rejected");
-    POLL_DELAY = failed ? Math.min(POLL_DELAY * 2, 60000) : 8000;
+    POLL_DELAY = failed ? Math.min(POLL_DELAY * 2, 60000) : _basePollDelay();
     const panel = document.querySelector(`[data-panel="${tab}"]`);
     if (panel && CURRENT_TAB === tab && PLATFORM === platform) {
       panel.dataset.refreshState = failed ? "stale" : "ready";
@@ -2177,6 +2181,14 @@ async function loop() {
     POLL_TIMER = setTimeout(loop, CURRENT_TAB !== tab || PLATFORM !== platform ? 0 : POLL_DELAY);
   }
 }
+window.addEventListener("creatorhub:sse:db.changed", () => {
+  if (document.hidden || globalThis.CreatorHubWorkbench?.isInteracting?.()) return;
+  if (_SSE_LOOP_DEBOUNCE) return;
+  _SSE_LOOP_DEBOUNCE = setTimeout(() => {
+    _SSE_LOOP_DEBOUNCE = null;
+    if (!document.hidden && !POLL_RUNNING) loop();
+  }, 240);
+});
 
 // initial skeletons while data loads
 $("mon-table").innerHTML = skeleton(8);

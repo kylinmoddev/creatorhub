@@ -391,7 +391,7 @@ async def batch_add_monitors(body: TargetBatchIn):
 
 
 @router.post("/api/monitors/batch-update")
-async def batch_update_monitors(body: TargetBatchUpdateIn):
+def batch_update_monitors(body: TargetBatchUpdateIn):
     target_ids = list(dict.fromkeys(int(i) for i in body.ids if int(i) > 0))
     if not target_ids:
         raise HTTPException(400, "请先选择要修改的主页监控")
@@ -448,7 +448,7 @@ async def batch_update_monitors(body: TargetBatchUpdateIn):
 
 
 @router.put("/api/monitors/{tid}")
-async def update_monitor(tid: int, body: TargetUpdate):
+def update_monitor(tid: int, body: TargetUpdate):
     with get_session() as s:
         t = s.get(MonitorTarget, tid)
         if not t:
@@ -549,7 +549,7 @@ def _ensure_monitor_account_active(s, target: MonitorTarget, *, action: str) -> 
 
 
 @router.get("/api/monitors")
-async def list_monitors(platform: str | None = None):
+def list_monitors(platform: str | None = None):
     with get_session() as s:
         q = select(MonitorTarget)
         if platform:
@@ -580,7 +580,7 @@ async def list_monitors(platform: str | None = None):
 
 
 @router.post("/api/monitors/{tid}/toggle")
-async def toggle_monitor(tid: int):
+def toggle_monitor(tid: int):
     with get_session() as s:
         t = s.get(MonitorTarget, tid)
         if not t:
@@ -781,7 +781,7 @@ async def batch_del_monitors(body: TargetBatchDeleteIn):
 
 
 @router.get("/api/monitors/{tid}/contents")
-async def target_contents(tid: int):
+def target_contents(tid: int):
     with get_session() as s:
         rows = s.exec(select(ContentRecord)
                       .where(ContentRecord.target_id == tid)

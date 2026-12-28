@@ -71,7 +71,7 @@ def _reset_comment_progress(session, job_id: int) -> None:
 
 
 @router.put("/api/collections/{job_id}")
-async def update_keyword_collection(job_id: int, body: collections_service.KeywordCollectionIn):
+def update_keyword_collection(job_id: int, body: collections_service.KeywordCollectionIn):
     """修改已结束任务的配置；历史作品/评论保留，续跑时按任务去重。"""
     platform, keywords, quality, download_dir, options = collections_service._validated_collection_input(body)
     with get_session() as session:
@@ -120,7 +120,7 @@ async def update_keyword_collection(job_id: int, body: collections_service.Keywo
 
 
 @router.get("/api/collections")
-async def list_keyword_collections(platform: str | None = None, limit: int = 100):
+def list_keyword_collections(platform: str | None = None, limit: int = 100):
     limit = max(1, min(limit, 300))
     with get_session() as session:
         stmt = select(KeywordCollectionJob)
@@ -132,7 +132,7 @@ async def list_keyword_collections(platform: str | None = None, limit: int = 100
 
 
 @router.get("/api/collections/{job_id}")
-async def get_keyword_collection(job_id: int):
+def get_keyword_collection(job_id: int):
     with get_session() as session:
         job = session.get(KeywordCollectionJob, job_id)
         if not job:
@@ -141,7 +141,7 @@ async def get_keyword_collection(job_id: int):
 
 
 @router.get("/api/collections/{job_id}/contents")
-async def list_keyword_collection_contents(job_id: int, keyword: str = "",
+def list_keyword_collection_contents(job_id: int, keyword: str = "",
                                            q: str = "", download_status: str = "",
                                            page: int = 1, page_size: int = 20):
     page = max(1, page)
@@ -214,7 +214,7 @@ async def keyword_collection_content_cover(job_id: int, content_id: int):
 
 
 @router.get("/api/collections/{job_id}/contents/{content_id}/media")
-async def keyword_collection_content_media(job_id: int, content_id: int):
+def keyword_collection_content_media(job_id: int, content_id: int):
     """Return local-first media URLs for the collection result preview."""
     with get_session() as session:
         row = _get_collection_content(session, job_id, content_id)
@@ -278,7 +278,7 @@ async def keyword_collection_content_media(job_id: int, content_id: int):
     "/api/collections/{job_id}/contents/{content_id}/local-media/{media_index}",
     methods=["GET", "HEAD"],
 )
-async def keyword_collection_local_media(job_id: int, content_id: int,
+def keyword_collection_local_media(job_id: int, content_id: int,
                                          media_index: int):
     """Stream a downloaded collection media file for inline browser preview."""
     with get_session() as session:
@@ -364,7 +364,7 @@ async def batch_download_keyword_collection_contents(job_id: int, body: Collecti
 
 
 @router.get("/api/collections/{job_id}/comments")
-async def list_keyword_collection_comments(job_id: int, content_id: int | None = None,
+def list_keyword_collection_comments(job_id: int, content_id: int | None = None,
                                            q: str = "", ip_label: str = "",
                                            user_sec_uid: str = "",
                                            reply_type: str = "",
@@ -562,7 +562,7 @@ class CollectionBatchDeleteIn(BaseModel):
 
 
 @router.delete("/api/collections/{job_id}")
-async def delete_keyword_collection(job_id: int):
+def delete_keyword_collection(job_id: int):
     removed_content_ids: list[int] = []
     with get_session() as session:
         job = session.get(KeywordCollectionJob, job_id)
@@ -589,7 +589,7 @@ async def delete_keyword_collection(job_id: int):
 
 
 @router.post("/api/collections/batch-delete")
-async def batch_delete_keyword_collections(body: CollectionBatchDeleteIn):
+def batch_delete_keyword_collections(body: CollectionBatchDeleteIn):
     job_ids = list(dict.fromkeys(int(i) for i in body.ids if int(i) > 0))
     deleted = 0
     deleted_ids: list[int] = []

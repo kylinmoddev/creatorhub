@@ -9,6 +9,7 @@ import os
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlmodel import select
 
 from app import runtime as app_runtime
@@ -261,7 +262,7 @@ def _risk_account_views(session, accounts: list[DouyinAccount],
 
 
 @router.get("/api/risk-control/config")
-async def get_risk_control_config():
+def get_risk_control_config():
     payload = export_risk_settings(app_runtime.cfg)
     payload["admin_token_required"] = _risk_admin_required()
     return payload
@@ -408,7 +409,7 @@ async def put_risk_control_config(body: RiskSettingsIn, request: Request):
 
 
 @router.get("/api/risk-control/accounts")
-async def list_risk_control_accounts(platform: str | None = None):
+def list_risk_control_accounts(platform: str | None = None):
     now = datetime.utcnow()
     with get_session() as session:
         query = select(DouyinAccount)
@@ -418,8 +419,7 @@ async def list_risk_control_accounts(platform: str | None = None):
         return _risk_account_views(session, accounts, now)
 
 
-@router.get("/api/risk-control/summary")
-async def get_risk_control_summary(platform: str | None = None):
+def compute_risk_control_summary(platform: str | None = None) -> dict[str, Any]:
     now = datetime.utcnow()
     local_now = datetime.now().astimezone()
     today = local_now.replace(hour=0, minute=0, second=0, microsecond=0) \
@@ -430,14 +430,14 @@ async def get_risk_control_summary(platform: str | None = None):
             query = query.where(DouyinAccount.platform == platform)
         accounts = session.exec(query).all()
         rows = _risk_account_views(session, accounts, now)
-        ids = [account.id for account in accounts]
+        ids = [account.id for account in accounts if account.id is not None]
         risk_today = 0
         if ids:
-            risk_today = len(session.exec(select(RiskEvent.id).where(
+            risk_today = int(session.exec(select(func.count(RiskEvent.id)).where(
                 RiskEvent.account_id.in_(ids),
                 RiskEvent.outcome == RiskCategory.RISK.value,
                 RiskEvent.occurred_at >= today,
-            )).all())
+            )).one() or 0)
     counts = {
         key: sum(1 for row in rows if row["status"] == key)
         for key in ("normal", "cooldown", "recovering", "auth_invalid",
@@ -460,8 +460,17 @@ async def get_risk_control_summary(platform: str | None = None):
     }
 
 
+@router.get("/api/risk-control/summary")
+def get_risk_control_summary_endpoint(platform: str | None = None):
+    return compute_risk_control_summary(platform)
+
+
+async def get_risk_control_summary(platform: str | None = None):
+    return compute_risk_control_summary(platform)
+
+
 @router.get("/api/risk-control/accounts/{account_id}/events")
-async def list_account_risk_events(account_id: int, limit: int = 80):
+def list_account_risk_events(account_id: int, limit: int = 80):
     limit = max(1, min(200, limit))
     with get_session() as session:
         account = session.get(DouyinAccount, account_id)
@@ -695,7 +704,7 @@ async def clear_account_risk(account_id: int, body: metadata_service.RiskClearIn
 
 
 @router.get("/api/risk-control/audit")
-async def list_risk_admin_audit(limit: int = 100):
+def list_risk_admin_audit(limit: int = 100):
     limit = max(1, min(300, limit))
     with get_session() as session:
         rows = session.exec(select(RiskAdminAudit).order_by(

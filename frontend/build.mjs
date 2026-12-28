@@ -1,5 +1,5 @@
 import { build, transform } from "esbuild";
-import { copyFile, readdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { buildIcons } from "./icons.mjs";
 
 const BROWSER_TARGETS = ["chrome110", "safari16"];
@@ -7,9 +7,16 @@ const GENERATED_HTML_COMMENT = "<!-- AUTO-GENERATED FROM frontend/html/*.html & 
 const GENERATED_CSS_BANNER = "/* AUTO-GENERATED FROM frontend/agent.css BY npm run build:ui — DO NOT EDIT DIRECTLY */\n";
 const GENERATED_JS_BANNER = "/* AUTO-GENERATED FROM frontend/app/*.js BY npm run build:ui — EDIT SOURCE MODULES IN frontend/app/ */\n";
 
-// 1. Assemble and validate frontend/styles/base.css + frontend/html/*.html -> app/web/index.html
+// 1. Assemble, minify base.css, and validate frontend/html/*.html -> app/web/index.html
 const baseCss = await readFile("frontend/styles/base.css", "utf8");
-await transform(baseCss, { loader: "css", target: BROWSER_TARGETS, sourcefile: "frontend/styles/base.css" });
+const minifiedBaseCss = (
+  await transform(baseCss, {
+    loader: "css",
+    minify: true,
+    target: BROWSER_TARGETS,
+    sourcefile: "frontend/styles/base.css",
+  })
+).code.trim();
 const htmlPartNames = (await readdir("frontend/html"))
   .filter(name => name.endsWith(".html"))
   .sort();
@@ -22,7 +29,7 @@ const cssPlaceholder = /\/\* __BASE_CSS__ \*\/\r?\n/;
 if (!cssPlaceholder.test(joinedHtml)) {
   throw new Error("Missing /* __BASE_CSS__ */ placeholder in frontend/html/01-shell-header.html");
 }
-const rawHtml = joinedHtml.replace(cssPlaceholder, () => baseCss);
+const rawHtml = joinedHtml.replace(cssPlaceholder, () => minifiedBaseCss + "\n");
 const assembledHtml = rawHtml.replace(/^<!DOCTYPE html>\r?\n/i, match => match + GENERATED_HTML_COMMENT);
 await writeFile("app/web/index.html", assembledHtml);
 
@@ -31,7 +38,7 @@ await buildIcons();
 await copyFile("frontend/favicon.svg", "app/web/favicon.svg");
 await copyFile("frontend/favicon.ico", "app/web/favicon.ico");
 
-// 3. Assemble and syntax/target-validate modular frontend/app/*.js -> app/web/app.js
+// 3. Assemble, target-validate, and minify modular frontend/app/*.js -> app/web/app.js
 const appPartNames = (await readdir("frontend/app"))
   .filter(name => name.endsWith(".js"))
   .sort();
@@ -42,19 +49,60 @@ for (const name of appPartNames) {
   await transform(partSource, { loader: "js", target: BROWSER_TARGETS, sourcefile: partPath });
   appChunks.push(partSource.trimEnd());
 }
-const assembledAppJs = GENERATED_JS_BANNER + appChunks.join("\n\n") + "\n";
-await transform(assembledAppJs, { loader: "js", target: BROWSER_TARGETS, sourcefile: "app/web/app.js" });
-await writeFile("app/web/app.js", assembledAppJs);
+const assembledAppJs = appChunks.join("\n\n") + "\n";
+const minifiedAppJs = (
+  await transform(assembledAppJs, {
+    loader: "js",
+    minify: true,
+    target: BROWSER_TARGETS,
+    sourcefile: "app/web/app.js",
+  })
+).code;
+await writeFile("app/web/app.js", GENERATED_JS_BANNER + minifiedAppJs);
 
-// 4. Sync agent stylesheet with explicit generated banner
-await writeFile("app/web/agent.css", GENERATED_CSS_BANNER + await readFile("frontend/agent.css", "utf8"));
+// 4. Minify and sync agent stylesheet with explicit generated banner
+const rawAgentCss = await readFile("frontend/agent.css", "utf8");
+const minifiedAgentCss = (
+  await transform(rawAgentCss, {
+    loader: "css",
+    minify: true,
+    target: BROWSER_TARGETS,
+    sourcefile: "frontend/agent.css",
+  })
+).code;
+await writeFile("app/web/agent.css", GENERATED_CSS_BANNER + minifiedAgentCss);
 
-// 5. Bundle React workbench & AI assistant islands
+// 5. Bundle React workbench & AI assistant islands with ESM code-splitting
+await rm("app/web/chunks", { recursive: true, force: true });
 const result = await build({
-  entryPoints: ["frontend/workbench.jsx"], outfile: "app/web/workbench.js",
-  bundle: true, minify: true, format: "iife", target: BROWSER_TARGETS,
-  define: { "process.env.NODE_ENV": '"production"' }, legalComments: "linked", metafile: true,
+  entryPoints: ["frontend/workbench.jsx"],
+  outdir: "app/web",
+  entryNames: "[name]",
+  chunkNames: "chunks/[name]-[hash]",
+  splitting: true,
+  bundle: true,
+  minify: true,
+  format: "esm",
+  target: BROWSER_TARGETS,
+  define: { "process.env.NODE_ENV": '"production"' },
+  legalComments: "linked",
+  metafile: true,
 });
+
+// Consolidate linked LEGAL.txt comments across split chunks so workbench.js.LEGAL.txt remains complete
+const legalOutputs = Object.keys(result.metafile.outputs).filter(outPath => outPath.endsWith(".LEGAL.txt")).sort();
+const legalSections = [];
+for (const legalPath of legalOutputs) {
+  try {
+    const content = (await readFile(legalPath, "utf8")).trim();
+    if (content) legalSections.push(content);
+  } catch {}
+}
+await writeFile(
+  "app/web/workbench.js.LEGAL.txt",
+  ([...new Set(legalSections)].join("\n\n") || "See workbench-licenses.txt for bundled third-party licenses.") + "\n",
+);
+
 const packages = [...new Set(Object.keys(result.metafile.inputs).map(path => path.match(/node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1]).filter(Boolean))].sort();
 packages.push("lucide-static");
 const licenses = [];

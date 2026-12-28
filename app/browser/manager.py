@@ -794,13 +794,123 @@ class BrowserManager:
             close_on_idle=self.adspower_close_on_idle,
         )
 
+    _CHROME_MAJOR_CACHE: Dict[tuple[str, int], int] = {}
+
+    @classmethod
+    def _probe_executable_major_fast(cls, exe_path: Path) -> Optional[int]:
+        """无浏览器进程快速读取 Chrome/Chromium 大版本号（按路径+mtime 缓存，<2ms）。"""
+        try:
+            st = exe_path.stat()
+        except OSError:
+            return None
+        cache_key = (str(exe_path), int(st.st_mtime_ns))
+        cached = cls._CHROME_MAJOR_CACHE.get(cache_key)
+        if cached:
+            return cached
+
+        major: Optional[int] = None
+        if os.name == "posix" and ".app/Contents/MacOS/" in str(exe_path):
+            plist_path = exe_path.parents[1] / "Info.plist"
+            if plist_path.is_file():
+                try:
+                    import plistlib
+                    with plist_path.open("rb") as fh:
+                        info = plistlib.load(fh)
+                    raw_ver = str(
+                        info.get("CFBundleShortVersionString")
+                        or info.get("KSVersion")
+                        or ""
+                    ).strip()
+                    head = raw_ver.split(".", 1)[0]
+                    if head.isdigit():
+                        major = int(head)
+                except Exception:
+                    major = None
+
+        if major is None and os.name == "nt":
+            try:
+                for child in exe_path.parent.iterdir():
+                    if child.is_dir():
+                        m = re.match(r"^(\d{2,3})\.\d+\.\d+\.\d+$", child.name)
+                        if m:
+                            major = int(m.group(1))
+                            break
+            except OSError:
+                pass
+
+        if major is None and os.name != "nt":
+            try:
+                import subprocess
+                out = subprocess.check_output(
+                    [str(exe_path), "--version"],
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                    text=True,
+                )
+                m = re.search(r"(?:Chrome|Chromium)\s+(\d{2,3})\.", out or "")
+                if m:
+                    major = int(m.group(1))
+            except Exception:
+                major = None
+
+        if major:
+            cls._CHROME_MAJOR_CACHE[cache_key] = major
+        return major
+
+    @staticmethod
+    def _system_chrome_candidates() -> List[Path]:
+        if os.name == "nt":
+            roots = [
+                os.environ.get("PROGRAMFILES", ""),
+                os.environ.get("PROGRAMFILES(X86)", ""),
+                os.environ.get("LOCALAPPDATA", ""),
+            ]
+            return [
+                Path(r) / "Google" / "Chrome" / "Application" / "chrome.exe"
+                for r in roots if r
+            ]
+        if hasattr(os, "uname") and os.uname().sysname == "Darwin":
+            return [
+                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            ]
+        return [
+            Path(p) for p in (
+                shutil.which("google-chrome-stable") or "",
+                shutil.which("google-chrome") or "",
+                "/opt/google/chrome/chrome",
+            ) if p
+        ]
+
     async def _detect_chrome_major(self) -> Optional[int]:
         """选择可用浏览器并探测其 Chromium 大版本。
 
-        优先系统稳定版 Chrome，缺失时使用 Patchright bundled Chromium。
-        账号 UA 池写死了 Chrome 版本,但真实内核可能是另一版本 —— 二者不一致时,
-        Sec-CH-UA 请求头 / navigator.userAgentData 由真实内核发出,会和 UA 字符串对不上,
-        成为自动化特征。这里读一次真实 UA,后续把账号 UA 的版本号归一到它。"""
+        优先零浏览器元数据快速探测（Info.plist / 版本目录 / --version + mtime 缓存），
+        无法解析时再回退到一次性无头启动读取 navigator.userAgent。"""
+        for candidate in self._system_chrome_candidates():
+            try:
+                exists = candidate.is_file()
+            except OSError:
+                exists = False
+            if exists:
+                major = self._probe_executable_major_fast(candidate)
+                if major:
+                    self._browser_channel = "chrome"
+                    return major
+
+        bundled_raw = getattr(getattr(self._pw, "chromium", None), "executable_path", "") if self._pw else ""
+        if bundled_raw:
+            bundled_path = Path(bundled_raw)
+            try:
+                bundled_exists = bundled_path.is_file()
+            except OSError:
+                bundled_exists = False
+            if bundled_exists:
+                major = self._probe_executable_major_fast(bundled_path)
+                if major:
+                    self._browser_channel = None
+                    return major
+
         for channel in ("chrome", None):
             launch_kwargs: Dict[str, Any] = {
                 "headless": True,
@@ -1574,7 +1684,12 @@ class BrowserManager:
         elif not legacy:
             # native + local 账号保留 Chrome 原生硬件栈，同时严格对齐代理出口对应的时区、语言与 WebRTC 隔离。
             kwargs["no_viewport"] = True
-            native_args = list(_PROXY_WEBRTC_ARGS) if webrtc_mode != "allow" else []
+            native_args = [
+                "--disable-component-update",
+                "--disable-domain-reliability",
+            ]
+            if webrtc_mode != "allow":
+                native_args.extend(_PROXY_WEBRTC_ARGS)
             if not proxy:
                 native_args.append("--proxy-bypass-list=channels.weixin.qq.com")
             loc = str(identity.locale or "").strip()

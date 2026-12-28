@@ -101,6 +101,10 @@ class MonitorEngine(
         self.risk = RiskController(cfg)
         self._last_risk_prune_day = None
         self._task: Optional[asyncio.Task] = None
+        self._publish_poll_task: Optional[asyncio.Task] = None
+        self._wake_event = asyncio.Event()
+        self._publish_wake_event = asyncio.Event()
+        self._unreg_db_wake = None
         self._last_loop_tick_at: Optional[datetime] = None
         self._loop_tick_count: int = 0
         self._running = False
@@ -240,10 +244,37 @@ class MonitorEngine(
                 raise error
             raise RuntimeError(str(error))
 
+    _PUBLISH_WAKE_TABLES = frozenset({"publishtask", "douyinaccount"})
+    _SCHEDULER_WAKE_TABLES = frozenset({
+        "monitortarget", "commentwatch", "danmakuwatch", "growthwatch",
+        "feedcollectiontask", "commentrule", "commenttask", "accountactiontask",
+        "keywordcollectionjob", "douyinaccount", "proxypool",
+        "contentrecord", "keywordcollectioncontent", "feedwork",
+    })
+
+    def nudge_scheduler(self, tables: set[str] | None = None) -> None:
+        """数据库相关业务表提交变更后即时唤醒调度器与独立发布轮询协程。"""
+        if not self._running:
+            return
+        if not tables or (tables & self._PUBLISH_WAKE_TABLES):
+            self._publish_wake_event.set()
+        if not tables or (tables & self._SCHEDULER_WAKE_TABLES):
+            self._wake_event.set()
+
     def start(self):
+        self._running = True
+        if self._unreg_db_wake is None:
+            self._unreg_db_wake = progress_hub.register_db_wake(self.nudge_scheduler)
+        started = False
         if self._task is None or self._task.done():
-            self._running = True
+            self._wake_event.clear()
             self._task = asyncio.create_task(self._loop())
+            started = True
+        if self._publish_poll_task is None or self._publish_poll_task.done():
+            self._publish_wake_event.clear()
+            self._publish_poll_task = asyncio.create_task(self._poll_publish_queue())
+            started = True
+        if started:
             log.info("监控引擎已启动")
 
     def recover_interrupted_tasks(self, *, now: datetime | None = None,
@@ -344,6 +375,20 @@ class MonitorEngine(
 
     async def stop(self):
         self._running = False
+        if callable(self._unreg_db_wake):
+            try:
+                self._unreg_db_wake()
+            except Exception:
+                pass
+            self._unreg_db_wake = None
+        self._wake_event.set()
+        self._publish_wake_event.set()
+        if self._publish_poll_task:
+            pub_poll = self._publish_poll_task
+            pub_poll.cancel()
+            if pub_poll is not asyncio.current_task():
+                await asyncio.gather(pub_poll, return_exceptions=True)
+            self._publish_poll_task = None
         if self._task:
             task = self._task
             task.cancel()
@@ -783,7 +828,9 @@ class MonitorEngine(
             return 0
 
     def _monitor_poll_seconds(self) -> int:
-        """有启用的秒级监控时细化调度，不改变任务周期和账号限速。"""
+        """有启用的秒级监控时细化调度(1s)；有活跃任务/账号时 15s；完全空载时 60s（配合写库事件 <5ms 唤醒）。"""
+        from app.models import CommentRule, FeedCollectionTask, GrowthWatch
+
         with get_session() as session:
             for model in (MonitorTarget, CommentWatch, DanmakuWatch):
                 query = select(model.id).where(
@@ -798,25 +845,35 @@ class MonitorEngine(
                     DanmakuWatch.interval_seconds == 0).limit(1)
                 if session.exec(inherited).first() is not None:
                     return 1
-        return 15
+            for enabled_model in (MonitorTarget, CommentWatch, DanmakuWatch, GrowthWatch, FeedCollectionTask, CommentRule):
+                if session.exec(select(enabled_model.id).where(enabled_model.enabled == True).limit(1)).first() is not None:  # noqa: E712
+                    return 15
+            for pending_model in (CommentTask, AccountActionTask, KeywordCollectionJob, PublishTask):
+                if session.exec(select(pending_model.id).where(pending_model.status == "pending").limit(1)).first() is not None:
+                    return 15
+            if session.exec(select(DouyinAccount.id).limit(1)).first() is not None:
+                return 15
+        return 60
 
     async def _loop(self):
         # 一个采集源或维护步骤报错，不应让同一轮后面的平台和队列一直饿死。
         scans = (self._scan_once, self._scan_comment_watches, self._scan_danmaku_watches,
                  self._scan_growth_watches, self._scan_feed_tasks)
-        maintenance = (
+        base_maintenance = (
             self._retry_failed, self._process_risk_recovery, self._check_accounts,
-            self._check_work_health, self._process_xhs_dm_automation, self._process_publish,
+            self._check_work_health, self._process_xhs_dm_automation,
             self._process_comment_rules, self._process_comment_tasks,
             self._process_action_tasks, self._process_collection_jobs,
         )
         next_maintenance_at = 0.0
         next_recovery_at = time.monotonic() + 60
         while self._running:
+            self._wake_event.clear()
             poll_seconds = 15
             self._last_loop_tick_at = datetime.utcnow()
             self._loop_tick_count += 1
             tick = time.monotonic()
+            woken_early = False
             maintenance_due = tick >= next_maintenance_at
             if tick >= next_recovery_at:
                 next_recovery_at = tick + 60
@@ -836,6 +893,12 @@ class MonitorEngine(
                     await self._collect_idle_browser_sessions(time.time())
                 except Exception:
                     log.exception("清理闲置浏览器失败")
+            pub_poller = getattr(self, "_publish_poll_task", None)
+            maintenance = (
+                base_maintenance
+                if (pub_poller is not None and not pub_poller.done())
+                else (*base_maintenance, self._process_publish)
+            )
             for step in (scans + maintenance if maintenance_due else scans):
                 if not self._running:
                     return
@@ -849,7 +912,13 @@ class MonitorEngine(
                 poll_seconds = self._monitor_poll_seconds()
             except Exception:
                 log.exception("读取轮询间隔失败")
-            await asyncio.sleep(poll_seconds)
+            try:
+                await asyncio.wait_for(self._wake_event.wait(), timeout=poll_seconds)
+                woken_early = True
+            except asyncio.TimeoutError:
+                pass
+            if woken_early and self._running:
+                next_maintenance_at = 0.0
 
     async def poll_xhs_dm_now(self, account_id: int, *, trigger: str = "manual") -> dict:
         with get_session() as session:

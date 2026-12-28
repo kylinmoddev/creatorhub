@@ -39,7 +39,7 @@ def _conv_dict(c: DmConversation) -> dict:
 
 
 @router.get("/api/dm/conversations")
-async def list_dm_conversations(account_id: int, limit: int = 200):
+def list_dm_conversations(account_id: int, limit: int = 200):
     with get_session() as s:
         q = (select(DmConversation).where(DmConversation.account_id == account_id)
              .order_by(DmConversation.last_time.desc()).limit(limit))
@@ -47,7 +47,7 @@ async def list_dm_conversations(account_id: int, limit: int = 200):
 
 
 @router.get("/api/dm/messages")
-async def list_dm_messages(account_id: int, conv_id: str, limit: int = 200):
+def list_dm_messages(account_id: int, conv_id: str, limit: int = 200):
     with get_session() as s:
         q = (select(DmMessage).where(DmMessage.account_id == account_id,
                                      DmMessage.conv_id == conv_id)
@@ -500,7 +500,7 @@ async def dm_stream(request: Request, account_id: int):
 
 
 @router.post("/api/accounts/{account_id}/dm/conversations/{conv_id:path}/mark-read")
-async def mark_dm_read(account_id: int, conv_id: str):
+def mark_dm_read(account_id: int, conv_id: str):
     """标记会话已读:清本地未读计数(红点)。"""
     with get_session() as s:
         conv = s.exec(select(DmConversation).where(
@@ -738,7 +738,7 @@ def _apply_rule_input(rule: DmAutoReplyRule, body: DmAutoReplyRuleIn) -> None:
 
 
 @router.get("/api/dm/auto-reply-rules")
-async def list_dm_auto_reply_rules(account_id: int):
+def list_dm_auto_reply_rules(account_id: int):
     with get_session() as session:
         rows = session.exec(select(DmAutoReplyRule).where(
             DmAutoReplyRule.account_id == account_id
@@ -747,7 +747,7 @@ async def list_dm_auto_reply_rules(account_id: int):
 
 
 @router.post("/api/dm/auto-reply-rules")
-async def create_dm_auto_reply_rule(body: DmAutoReplyRuleIn, request: Request = None):
+def create_dm_auto_reply_rule(body: DmAutoReplyRuleIn, request: Request = None):
     with get_session() as session:
         def create():
             account = session.get(DouyinAccount, body.account_id)
@@ -762,7 +762,7 @@ async def create_dm_auto_reply_rule(body: DmAutoReplyRuleIn, request: Request = 
 
 
 @router.put("/api/dm/auto-reply-rules/{rule_id}")
-async def update_dm_auto_reply_rule(rule_id: int, body: DmAutoReplyRuleIn):
+def update_dm_auto_reply_rule(rule_id: int, body: DmAutoReplyRuleIn):
     with get_session() as session:
         rule = session.get(DmAutoReplyRule, rule_id)
         if not rule:
@@ -775,7 +775,7 @@ async def update_dm_auto_reply_rule(rule_id: int, body: DmAutoReplyRuleIn):
 
 
 @router.delete("/api/dm/auto-reply-rules/{rule_id}")
-async def delete_dm_auto_reply_rule(rule_id: int):
+def delete_dm_auto_reply_rule(rule_id: int):
     with get_session() as session:
         rule = session.get(DmAutoReplyRule, rule_id)
         if not rule:
@@ -801,7 +801,7 @@ async def poll_xhs_dm_automation_now(account_id: int):
 
 
 @router.get("/api/accounts/{account_id}/dm/automation/status")
-async def xhs_dm_automation_status(account_id: int):
+def xhs_dm_automation_status(account_id: int):
     with get_session() as session:
         account = session.get(DouyinAccount, account_id)
         if not account or account.platform != "xhs":

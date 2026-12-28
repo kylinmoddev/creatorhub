@@ -401,7 +401,7 @@ async def uninstall_channels_proxy_cert():
 
 
 @router.get("/api/channels/protocol/proxy/ca.cer")
-async def download_channels_proxy_ca():
+def download_channels_proxy_ca():
     """导出本地自签名 CA 公钥证书文件（仅导出公钥 .cer，绝不导出私钥 .key）。"""
     app_runtime.channels_proxy.configure_data_dir(Path(app_runtime.cfg.db_path).resolve().parent)
     cert_path, _, _ = app_runtime.channels_proxy.ca.ensure_ca()

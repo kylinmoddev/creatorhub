@@ -47,14 +47,26 @@ export function MatrixOverviewCommand({ ctx }) {
   useEffect(() => {
     setLoading(true);
     load();
+    let sseDebounce = null;
+    const pollMs = window.CreatorHubProgress?.isConnected?.() ? 60000 : 10000;
     const timer = setInterval(() => {
       if (!document.hidden && ctx.tab === "overview") load();
-    }, 10000);
+    }, pollMs);
     const onRefresh = () => load();
+    const onDbChanged = () => {
+      if (document.hidden || ctx.tab !== "overview" || sseDebounce) return;
+      sseDebounce = setTimeout(() => {
+        sseDebounce = null;
+        if (!document.hidden && ctx.tab === "overview") load();
+      }, 260);
+    };
     window.addEventListener("creatorhub:matrix:refresh", onRefresh);
     window.addEventListener("creatorhub:accounts-changed", onRefresh);
+    window.addEventListener("creatorhub:sse:db.changed", onDbChanged);
     return () => {
       request.current++;
+      clearTimeout(sseDebounce);
+      window.removeEventListener("creatorhub:sse:db.changed", onDbChanged);
       window.removeEventListener("creatorhub:accounts-changed", onRefresh);
       clearInterval(timer);
       window.removeEventListener("creatorhub:matrix:refresh", onRefresh);

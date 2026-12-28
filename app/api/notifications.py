@@ -129,7 +129,7 @@ def _webhook_subscription_dict(row: WebhookSubscription) -> dict:
 
 
 @router.get("/api/webhooks/meta")
-async def webhook_meta():
+def webhook_meta():
     return {
         "events": list(WEBHOOK_EVENTS),
         "headers": [
@@ -142,7 +142,7 @@ async def webhook_meta():
 
 
 @router.get("/api/webhooks/stats")
-async def webhook_stats():
+def webhook_stats():
     cutoff = datetime.utcnow() - timedelta(hours=24)
     with get_session() as session:
         recent = session.exec(
@@ -199,7 +199,7 @@ async def test_draft_webhook(body: WebhookDraftTestIn):
 
 
 @router.get("/api/webhooks")
-async def list_webhooks():
+def list_webhooks():
     with get_session() as session:
         rows = session.exec(select(WebhookSubscription).order_by(
             WebhookSubscription.created_at.desc())).all()
@@ -207,7 +207,7 @@ async def list_webhooks():
 
 
 @router.post("/api/webhooks")
-async def create_webhook(body: WebhookSubscriptionIn):
+def create_webhook(body: WebhookSubscriptionIn):
     headers = merge_and_validate_headers({}, body.headers)
     with get_session() as session:
         row = WebhookSubscription(
@@ -224,7 +224,7 @@ async def create_webhook(body: WebhookSubscriptionIn):
 
 
 @router.patch("/api/webhooks/{webhook_id}")
-async def update_webhook(webhook_id: int, body: WebhookSubscriptionUpdate):
+def update_webhook(webhook_id: int, body: WebhookSubscriptionUpdate):
     with get_session() as session:
         row = session.get(WebhookSubscription, webhook_id)
         if not row:
@@ -278,7 +278,7 @@ async def test_webhook(webhook_id: int):
 
 
 @router.delete("/api/webhooks/{webhook_id}")
-async def delete_webhook(webhook_id: int):
+def delete_webhook(webhook_id: int):
     with get_session() as session:
         row = session.get(WebhookSubscription, webhook_id)
         if row:
@@ -287,7 +287,7 @@ async def delete_webhook(webhook_id: int):
 
 
 @router.get("/api/webhook-events")
-async def list_webhook_events(status: str = "", event_type: str = "", limit: int = 100):
+def list_webhook_events(status: str = "", event_type: str = "", limit: int = 100):
     with get_session() as session:
         stmt = select(WebhookEvent)
         if status == "skipped":
@@ -325,7 +325,7 @@ async def list_webhook_events(status: str = "", event_type: str = "", limit: int
 
 
 @router.delete("/api/webhook-events")
-async def clear_webhook_events(scope: str = "done"):
+def clear_webhook_events(scope: str = "done"):
     with get_session() as session:
         stmt = select(WebhookEvent)
         if scope != "all":
@@ -417,7 +417,7 @@ def _delivery_log_dict(row: NotificationDeliveryLog) -> dict:
 
 
 @router.get("/api/notifications/meta")
-async def notification_meta():
+def notification_meta():
     return {
         "channel_types": list(CHANNEL_TYPES),
         "events": list(NOTIFICATION_EVENTS),
@@ -453,7 +453,7 @@ async def test_draft_channel(body: ChannelDraftTestIn):
 
 
 @router.get("/api/notifications/history")
-async def list_notification_history(
+def list_notification_history(
     channel_id: int | None = None,
     status: str = "",
     event_type: str = "",
@@ -490,7 +490,7 @@ async def list_notification_history(
 
 
 @router.delete("/api/notifications/history")
-async def clear_notification_history():
+def clear_notification_history():
     with get_session() as s:
         rows = s.exec(select(NotificationDeliveryLog)).all()
         for row in rows:
@@ -542,14 +542,14 @@ async def resend_notification_log(log_id: int):
 
 
 @router.get("/api/notifications")
-async def list_channels():
+def list_channels():
     with get_session() as s:
         rows = s.exec(select(NotificationChannel).order_by(NotificationChannel.id.desc())).all()
         return [_channel_dict(c) for c in rows]
 
 
 @router.post("/api/notifications")
-async def add_channel(body: ChannelIn):
+def add_channel(body: ChannelIn):
     ch_type = (body.type or "").strip().lower()
     if ch_type not in CHANNEL_TYPES:
         raise HTTPException(400, f"渠道类型须为 {CHANNEL_TYPES}")
@@ -571,7 +571,7 @@ async def add_channel(body: ChannelIn):
 
 
 @router.put("/api/notifications/{cid}")
-async def update_channel(cid: int, body: ChannelUpdate):
+def update_channel(cid: int, body: ChannelUpdate):
     with get_session() as s:
         c = s.get(NotificationChannel, cid)
         if not c:
@@ -592,7 +592,7 @@ async def update_channel(cid: int, body: ChannelUpdate):
 
 
 @router.delete("/api/notifications/{cid}")
-async def del_channel(cid: int):
+def del_channel(cid: int):
     with get_session() as s:
         c = s.get(NotificationChannel, cid)
         if c:

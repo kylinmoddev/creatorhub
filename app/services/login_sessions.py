@@ -46,6 +46,12 @@ def _schedule_dead_lease_reap(account_id: int, lease: "_OpenBrowserLease") -> No
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
+        bound = getattr(progress_hub, "_loop", None)
+        if bound is not None and not bound.is_closed():
+            with suppress(RuntimeError):
+                bound.call_soon_threadsafe(
+                    lambda: bound.create_task(_release_open_browser(account_id, lease))
+                )
         return
     if not loop.is_closed():
         loop.create_task(_release_open_browser(account_id, lease))

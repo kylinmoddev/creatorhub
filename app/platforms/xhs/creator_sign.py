@@ -126,6 +126,42 @@ rl.on('line', line => {
                 process.kill()
 
 
+_SIGNER_IDLE_TTL_SECONDS = 300.0
+_REAPER_TIMER: threading.Timer | None = None
+
+
+def _schedule_idle_signer_reap() -> None:
+    global _REAPER_TIMER
+    if _REAPER_TIMER is not None and _REAPER_TIMER.is_alive():
+        return
+    timer = threading.Timer(60.0, _reap_idle_signers)
+    timer.daemon = True
+    _REAPER_TIMER = timer
+    timer.start()
+
+
+def _reap_idle_signers() -> None:
+    global _REAPER_TIMER
+    now = time.monotonic()
+    stale: list[_NodeSigner] = []
+    has_remaining = False
+    with _WORKERS_LOCK:
+        _REAPER_TIMER = None
+        for key, worker in list(_WORKERS.items()):
+            last_used = getattr(worker, "_last_used", now)
+            if worker._process.poll() is not None or (now - last_used) >= _SIGNER_IDLE_TTL_SECONDS:
+                stale.append(_WORKERS.pop(key))
+            else:
+                has_remaining = True
+        if has_remaining:
+            _schedule_idle_signer_reap()
+    for worker in stale:
+        try:
+            worker.close()
+        except Exception:
+            pass
+
+
 def _worker(filename: str) -> _NodeSigner:
     with _WORKERS_LOCK:
         current = _WORKERS.get(filename)
@@ -134,13 +170,20 @@ def _worker(filename: str) -> _NodeSigner:
                 current.close()
             current = _NodeSigner(filename)
             _WORKERS[filename] = current
+        current._last_used = time.monotonic()
+        _schedule_idle_signer_reap()
         return current
 
 
 def close_signers() -> None:
+    global _REAPER_TIMER
     with _WORKERS_LOCK:
+        timer = _REAPER_TIMER
+        _REAPER_TIMER = None
         workers = list(_WORKERS.values())
         _WORKERS.clear()
+    if timer is not None:
+        timer.cancel()
     for worker in workers:
         worker.close()
 

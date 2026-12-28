@@ -55,7 +55,7 @@ def _all_tasks_snapshot() -> list[dict]:
 
 
 @router.get("/api/progress/tasks")
-async def list_progress_tasks():
+def list_progress_tasks():
     """返回当前全部活跃及近期完成的实时任务快照。"""
     return {"tasks": _all_tasks_snapshot()}
 

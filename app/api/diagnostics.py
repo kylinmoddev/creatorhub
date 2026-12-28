@@ -102,7 +102,7 @@ def _parse_file_tail_entries(
 
 
 @router.get("/api/diagnostics/logs")
-async def get_diagnostic_logs(
+def get_diagnostic_logs(
     level: str = Query("warn", description="all | warn | error"),
     source: str = Query("memory", description="memory | error.log | app.log"),
     logger: str = Query("", max_length=60),
@@ -129,7 +129,7 @@ async def get_diagnostic_logs(
 
 
 @router.get("/api/diagnostics/summary")
-async def get_diagnostic_summary():
+def get_diagnostic_summary():
     return build_diagnostic_summary()
 
 
@@ -139,7 +139,7 @@ def get_task_diagnostics():
 
 
 @router.put("/api/diagnostics/log-level")
-async def put_diagnostic_log_level(body: LogLevelIn):
+def put_diagnostic_log_level(body: LogLevelIn):
     try:
         applied = set_runtime_log_level(body.level)
     except ValueError as exc:
@@ -156,12 +156,12 @@ async def put_diagnostic_log_level(body: LogLevelIn):
 
 
 @router.post("/api/diagnostics/clear-logs")
-async def post_clear_logs():
+def post_clear_logs():
     return clear_log_files(app_runtime.cfg)
 
 
 @router.post("/api/diagnostics/open-dir")
-async def post_open_log_dir():
+def post_open_log_dir():
     log_dir = resolve_log_dir(app_runtime.cfg)
     log_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -172,13 +172,13 @@ async def post_open_log_dir():
 
 
 @router.post("/api/diagnostics/report-text")
-async def post_diagnostic_report_text(body: IssueNoteIn):
+def post_diagnostic_report_text(body: IssueNoteIn):
     text = build_clipboard_report(note=body.note)
     return {"ok": True, "text": text}
 
 
 @router.get("/api/diagnostics/export.zip")
-async def export_diagnostic_bundle(note: str = Query("", max_length=2000)):
+def export_diagnostic_bundle(note: str = Query("", max_length=2000)):
     archive = build_diagnostic_zip(note=note)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     filename = f"creatorhub-diagnostics-{stamp}.zip"

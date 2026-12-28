@@ -237,19 +237,56 @@ async def _workbench_lifespan(app: FastAPI):
         except Exception as e:
             log.warning("自动恢复视频号微信代理跳过(不影响启动): %r", e)
 
+        # 存量历史表一次性补齐：记录当前最大 ID 水位，后续热重启若无外部新增旧记录则 O(1) 跳过全表扫描
         try:
-            repaired = watch_records_service._backfill_danmaku_records()
-            if repaired:
-                startup_notes.append(f"补齐弹幕={repaired}")
-        except Exception as e:
-            log.warning("弹幕存量字段补齐失败(不影响启动): %r", e)
+            from sqlalchemy import func
+            from sqlmodel import select
+            from app.models import AppSetting, DanmakuRecord, ShareDownloadJob
 
-        try:
-            restored = share_downloads_service._backfill_share_download_history()
-            if restored:
-                startup_notes.append(f"补录下载历史={restored}")
+            need_dm_backfill = True
+            need_sd_backfill = True
+            with get_session() as session:
+                dm_max_id = int(session.exec(select(func.max(DanmakuRecord.id))).one() or 0)
+                sd_max_id = int(session.exec(select(func.max(ShareDownloadJob.id))).one() or 0)
+                marker_row = session.get(AppSetting, "_startup_backfill_v14")
+                if marker_row and marker_row.value == f"{dm_max_id}:{sd_max_id}":
+                    need_dm_backfill = False
+                    need_sd_backfill = False
+
+            dm_ok = not need_dm_backfill
+            sd_ok = not need_sd_backfill
+            if need_dm_backfill:
+                try:
+                    repaired = watch_records_service._backfill_danmaku_records()
+                    if repaired:
+                        startup_notes.append(f"补齐弹幕={repaired}")
+                    dm_ok = True
+                except Exception as e:
+                    log.warning("弹幕存量字段补齐失败(不影响启动): %r", e)
+
+            if need_sd_backfill:
+                try:
+                    restored = share_downloads_service._backfill_share_download_history()
+                    if restored:
+                        startup_notes.append(f"补录下载历史={restored}")
+                    sd_ok = True
+                except Exception as e:
+                    log.warning("链接下载历史补录失败(不影响启动): %r", e)
+
+            if (need_dm_backfill or need_sd_backfill) and dm_ok and sd_ok:
+                with get_session() as session:
+                    dm_after = int(session.exec(select(func.max(DanmakuRecord.id))).one() or 0)
+                    sd_after = int(session.exec(select(func.max(ShareDownloadJob.id))).one() or 0)
+                    row = session.get(AppSetting, "_startup_backfill_v14")
+                    val = f"{dm_after}:{sd_after}"
+                    if row is None:
+                        session.add(AppSetting(key="_startup_backfill_v14", value=val))
+                    else:
+                        row.value = val
+                        session.add(row)
+                    session.commit()
         except Exception as e:
-            log.warning("链接下载历史补录失败(不影响启动): %r", e)
+            log.warning("启动回填水位检查跳过(不影响启动): %r", e)
 
         try:
             seeded = seed_proxy_pool(app_runtime.cfg)
@@ -324,22 +361,43 @@ async def _workbench_lifespan(app: FastAPI):
             app_runtime.engine.set_dm_event_sink(publisher)
 
         webhook_log = logging.getLogger("creatorhub.webhook")
+        webhook_wake = asyncio.Event()
+        cleanup_wake = asyncio.Event()
+
+        def _on_lifecycle_db_wake(tables: set[str] | None = None) -> None:
+            if not tables or (tables & {"webhookevent", "webhooksubscription"}):
+                webhook_wake.set()
+            if not tables or (tables & {"contentmediacleanup", "publishtask", "remixproject"}):
+                cleanup_wake.set()
+
+        unreg_lifecycle_wake = progress_hub.register_db_wake(_on_lifecycle_db_wake)
 
         async def webhook_delivery_loop():
-            while True:
-                try:
-                    await dispatch_pending(20)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    webhook_log.warning("事件投递循环异常: %r", exc)
-                await asyncio.sleep(15)
+            try:
+                while True:
+                    webhook_wake.clear()
+                    try:
+                        await dispatch_pending(20)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        webhook_log.warning("事件投递循环异常: %r", exc)
+                    try:
+                        await asyncio.wait_for(webhook_wake.wait(), timeout=120.0)
+                    except asyncio.TimeoutError:
+                        pass
+            finally:
+                unreg_lifecycle_wake()
 
         app_runtime._webhook_delivery_task = asyncio.create_task(webhook_delivery_loop())
 
         async def retry_media_cleanup():
             while True:
-                await asyncio.sleep(60)
+                try:
+                    await asyncio.wait_for(cleanup_wake.wait(), timeout=180.0)
+                except asyncio.TimeoutError:
+                    pass
+                cleanup_wake.clear()
                 try:
                     clean_content_media()
                 except Exception:

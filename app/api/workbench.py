@@ -3,12 +3,15 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import time
+from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from sqlalchemy import func
 from sqlmodel import select
 
-from app.db import get_session
+from app import runtime as app_runtime
+from app.db import get_db_change_seq, get_session
 from app.models import (
     AccountActionTask,
     AccountOperationLog,
@@ -33,9 +36,11 @@ from app.services import metadata as metadata_service
 
 router = APIRouter()
 
+_NAV_BADGES_CACHE: dict[str, tuple[tuple[Any, ...], float, dict[str, Any]]] = {}
+
 
 @router.get("/api/overview/summary")
-async def overview_summary(platform: str = "douyin"):
+def overview_summary(platform: str = "douyin"):
     if platform not in {"douyin", "xhs", "rednote", "kuaishou", "shipinhao", "tiktok", "bilibili", "instagram", "twitter", "facebook", "youtube"}:
         raise HTTPException(422, "平台类型无效")
     with get_session() as session:
@@ -52,8 +57,8 @@ async def overview_summary(platform: str = "douyin"):
 
 
 @router.get("/api/nav-badges")
-async def nav_badges(platform: str = "all"):
-    """一次查询返回左侧导航全部角标计数，避免首屏或切平台时需点进对应页面才显示数量。"""
+def nav_badges(platform: str = "all"):
+    """一次查询返回左侧导航全部角标计数；基于 db_change_seq 实现无变更时 O(1) 零查库命中。"""
     from app.api import risk_control as risk_control_api
     from app.api import task_queue as task_queue_api
 
@@ -66,6 +71,15 @@ async def nav_badges(platform: str = "all"):
         pf = ""
     elif pf not in valid_pfs:
         raise HTTPException(422, "平台类型无效")
+
+    cache_key = pf or "all"
+    rc = getattr(app_runtime.cfg, "risk_control", None)
+    rc_sig = (bool(getattr(rc, "enabled", False)), bool(getattr(rc, "cooldown_enabled", True)))
+    sig = (get_db_change_seq(), rc_sig)
+    now_mono = time.monotonic()
+    cached = _NAV_BADGES_CACHE.get(cache_key)
+    if cached and cached[0] == sig and (now_mono - cached[1]) < 15.0:
+        return cached[2]
 
     with get_session() as session:
         def _cnt(model, *conds) -> int:
@@ -99,10 +113,10 @@ async def nav_badges(platform: str = "all"):
             danmaku_cnt = 0
             autocomment_cnt = 0
 
-    q_res = await task_queue_api.task_queue_summary(platform=pf or "all")
-    r_res = await risk_control_api.get_risk_control_summary(platform=pf or None)
+    q_res = task_queue_api.compute_task_queue_summary(platform=pf or "all")
+    r_res = risk_control_api.compute_risk_control_summary(platform=pf or None)
 
-    return {
+    payload = {
         "platform": pf or "all",
         "accounts": accounts_cnt,
         "feed": feed_active or feed_total,
@@ -116,35 +130,39 @@ async def nav_badges(platform: str = "all"):
         "queue": int((q_res.get("summary") or {}).get("active") or 0),
         "risk": int(r_res.get("abnormal") or 0),
     }
+    _NAV_BADGES_CACHE[cache_key] = (sig, now_mono, payload)
+    return payload
 
 
 # ─────────── 本账号管理:计数汇总(账号管理面板徽章,纯查库不触发抓取)───────────
 @router.get("/api/hub/summary")
-async def hub_summary(account_id: int):
+def hub_summary(account_id: int):
     with get_session() as s:
-        def _n(q):
-            return len(s.exec(q).all())
-        works_cnt = _n(select(AccountWork.id)
-                       .where(AccountWork.account_id == account_id))
+        def _n(model, *conds) -> int:
+            return int(s.exec(select(func.count()).select_from(model).where(*conds)).one() or 0)
+        works_cnt = _n(AccountWork, AccountWork.account_id == account_id)
+        follow_counts = {
+            direction: int(cnt or 0)
+            for direction, cnt in s.exec(
+                select(FollowEdge.direction, func.count(FollowEdge.id))
+                .where(FollowEdge.account_id == account_id)
+                .group_by(FollowEdge.direction)
+            ).all()
+        }
         return {
             "works": works_cnt,
-            "following": _n(select(FollowEdge.id)
-                            .where(FollowEdge.account_id == account_id,
-                                   FollowEdge.direction == "following")),
-            "fans": _n(select(FollowEdge.id)
-                       .where(FollowEdge.account_id == account_id,
-                              FollowEdge.direction == "fan")),
-            "dm": _n(select(DmConversation.id)
-                     .where(DmConversation.account_id == account_id)),
+            "following": follow_counts.get("following", 0),
+            "fans": follow_counts.get("fan", 0),
+            "dm": _n(DmConversation, DmConversation.account_id == account_id),
             "stats": works_cnt,
         }
 
 
 # ─────────── 统一运营工作台 / 事件中心 ───────────
 @router.get("/api/account-operations")
-async def list_account_operations(account_id: int | None = None,
-                                  platform: str = "", task_type: str = "",
-                                  limit: int = 200):
+def list_account_operations(account_id: int | None = None,
+                            platform: str = "", task_type: str = "",
+                            limit: int = 200):
     limit = max(1, min(int(limit or 200), 1000))
     with get_session() as session:
         stmt = select(AccountOperationLog)
@@ -167,50 +185,67 @@ async def list_account_operations(account_id: int | None = None,
 
 
 @router.get("/api/accounts/workbench")
-async def accounts_workbench(platform: str = ""):
+def accounts_workbench(platform: str = ""):
+    now_utc = datetime.utcnow()
     with get_session() as session:
         stmt = select(DouyinAccount)
         if platform:
             stmt = stmt.where(DouyinAccount.platform == platform)
         accounts = session.exec(stmt.order_by(DouyinAccount.id)).all()
-        account_ids = [account.id for account in accounts]
+        account_ids = [account.id for account in accounts if account.id is not None]
         rollups = {account_id: {
             "total": 0, "pending": 0, "running": 0,
             "blocked": 0, "failed": 0} for account_id in account_ids}
-        task_specs = (
-            (KeywordCollectionJob, {"pending"}, {"running"}),
-            (PublishTask, {"draft", "pending"}, {"publishing"}),
-            (CommentTask, {"draft", "pending"}, {"doing"}),
-            (AccountActionTask, {"draft", "pending"}, {"doing"}),
-        )
-        for model, pending_states, running_states in task_specs:
-            stmt = select(model).where(
-                model.account_id.in_(account_ids),
-                model.status.in_(list(pending_states | running_states | metadata_service._QUEUE_FAILED)))
-            if hasattr(model, "archived"):
-                stmt = stmt.where(model.archived == False)  # noqa: E712
-            rows = session.exec(stmt).all()
-            for row in rows:
-                value = rollups[row.account_id]
-                value["total"] += 1
-                if row.status in metadata_service._QUEUE_FAILED:
-                    value["failed"] += 1
-                elif (getattr(row, "blocked_reason", "")
-                      or (getattr(row, "next_allowed_at", None)
-                          and row.next_allowed_at > datetime.utcnow())):
-                    value["blocked"] += 1
-                elif row.status in running_states:
-                    value["running"] += 1
-                else:
-                    value["pending"] += 1
+        if account_ids:
+            task_specs = (
+                (KeywordCollectionJob, {"pending"}, {"running"}),
+                (PublishTask, {"draft", "pending"}, {"publishing"}),
+                (CommentTask, {"draft", "pending"}, {"doing"}),
+                (AccountActionTask, {"draft", "pending"}, {"doing"}),
+            )
+            for model, pending_states, running_states in task_specs:
+                stmt = select(model).where(
+                    model.account_id.in_(account_ids),
+                    model.status.in_(list(pending_states | running_states | metadata_service._QUEUE_FAILED)))
+                if hasattr(model, "archived"):
+                    stmt = stmt.where(model.archived == False)  # noqa: E712
+                rows = session.exec(stmt).all()
+                for row in rows:
+                    value = rollups.get(row.account_id)
+                    if value is None:
+                        continue
+                    value["total"] += 1
+                    if row.status in metadata_service._QUEUE_FAILED:
+                        value["failed"] += 1
+                    elif (getattr(row, "blocked_reason", "")
+                          or (getattr(row, "next_allowed_at", None)
+                              and row.next_allowed_at > now_utc)):
+                        value["blocked"] += 1
+                    elif row.status in running_states:
+                        value["running"] += 1
+                    else:
+                        value["pending"] += 1
         latest: dict[int, AccountOperationLog] = {}
-        for row in session.exec(select(AccountOperationLog).order_by(
-                AccountOperationLog.created_at.desc()).limit(2000)).all():
-            latest.setdefault(row.account_id, row)
-        unread = {account.id: int(session.exec(select(func.sum(
-            DmConversation.unread_count)).where(
-                DmConversation.account_id == account.id)).one() or 0)
-                  for account in accounts}
+        if account_ids:
+            for row in session.exec(
+                select(AccountOperationLog)
+                .where(AccountOperationLog.account_id.in_(account_ids))
+                .order_by(AccountOperationLog.created_at.desc())
+                .limit(2000)
+            ).all():
+                latest.setdefault(row.account_id, row)
+        unread = {
+            int(aid): int(total or 0)
+            for aid, total in (
+                session.exec(
+                    select(DmConversation.account_id, func.sum(DmConversation.unread_count))
+                    .where(DmConversation.account_id.in_(account_ids), DmConversation.unread_count > 0)
+                    .group_by(DmConversation.account_id)
+                ).all()
+                if account_ids
+                else []
+            )
+        }
     open_ids = set(login_sessions_service._active_open_browser_account_ids())
     return [{
         "account_id": account.id, "platform": account.platform,
@@ -230,8 +265,8 @@ async def accounts_workbench(platform: str = ""):
 
 
 @router.get("/api/dm/inbox")
-async def aggregate_dm_inbox(platform: str = "", unread_only: bool = False,
-                             limit: int = 200):
+def aggregate_dm_inbox(platform: str = "", unread_only: bool = False,
+                       limit: int = 200):
     with get_session() as session:
         stmt = select(DmConversation)
         if platform:
@@ -261,7 +296,7 @@ async def aggregate_dm_inbox(platform: str = "", unread_only: bool = False,
 
 
 @router.get("/api/browser-grid")
-async def browser_grid():
+def browser_grid():
     open_ids = set(login_sessions_service._active_open_browser_account_ids())
     with get_session() as session:
         accounts = session.exec(select(DouyinAccount).order_by(DouyinAccount.id)).all()

@@ -37,7 +37,7 @@ def _follow_dict(f: FollowEdge) -> dict:
 
 
 @router.get("/api/follows")
-async def list_follows(account_id: int, direction: str = "following",
+def list_follows(account_id: int, direction: str = "following",
                        page: int = 1, page_size: int = 50,
                        query: str = ""):
     if direction not in ("following", "fan"):
@@ -74,7 +74,7 @@ async def list_follows(account_id: int, direction: str = "following",
 
 
 @router.get("/api/follows/{edge_id}")
-async def get_follow(edge_id: int, account_id: int):
+def get_follow(edge_id: int, account_id: int):
     with get_session() as s:
         row = s.get(FollowEdge, edge_id)
         if not row or row.account_id != account_id:
@@ -582,7 +582,7 @@ async def start_follow_sync_job(account_id: int,
 
 
 @router.get("/api/follow-sync-jobs/{job_id}")
-async def get_follow_sync_job(job_id: str):
+def get_follow_sync_job(job_id: str):
     job = app_runtime._follow_sync_jobs.get(job_id)
     if not job:
         raise HTTPException(404, "同步任务不存在")
@@ -590,7 +590,7 @@ async def get_follow_sync_job(job_id: str):
 
 
 @router.get("/api/accounts/{account_id}/follows/sync-job")
-async def get_latest_follow_sync_job(account_id: int,
+def get_latest_follow_sync_job(account_id: int,
                                      direction: str = "following"):
     for job in reversed(list(app_runtime._follow_sync_jobs.values())):
         if (job.get("account_id") == account_id

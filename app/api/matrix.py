@@ -12,7 +12,7 @@ import uuid
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field as PydanticField
-from sqlalchemy import func
+from sqlalchemy import String, case, cast, func, literal, tuple_
 from sqlmodel import select
 
 from app import runtime as app_runtime
@@ -21,7 +21,7 @@ from app.api.publishing import PublishIn, _publish_dict, block_reason, preflight
 from app.browser.backends import ACCOUNT_BROWSER_BACKENDS, LOCAL_BACKEND
 from app.browser.manager import normalize_proxy
 from app.profiles import assign_proxy_from_pool, inspect_account_proxy_risk, resolve_pool_proxy_row
-from app.db import get_session
+from app.db import get_db_change_seq, get_session
 from app.models import (
     AccountActionTask,
     AccountRiskState,
@@ -222,8 +222,11 @@ def _account_health_state(
 
 # ─────────────────── 全局与单平台自适应指挥大盘 ───────────────────
 
+_OVERVIEW_CACHE: dict[str, tuple[tuple[Any, ...], float, dict[str, Any]]] = {}
+
+
 @router.get("/api/matrix/overview")
-async def matrix_overview(platform: str = ""):
+def matrix_overview(platform: str = ""):
     pf_filter = _norm_platform(platform)
     now = datetime.utcnow()
     local_now = datetime.now().astimezone()
@@ -232,6 +235,20 @@ async def matrix_overview(platform: str = ""):
         .astimezone(timezone.utc)
         .replace(tzinfo=None)
     )
+    cache_key = pf_filter or "all"
+    db_seq = get_db_change_seq()
+    cache_sig = (db_seq, today_start_utc.isoformat(), now.date().isoformat())
+    now_mono = time.monotonic()
+    cached = _OVERVIEW_CACHE.get(cache_key)
+    if cached and cached[0] == cache_sig and (now_mono - cached[1]) < 15.0:
+        return cached[2]
+
+    days_count = 7
+    today_date = now.date()
+    day_labels = [(today_date - timedelta(days=days_count - 1 - i)).isoformat() for i in range(days_count)]
+    day_index = {d: i for i, d in enumerate(day_labels)}
+    window_start_utc = datetime.combine(today_date - timedelta(days=days_count - 1), datetime.min.time())
+    recent_cutoff = min(window_start_utc, today_start_utc)
 
     with get_session() as session:
         all_accounts = session.exec(select(DouyinAccount)).all()
@@ -247,7 +264,6 @@ async def matrix_overview(platform: str = ""):
         fans_deltas = _compute_fans_deltas(session, all_ids)
         rollups = _compute_task_rollups(session, all_ids, now)
 
-        # 同平台未配代理计数与同平台共享代理/出口 IP 计数（仅用于风险提醒，不阻断运行）
         direct_by_pf: dict[str, int] = {}
         total_by_pf: dict[str, int] = {}
         same_pf_proxy_counts: dict[tuple[str, str], int] = {}
@@ -264,15 +280,14 @@ async def matrix_overview(platform: str = ""):
             if ex_ip:
                 same_pf_exit_counts[(acc.platform, ex_ip)] = same_pf_exit_counts.get((acc.platform, ex_ip), 0) + 1
 
-        # 未读私信按账号与平台汇总
-        unread_by_acc: dict[int, int] = {}
         unread_by_pf: dict[str, int] = {}
-        for row in session.exec(select(DmConversation).where(DmConversation.unread_count > 0)).all():
-            cnt = int(row.unread_count or 0)
-            unread_by_acc[row.account_id] = unread_by_acc.get(row.account_id, 0) + cnt
-            unread_by_pf[row.platform] = unread_by_pf.get(row.platform, 0) + cnt
+        for pf, total_unread in session.exec(
+            select(DmConversation.platform, func.sum(DmConversation.unread_count))
+            .where(DmConversation.unread_count > 0)
+            .group_by(DmConversation.platform)
+        ).all():
+            unread_by_pf[str(pf)] = int(total_unread or 0)
 
-        # 监控数按平台汇总
         monitors = session.exec(select(MonitorTarget)).all()
         mon_enabled_by_pf: dict[str, int] = {}
         mon_name_map: dict[int, str] = {}
@@ -283,38 +298,36 @@ async def matrix_overview(platform: str = ""):
             if m.enabled:
                 mon_enabled_by_pf[m.platform] = mon_enabled_by_pf.get(m.platform, 0) + 1
 
-        # 近 7 日趋势 + 今日各平台新增计数
-        days_count = 7
-        today_date = now.date()
-        day_labels = [(today_date - timedelta(days=days_count - 1 - i)).isoformat() for i in range(days_count)]
-        day_index = {d: i for i, d in enumerate(day_labels)}
         contents_7d = [0] * days_count
         comments_7d = [0] * days_count
         publishes_7d = [0] * days_count
         today_contents_by_pf: dict[str, int] = {}
         today_comments_by_pf: dict[str, int] = {}
 
-        all_content_meta = session.exec(
-            select(ContentRecord.platform, ContentRecord.created_at, ContentRecord.download_status)
-        ).all()
         contents_total_scope = 0
         downloaded_total_scope = 0
-        for pf, ts, dl_st in all_content_meta:
-            if ts and ts >= today_start_utc:
-                today_contents_by_pf[pf] = today_contents_by_pf.get(pf, 0) + 1
+        for pf, cnt, dl_cnt in session.exec(
+            select(
+                ContentRecord.platform,
+                func.count(ContentRecord.id),
+                func.sum(case((ContentRecord.download_status == "done", 1), else_=0)),
+            ).group_by(ContentRecord.platform)
+        ).all():
             if not pf_filter or pf == pf_filter:
-                contents_total_scope += 1
-                if dl_st == "done":
-                    downloaded_total_scope += 1
-                if ts:
-                    key = ts.date().isoformat() if hasattr(ts, "date") else str(ts)[:10]
-                    idx = day_index.get(key)
-                    if idx is not None:
-                        contents_7d[idx] += 1
+                contents_total_scope += int(cnt or 0)
+                downloaded_total_scope += int(dl_cnt or 0)
 
-        # 同时把关键词批量采集今日新入库计入平台态势与趋势
+        comments_total_scope = 0
+        for pf, cnt in session.exec(
+            select(CommentRecord.platform, func.count(CommentRecord.id))
+            .group_by(CommentRecord.platform)
+        ).all():
+            if not pf_filter or pf == pf_filter:
+                comments_total_scope += int(cnt or 0)
+
         for pf, ts in session.exec(
-            select(KeywordCollectionContent.platform, KeywordCollectionContent.created_at)
+            select(ContentRecord.platform, ContentRecord.created_at)
+            .where(ContentRecord.created_at >= recent_cutoff)
         ).all():
             if ts and ts >= today_start_utc:
                 today_contents_by_pf[pf] = today_contents_by_pf.get(pf, 0) + 1
@@ -324,52 +337,70 @@ async def matrix_overview(platform: str = ""):
                 if idx is not None:
                     contents_7d[idx] += 1
 
-        comments_total_scope = 0
-        for pf, ts in session.exec(select(CommentRecord.platform, CommentRecord.created_at)).all():
-            if ts and ts >= today_start_utc:
-                today_comments_by_pf[pf] = today_comments_by_pf.get(pf, 0) + 1
-            if not pf_filter or pf == pf_filter:
-                comments_total_scope += 1
-                if ts:
-                    key = ts.date().isoformat() if hasattr(ts, "date") else str(ts)[:10]
-                    idx = day_index.get(key)
-                    if idx is not None:
-                        comments_7d[idx] += 1
-
-        for pf, ts, st in session.exec(
-            select(PublishTask.platform, PublishTask.created_at, PublishTask.status)
+        for pf, ts in session.exec(
+            select(KeywordCollectionContent.platform, KeywordCollectionContent.created_at)
+            .where(KeywordCollectionContent.created_at >= recent_cutoff)
         ).all():
-            if (not pf_filter or pf == pf_filter) and ts and st in {"done", "publishing", "pending"}:
+            if ts and ts >= today_start_utc:
+                today_contents_by_pf[pf] = today_contents_by_pf.get(pf, 0) + 1
+            if (not pf_filter or pf == pf_filter) and ts:
                 key = ts.date().isoformat() if hasattr(ts, "date") else str(ts)[:10]
                 idx = day_index.get(key)
                 if idx is not None:
-                    publishes_7d[idx] += 1
+                    contents_7d[idx] += 1
 
-        # 自有作品数与异常作品数
-        own_works_scope = 0
-        abnormal_works_scope = 0
-        for pf, zero_alert, status_alert in session.exec(
-            select(AccountWork.platform, AccountWork.zero_play_alerted, AccountWork.status_alerted)
+        for pf, ts in session.exec(
+            select(CommentRecord.platform, CommentRecord.created_at)
+            .where(CommentRecord.created_at >= recent_cutoff)
         ).all():
-            if not pf_filter or pf == pf_filter:
-                own_works_scope += 1
-                if zero_alert or bool(status_alert):
-                    abnormal_works_scope += 1
+            if ts and ts >= today_start_utc:
+                today_comments_by_pf[pf] = today_comments_by_pf.get(pf, 0) + 1
+            if (not pf_filter or pf == pf_filter) and ts:
+                key = ts.date().isoformat() if hasattr(ts, "date") else str(ts)[:10]
+                idx = day_index.get(key)
+                if idx is not None:
+                    comments_7d[idx] += 1
 
-        # 待人工审核的评论/私信草稿任务
-        pending_reviews = 0
-        for pf in session.exec(
-            select(CommentTask.platform)
-            .where(CommentTask.status == "draft")
-            .where(CommentTask.archived == False)  # noqa: E712
-        ).all():
-            if not pf_filter or pf == pf_filter:
-                pending_reviews += 1
-        for pf in session.exec(select(AccountActionTask.platform).where(AccountActionTask.status == "draft")).all():
-            if not pf_filter or pf == pf_filter:
-                pending_reviews += 1
+        pub_7d_stmt = select(func.substr(PublishTask.created_at, 1, 10), func.count(PublishTask.id)).where(
+            PublishTask.created_at >= window_start_utc,
+            PublishTask.status.in_(("done", "publishing", "pending")),
+        )
+        if pf_filter:
+            pub_7d_stmt = pub_7d_stmt.where(PublishTask.platform == pf_filter)
+        for day_key, cnt in session.exec(pub_7d_stmt.group_by(func.substr(PublishTask.created_at, 1, 10))).all():
+            idx = day_index.get(str(day_key or "")[:10])
+            if idx is not None:
+                publishes_7d[idx] += int(cnt or 0)
 
-        # 构建 11 平台态势条 (供顶部导航栏徽章 & 全局总览平台卡片墙共用)
+        aw_stmt = select(
+            func.count(AccountWork.id),
+            func.sum(
+                case(
+                    (
+                        (AccountWork.zero_play_alerted == True)  # noqa: E712
+                        | (func.coalesce(AccountWork.status_alerted, "") != ""),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+        )
+        if pf_filter:
+            aw_stmt = aw_stmt.where(AccountWork.platform == pf_filter)
+        aw_row = session.exec(aw_stmt).first()
+        own_works_scope = int((aw_row[0] if aw_row else 0) or 0)
+        abnormal_works_scope = int((aw_row[1] if aw_row else 0) or 0)
+
+        ct_stmt = select(func.count(CommentTask.id)).where(
+            CommentTask.status == "draft",
+            CommentTask.archived == False,  # noqa: E712
+        )
+        at_stmt = select(func.count(AccountActionTask.id)).where(AccountActionTask.status == "draft")
+        if pf_filter:
+            ct_stmt = ct_stmt.where(CommentTask.platform == pf_filter)
+            at_stmt = at_stmt.where(AccountActionTask.platform == pf_filter)
+        pending_reviews = int(session.exec(ct_stmt).one() or 0) + int(session.exec(at_stmt).one() or 0)
+
         strip_map: dict[str, dict[str, Any]] = {
             pf: {
                 "platform": pf,
@@ -468,24 +499,22 @@ async def matrix_overview(platform: str = ""):
             "today_comments": sum(e["today_comments"] for e in scoped_entries),
         }
 
-        # 最新/高赞捕获内容卡片流预览 (合并监控作品与关键词采集作品)
         c_stmt = select(ContentRecord)
         if pf_filter:
             c_stmt = c_stmt.where(ContentRecord.platform == pf_filter)
         recent_mon_items = session.exec(
-            c_stmt.order_by(ContentRecord.created_at.desc()).limit(24)
+            c_stmt.order_by(ContentRecord.created_at.desc()).limit(12)
         ).all()
 
         k_stmt = select(KeywordCollectionContent)
         if pf_filter:
             k_stmt = k_stmt.where(KeywordCollectionContent.platform == pf_filter)
         recent_col_items = session.exec(
-            k_stmt.order_by(KeywordCollectionContent.created_at.desc()).limit(24)
+            k_stmt.order_by(KeywordCollectionContent.created_at.desc()).limit(12)
         ).all()
 
         preview_pool: list[dict[str, Any]] = []
         for rec in recent_mon_items:
-            has_cover = bool(thumb_cache.find_work_local_cover(rec.local_path, rec.aweme_id) or rec.cover_url)
             preview_pool.append({
                 "uid": f"monitor:{rec.id}",
                 "source_kind": "monitor",
@@ -493,7 +522,10 @@ async def matrix_overview(platform: str = ""):
                 "platform": rec.platform,
                 "aweme_id": rec.aweme_id,
                 "desc": rec.desc or "（无作品描述）",
-                "cover_url": f"/api/contents/{rec.id}/cover" if has_cover else "",
+                "cover_url": "",
+                "_local_path": rec.local_path,
+                "_raw_cover": rec.cover_url,
+                "_job_id": 0,
                 "media_type": rec.media_type or "video",
                 "like_count": int(rec.like_count or 0),
                 "comment_count": int(rec.comment_count or 0),
@@ -506,7 +538,6 @@ async def matrix_overview(platform: str = ""):
                 "_sort_ts": rec.created_at.timestamp() if rec.created_at else 0,
             })
         for rec in recent_col_items:
-            has_cover = bool(thumb_cache.find_work_local_cover(rec.local_path, rec.aweme_id) or rec.cover_url)
             preview_pool.append({
                 "uid": f"collection:{rec.id}",
                 "source_kind": "collection",
@@ -514,7 +545,10 @@ async def matrix_overview(platform: str = ""):
                 "platform": rec.platform,
                 "aweme_id": rec.aweme_id,
                 "desc": rec.desc or "（无作品描述）",
-                "cover_url": f"/api/collections/{rec.job_id}/contents/{rec.id}/cover" if has_cover else "",
+                "cover_url": "",
+                "_local_path": rec.local_path,
+                "_raw_cover": rec.cover_url,
+                "_job_id": rec.job_id,
                 "media_type": rec.media_type or "video",
                 "like_count": int(rec.like_count or 0),
                 "comment_count": int(rec.comment_count or 0),
@@ -527,9 +561,19 @@ async def matrix_overview(platform: str = ""):
                 "_sort_ts": rec.created_at.timestamp() if rec.created_at else 0,
             })
         preview_pool.sort(key=lambda item: (item["_sort_ts"], item["like_count"]), reverse=True)
-        hot_contents = [{k: v for k, v in item.items() if k != "_sort_ts"} for item in preview_pool[:12]]
+        hot_contents: list[dict[str, Any]] = []
+        for item in preview_pool[:12]:
+            has_cover = bool(
+                item["_raw_cover"] or thumb_cache.find_work_local_cover(item["_local_path"], item["aweme_id"])
+            )
+            if has_cover:
+                item["cover_url"] = (
+                    f"/api/contents/{item['id']}/cover"
+                    if item["source_kind"] == "monitor"
+                    else f"/api/collections/{item['_job_id']}/contents/{item['id']}/cover"
+                )
+            hot_contents.append({k: v for k, v in item.items() if not k.startswith("_")})
 
-        # 发布排期与近期发布动态
         p_stmt = select(PublishTask).where(PublishTask.archived == False)  # noqa: E712
         if pf_filter:
             p_stmt = p_stmt.where(PublishTask.platform == pf_filter)
@@ -567,7 +611,7 @@ async def matrix_overview(platform: str = ""):
             if len(schedule_items) >= 12:
                 break
 
-        return {
+        payload = {
             "scope": pf_filter or "all",
             "platform_strip": platform_strip,
             "alerts": alerts,
@@ -581,12 +625,14 @@ async def matrix_overview(platform: str = ""):
             "hot_contents": hot_contents,
             "schedule_items": schedule_items,
         }
+        _OVERVIEW_CACHE[cache_key] = (cache_sig, now_mono, payload)
+        return payload
 
 
 # ─────────────────── 账号矩阵中心（全平台查询、分组管理与批量运维） ───────────────────
 
 @router.get("/api/matrix/accounts")
-async def list_matrix_accounts(platform: str = ""):
+def list_matrix_accounts(platform: str = ""):
     pf_filter = _norm_platform(platform)
     now = datetime.utcnow()
     open_ids = set(login_sessions_service._active_open_browser_account_ids())
@@ -831,7 +877,7 @@ class MatrixGroupSaveIn(BaseModel):
 
 
 @router.post("/api/matrix/groups")
-async def save_matrix_group(body: MatrixGroupSaveIn):
+def save_matrix_group(body: MatrixGroupSaveIn):
     name = str(body.name or "").strip()[:40]
     if not name:
         raise HTTPException(400, "请输入矩阵分组名称")
@@ -882,7 +928,7 @@ async def save_matrix_group(body: MatrixGroupSaveIn):
 
 
 @router.delete("/api/matrix/groups/{group_name}")
-async def delete_matrix_group(group_name: str, unassign_accounts: bool = True):
+def delete_matrix_group(group_name: str, unassign_accounts: bool = True):
     clean = str(group_name or "").strip()
     if not clean:
         raise HTTPException(400, "分组名无效")
@@ -1313,7 +1359,7 @@ async def start_matrix_batch_job(body: MatrixBatchJobIn):
 
 
 @router.get("/api/matrix/batch-jobs/{job_id}")
-async def get_matrix_batch_job(job_id: str):
+def get_matrix_batch_job(job_id: str):
     job = app_runtime._matrix_batch_jobs.get(job_id)
     if not job:
         raise HTTPException(404, "批量任务不存在")
@@ -1335,7 +1381,7 @@ async def cancel_matrix_batch_job(job_id: str):
 # ─────────────────── 自有矩阵跨号数据对比与作品大盘 ───────────────────
 
 @router.get("/api/matrix/hub-analytics")
-async def matrix_hub_analytics(
+def matrix_hub_analytics(
     platform: str = "",
     group_name: str = "",
     role: str = "",
@@ -1537,7 +1583,7 @@ def _resolve_record_local_files(source_kind: str, rec: Any) -> list[Path]:
 
 
 @router.get("/api/matrix/media-hub")
-async def list_media_hub(
+def list_media_hub(
     platform: str = "",
     source_kind: str = "all",
     media_type: str = "",
@@ -1554,36 +1600,118 @@ async def list_media_hub(
     if src not in {"all", "monitor", "collection", "own", "share", "local"}:
         src = "all"
     m_type = str(media_type or "").strip().lower()
-    query_text = str(q or "").strip().lower()
+    query_text = str(q or "").strip().casefold()
     min_likes = max(0, int(min_likes or 0))
     page = max(1, int(page or 1))
     page_size = max(1, min(120, int(page_size or 24)))
 
     unified: list[dict[str, Any]] = []
     source_counts = {"monitor": 0, "collection": 0, "own": 0, "share": 0, "local": 0}
+    omitted: dict[str, int] = {}
+    common_order = {
+        "monitor": (ContentRecord, ContentRecord.created_at, ContentRecord.like_count),
+        "collection": (KeywordCollectionContent, KeywordCollectionContent.created_at, KeywordCollectionContent.like_count),
+        "own": (AccountWork, func.coalesce(AccountWork.fetched_at, AccountWork.created_at), AccountWork.like_count),
+        "share": (ShareDownloadRecord, ShareDownloadRecord.created_at, None),
+    }
 
     with get_session() as session:
-        # 一次性加载最新文案状态索引，供卡片徽章、失败原因悬浮提示和「仅已提文案」快筛使用
-        tr_map: dict[tuple[str, int], dict[str, Any]] = {}
-        for tr_id, tr_sk, tr_sid, tr_st, tr_pr, tr_err, tr_src in session.exec(
-            select(
-                ContentTranscript.id,
-                ContentTranscript.source_kind,
-                ContentTranscript.source_id,
-                ContentTranscript.status,
-                ContentTranscript.analysis_preset,
-                ContentTranscript.error,
-                ContentTranscript.extract_source,
-            ).order_by(ContentTranscript.id.asc())
-        ).all():
-            tr_map[(str(tr_sk), int(tr_sid or 0))] = {
-                "transcript_id": int(tr_id or 0),
-                "transcript_status": str(tr_st or ""),
-                "transcript_preset": str(tr_pr or ""),
-                "transcript_error": str(tr_err or "")[:240],
-                "transcript_source": str(tr_src or ""),
-            }
-        mon_map = {}
+        def row_count(statement) -> int:
+            count_stmt = statement.with_only_columns(func.count(), maintain_column_froms=True)
+            return int(session.scalar(count_stmt) or 0)
+
+        def selected_rows(kind: str, statement):
+            source_counts[kind] = row_count(statement)
+            if src not in {"all", kind}:
+                return ()
+            if kind in common_order:
+                model, captured, likes = common_order[kind]
+                if (kind == "own" and local_only) or (kind == "share" and min_likes > 0):
+                    return ()
+                if query_text:
+                    if kind == "monitor":
+                        m = MonitorTarget
+                        statement = statement.outerjoin(m, m.id == model.target_id)
+                        base = case(
+                            (m.target_kind == "keyword", literal("#") + m.keyword),
+                            else_=func.coalesce(func.nullif(m.nickname, ""), func.substr(m.sec_uid, 1, 12), ""),
+                        )
+                        label = case(
+                            (m.id.is_(None), literal("监控 #") + cast(model.target_id, String)),
+                            (m.alias != "", m.alias + " · " + base),
+                            else_=base,
+                        )
+                        fields = (model.desc, model.aweme_id, label, func.coalesce(m.group_name, ""))
+                    elif kind == "own":
+                        acc = DouyinAccount
+                        statement = statement.outerjoin(acc, acc.id == model.account_id)
+                        label = func.coalesce(
+                            func.nullif(func.gallery_strip(acc.alias), ""),
+                            func.nullif(func.gallery_strip(acc.nickname), ""),
+                            literal("账号 #") + cast(model.account_id, String),
+                        )
+                        fields = (model.desc, model.item_id, label)
+                    elif kind == "collection":
+                        kw_label = case(
+                            (func.coalesce(model.keyword, "") != "", literal("采集 · #") + model.keyword),
+                            else_=literal("采集任务 #") + cast(model.job_id, String),
+                        )
+                        fields = (model.desc, model.aweme_id, func.coalesce(func.nullif(model.author_name, ""), kw_label), model.keyword)
+                    else:
+                        fields = (model.title, model.author, model.item_id)
+                    statement = statement.where(func.gallery_matches(query_text, *fields))
+                if local_only:
+                    if kind == "share":
+                        statement = statement.where(ShareDownloadRecord.status == "done")
+                    else:
+                        statement = statement.where(model.download_status == "done", model.local_path != "")
+                if m_type in {"video", "images"}:
+                    if kind == "share":
+                        is_image = func.coalesce(ShareDownloadRecord.media_type, "").in_(("images", "image", "gallery"))
+                        statement = statement.where(is_image if m_type == "images" else ~is_image)
+                    else:
+                        statement = statement.where(model.media_type == m_type)
+                if transcript_only:
+                    latest_status = (
+                        select(ContentTranscript.status)
+                        .where(ContentTranscript.source_kind == kind, ContentTranscript.source_id == model.id)
+                        .order_by(ContentTranscript.id.desc())
+                        .limit(1)
+                        .scalar_subquery()
+                    )
+                    statement = statement.where(latest_status == "done")
+                visible_likes = func.coalesce(likes, 0) if likes is not None else literal(0)
+                if likes is not None:
+                    statement = statement.where(visible_likes >= min_likes)
+                if sort == "likes_desc":
+                    order = [visible_likes.desc(), captured.desc()]
+                elif sort == "comments_desc":
+                    comments = literal(0) if kind == "share" else func.coalesce(model.comment_count, 0)
+                    order = [comments.desc(), visible_likes.desc()]
+                elif sort == "publish_desc":
+                    if kind == "share":
+                        order = [captured.desc()]
+                    else:
+                        order = [func.coalesce(model.create_time, 0).desc(), captured.desc()]
+                else:
+                    order = [captured.desc(), visible_likes.desc()]
+                order.append(model.id.asc())
+                visible = row_count(statement)
+                if visible <= 0:
+                    return ()
+                if src == kind:
+                    eff_pages = max(1, (visible + page_size - 1) // page_size)
+                    eff_page = min(page, eff_pages)
+                    offset = (eff_page - 1) * page_size
+                    omitted[kind] = visible - min(visible, offset + page_size) + offset
+                    statement = statement.order_by(*order).offset(offset).limit(page_size)
+                else:
+                    limit = min(page * page_size, visible)
+                    omitted[kind] = max(0, visible - limit)
+                    statement = statement.order_by(*order).limit(limit)
+            return session.exec(statement.execution_options(yield_per=256))
+
+        mon_map: dict[int, dict[str, str]] = {}
         for m in session.exec(select(MonitorTarget)).all():
             if m.id is not None:
                 base = f"#{m.keyword}" if m.target_kind == "keyword" else (m.nickname or (m.sec_uid or "")[:12])
@@ -1597,20 +1725,9 @@ async def list_media_hub(
         m_stmt = select(ContentRecord)
         if pf_filter:
             m_stmt = m_stmt.where(ContentRecord.platform == pf_filter)
-        for r in session.exec(m_stmt).all():
-            source_counts["monitor"] += 1
-            if src not in {"all", "monitor"}:
-                continue
+        for r in selected_rows("monitor", m_stmt):
             local_ready = bool(r.download_status == "done" and r.local_path)
-            if local_only and not local_ready:
-                continue
-            if m_type in {"video", "images"} and r.media_type != m_type:
-                continue
-            if int(r.like_count or 0) < min_likes:
-                continue
             src_info = mon_map.get(r.target_id, {"label": f"监控 #{r.target_id}", "group_name": ""})
-            if query_text and query_text not in f"{r.desc} {r.aweme_id} {src_info['label']} {src_info['group_name']}".lower():
-                continue
             unified.append({
                 "uid": f"monitor:{r.id}",
                 "source_kind": "monitor",
@@ -1622,11 +1739,9 @@ async def list_media_hub(
                 "group_name": src_info["group_name"],
                 "source_label": "主页作品监控",
                 "media_type": r.media_type or "video",
-                "cover_url": (
-                    f"/api/contents/{r.id}/cover"
-                    if (thumb_cache.find_work_local_cover(r.local_path, r.aweme_id) or r.cover_url)
-                    else ""
-                ),
+                "cover_url": "",
+                "_raw_cover": r.cover_url or "",
+                "_job_id": 0,
                 "duration": int(r.duration or 0),
                 "like_count": int(r.like_count or 0),
                 "comment_count": int(r.comment_count or 0),
@@ -1643,20 +1758,9 @@ async def list_media_hub(
         k_stmt = select(KeywordCollectionContent)
         if pf_filter:
             k_stmt = k_stmt.where(KeywordCollectionContent.platform == pf_filter)
-        for r in session.exec(k_stmt).all():
-            source_counts["collection"] += 1
-            if src not in {"all", "collection"}:
-                continue
+        for r in selected_rows("collection", k_stmt):
             local_ready = bool(r.download_status == "done" and r.local_path)
-            if local_only and not local_ready:
-                continue
-            if m_type in {"video", "images"} and r.media_type != m_type:
-                continue
-            if int(r.like_count or 0) < min_likes:
-                continue
             kw_label = f"采集 · #{r.keyword}" if r.keyword else f"采集任务 #{r.job_id}"
-            if query_text and query_text not in f"{r.desc} {r.aweme_id} {r.author_name} {r.keyword}".lower():
-                continue
             unified.append({
                 "uid": f"collection:{r.id}",
                 "source_kind": "collection",
@@ -1668,11 +1772,9 @@ async def list_media_hub(
                 "group_name": r.keyword or "",
                 "source_label": kw_label,
                 "media_type": r.media_type or "video",
-                "cover_url": (
-                    f"/api/collections/{r.job_id}/contents/{r.id}/cover"
-                    if (thumb_cache.find_work_local_cover(r.local_path, r.aweme_id) or r.cover_url)
-                    else ""
-                ),
+                "cover_url": "",
+                "_raw_cover": r.cover_url or "",
+                "_job_id": int(r.job_id or 0),
                 "duration": 0,
                 "like_count": int(r.like_count or 0),
                 "comment_count": int(r.comment_count or 0),
@@ -1689,20 +1791,9 @@ async def list_media_hub(
         o_stmt = select(AccountWork)
         if pf_filter:
             o_stmt = o_stmt.where(AccountWork.platform == pf_filter)
-        for r in session.exec(o_stmt).all():
-            source_counts["own"] += 1
-            if src not in {"all", "own"}:
-                continue
-            if local_only:
-                continue
-            if m_type in {"video", "images"} and r.media_type != m_type:
-                continue
-            if int(r.like_count or 0) < min_likes:
-                continue
+        for r in selected_rows("own", o_stmt):
             acc = acc_map.get(r.account_id)
             acc_label = _account_display_name(acc, r.account_id)
-            if query_text and query_text not in f"{r.desc} {r.item_id} {acc_label}".lower():
-                continue
             unified.append({
                 "uid": f"own:{r.id}",
                 "source_kind": "own",
@@ -1735,20 +1826,12 @@ async def list_media_hub(
                 "twitter": ("twitter", "x"),
             }.get(pf_filter, (pf_filter,))
             s_stmt = s_stmt.where(ShareDownloadRecord.platform.in_(share_pf_aliases))
-        for r in session.exec(s_stmt).all():
-            source_counts["share"] += 1
-            if src not in {"all", "share"}:
-                continue
+        share_rec_map: dict[int, ShareDownloadRecord] = {}
+        for r in selected_rows("share", s_stmt):
+            if r.id is not None:
+                share_rec_map[int(r.id)] = r
             local_ready = r.status == "done"
-            if local_only and not local_ready:
-                continue
             norm_mtype = "images" if r.media_type in {"images", "image", "gallery"} else "video"
-            if m_type in {"video", "images"} and norm_mtype != m_type:
-                continue
-            if min_likes > 0:
-                continue
-            if query_text and query_text not in f"{r.title} {r.author} {r.item_id}".lower():
-                continue
             norm_share_pf = {"wechat": "shipinhao", "channels": "shipinhao", "x": "twitter"}.get(r.platform, r.platform)
             unified.append({
                 "uid": f"share:{r.id}",
@@ -1761,11 +1844,8 @@ async def list_media_hub(
                 "group_name": "",
                 "source_label": "链接下载",
                 "media_type": norm_mtype,
-                "cover_url": (
-                    f"/api/share-download/history/{r.id}/cover"
-                    if (share_downloads_service._find_share_local_cover(r) or r.cover_url)
-                    else ""
-                ),
+                "cover_url": "",
+                "_raw_cover": r.cover_url or "",
                 "duration": 0,
                 "like_count": 0,
                 "comment_count": 0,
@@ -1782,82 +1862,153 @@ async def list_media_hub(
         l_stmt = select(ContentTranscript).where(ContentTranscript.source_kind == "local")
         if pf_filter:
             l_stmt = l_stmt.where(ContentTranscript.platform == pf_filter)
-        for r in session.exec(l_stmt).all():
-            source_counts["local"] += 1
-            if src not in {"all", "local"}:
-                continue
-            local_files = _resolve_record_local_files("local", r)
-            local_ready = len(local_files) > 0
-            if local_only and not local_ready:
-                continue
-            norm_mtype = "images" if r.media_type == "images" else "video"
-            if m_type in {"video", "images"} and norm_mtype != m_type:
-                continue
-            if min_likes > 0:
-                continue
-            if query_text and query_text not in f"{r.title} {r.polished_text} {r.raw_transcript} {r.item_key}".lower():
-                continue
-            first_img_cover = (
-                f"/api/matrix/media-hub/local-file?source_kind=local&id={r.id}&index=0"
-                if (local_files and r.media_type == "images")
-                else ""
-            )
-            unified.append({
-                "uid": f"local:{r.id}",
-                "source_kind": "local",
-                "id": r.id,
-                "platform": r.platform if r.platform in ALL_PLATFORMS else "douyin",
-                "aweme_id": r.item_key or "",
-                "desc": r.title or "（本地上传媒体）",
-                "author_name": r.author_name or "本地上传",
-                "group_name": "",
-                "source_label": "本地上传提取",
-                "media_type": norm_mtype,
-                "cover_url": first_img_cover,
-                "duration": int(round(float(r.duration_seconds or 0))),
-                "like_count": 0,
-                "comment_count": 0,
-                "play_count": 0,
-                "download_status": "done" if local_ready else "skipped",
-                "local_ready": local_ready,
-                "local_path": r.local_media_path or "",
-                "create_time": int(r.created_at.timestamp()) if r.created_at else 0,
-                "captured_at": utc_iso(r.created_at),
-                "_captured_ts": r.created_at.timestamp() if r.created_at else 0,
-            })
+        source_counts["local"] = row_count(l_stmt)
+        if src in {"all", "local"} and min_likes == 0:
+            if m_type == "images":
+                l_stmt = l_stmt.where(ContentTranscript.media_type == "images")
+            elif m_type == "video":
+                l_stmt = l_stmt.where(ContentTranscript.media_type != "images")
+            if query_text:
+                l_stmt = l_stmt.where(
+                    func.gallery_matches(
+                        query_text,
+                        ContentTranscript.title,
+                        ContentTranscript.polished_text,
+                        ContentTranscript.raw_transcript,
+                        ContentTranscript.item_key,
+                    )
+                )
+            for r in session.exec(l_stmt).all():
+                if transcript_only:
+                    latest_local_st = session.exec(
+                        select(ContentTranscript.status)
+                        .where(
+                            ContentTranscript.source_kind == "local",
+                            ContentTranscript.source_id == r.id,
+                        )
+                        .order_by(ContentTranscript.id.desc())
+                        .limit(1)
+                    ).first() or r.status
+                    if latest_local_st != "done":
+                        continue
+                local_files = _resolve_record_local_files("local", r)
+                local_ready = len(local_files) > 0
+                if local_only and not local_ready:
+                    continue
+                norm_mtype = "images" if r.media_type == "images" else "video"
+                first_img_cover = (
+                    f"/api/matrix/media-hub/local-file?source_kind=local&id={r.id}&index=0"
+                    if (local_files and r.media_type == "images")
+                    else ""
+                )
+                unified.append({
+                    "uid": f"local:{r.id}",
+                    "source_kind": "local",
+                    "id": r.id,
+                    "platform": r.platform if r.platform in ALL_PLATFORMS else "douyin",
+                    "aweme_id": r.item_key or "",
+                    "desc": r.title or "（本地上传媒体）",
+                    "author_name": r.author_name or "本地上传",
+                    "group_name": "",
+                    "source_label": "本地上传提取",
+                    "media_type": norm_mtype,
+                    "cover_url": first_img_cover,
+                    "duration": int(round(float(r.duration_seconds or 0))),
+                    "like_count": 0,
+                    "comment_count": 0,
+                    "play_count": 0,
+                    "download_status": "done" if local_ready else "skipped",
+                    "local_ready": local_ready,
+                    "local_path": r.local_media_path or "",
+                    "create_time": int(r.created_at.timestamp()) if r.created_at else 0,
+                    "captured_at": utc_iso(r.created_at),
+                    "_captured_ts": r.created_at.timestamp() if r.created_at else 0,
+                })
 
-    # 附加文案提取状态标记并支持「仅已提文案」筛选
-    filtered_unified: list[dict[str, Any]] = []
-    for row in unified:
-        tr_info = tr_map.get((row["source_kind"], int(row["id"] or 0)))
-        if row["source_kind"] == "local" and not tr_info:
-            tr_info = tr_map.get(("local", int(row["id"] or 0)))
-        row["transcript_id"] = tr_info["transcript_id"] if tr_info else None
-        row["transcript_status"] = tr_info["transcript_status"] if tr_info else ""
-        row["transcript_preset"] = tr_info["transcript_preset"] if tr_info else ""
-        row["transcript_error"] = tr_info["transcript_error"] if tr_info else ""
-        row["transcript_source"] = tr_info["transcript_source"] if tr_info else ""
-        if transcript_only and row["transcript_status"] != "done":
-            continue
-        filtered_unified.append(row)
-    unified = filtered_unified
+        if sort == "likes_desc":
+            unified.sort(key=lambda x: (x["like_count"], x["_captured_ts"]), reverse=True)
+        elif sort == "comments_desc":
+            unified.sort(key=lambda x: (x["comment_count"], x["like_count"]), reverse=True)
+        elif sort == "publish_desc":
+            unified.sort(key=lambda x: (x["create_time"], x["_captured_ts"]), reverse=True)
+        else:
+            unified.sort(key=lambda x: (x["_captured_ts"], x["like_count"]), reverse=True)
 
-    if sort == "likes_desc":
-        unified.sort(key=lambda x: (x["like_count"], x["_captured_ts"]), reverse=True)
-    elif sort == "comments_desc":
-        unified.sort(key=lambda x: (x["comment_count"], x["like_count"]), reverse=True)
-    elif sort == "publish_desc":
-        unified.sort(key=lambda x: (x["create_time"], x["_captured_ts"]), reverse=True)
-    else:
-        unified.sort(key=lambda x: (x["_captured_ts"], x["like_count"]), reverse=True)
+        total = len(unified) + sum(omitted.values())
+        pages = max(1, (total + page_size - 1) // page_size)
+        page = min(page, pages)
+        if src in common_order:
+            page_rows = unified[:page_size]
+        else:
+            page_rows = unified[(page - 1) * page_size : page * page_size]
 
-    total = len(unified)
-    pages = max(1, (total + page_size - 1) // page_size)
-    page = min(page, pages)
-    items = [
-        {k: v for k, v in row.items() if k != "_captured_ts"}
-        for row in unified[(page - 1) * page_size : page * page_size]
-    ]
+        tr_map: dict[tuple[str, int], dict[str, Any]] = {}
+        if page_rows:
+            references = [(row["source_kind"], int(row["id"] or 0)) for row in page_rows]
+            for tr_id, tr_sk, tr_sid, tr_st, tr_pr, tr_err, tr_src in session.exec(
+                select(
+                    ContentTranscript.id,
+                    ContentTranscript.source_kind,
+                    ContentTranscript.source_id,
+                    ContentTranscript.status,
+                    ContentTranscript.analysis_preset,
+                    ContentTranscript.error,
+                    ContentTranscript.extract_source,
+                )
+                .where(tuple_(ContentTranscript.source_kind, ContentTranscript.source_id).in_(references))
+                .order_by(ContentTranscript.id.asc())
+            ).all():
+                tr_map[(str(tr_sk), int(tr_sid or 0))] = {
+                    "transcript_id": int(tr_id or 0),
+                    "transcript_status": str(tr_st or ""),
+                    "transcript_preset": str(tr_pr or ""),
+                    "transcript_error": str(tr_err or "")[:240],
+                    "transcript_source": str(tr_src or ""),
+                }
+            local_missing = [
+                int(row["id"])
+                for row in page_rows
+                if row["source_kind"] == "local" and ("local", int(row["id"])) not in tr_map
+            ]
+            if local_missing:
+                for tr_id, tr_st, tr_pr, tr_err, tr_src in session.exec(
+                    select(
+                        ContentTranscript.id,
+                        ContentTranscript.status,
+                        ContentTranscript.analysis_preset,
+                        ContentTranscript.error,
+                        ContentTranscript.extract_source,
+                    ).where(ContentTranscript.id.in_(local_missing))
+                ).all():
+                    tr_map[("local", int(tr_id))] = {
+                        "transcript_id": int(tr_id or 0),
+                        "transcript_status": str(tr_st or ""),
+                        "transcript_preset": str(tr_pr or ""),
+                        "transcript_error": str(tr_err or "")[:240],
+                        "transcript_source": str(tr_src or ""),
+                    }
+
+        items: list[dict[str, Any]] = []
+        for row in page_rows:
+            sk = row["source_kind"]
+            rid = int(row["id"] or 0)
+            tr_info = tr_map.get((sk, rid))
+            row["transcript_id"] = tr_info["transcript_id"] if tr_info else None
+            row["transcript_status"] = tr_info["transcript_status"] if tr_info else ""
+            row["transcript_preset"] = tr_info["transcript_preset"] if tr_info else ""
+            row["transcript_error"] = tr_info["transcript_error"] if tr_info else ""
+            row["transcript_source"] = tr_info["transcript_source"] if tr_info else ""
+            if sk == "monitor":
+                if row.get("_raw_cover") or thumb_cache.find_work_local_cover(row["local_path"], row["aweme_id"]):
+                    row["cover_url"] = f"/api/contents/{rid}/cover"
+            elif sk == "collection":
+                if row.get("_raw_cover") or thumb_cache.find_work_local_cover(row["local_path"], row["aweme_id"]):
+                    row["cover_url"] = f"/api/collections/{row['_job_id']}/contents/{rid}/cover"
+            elif sk == "share":
+                s_rec = share_rec_map.get(rid)
+                if row.get("_raw_cover") or (s_rec and share_downloads_service._find_share_local_cover(s_rec)):
+                    row["cover_url"] = f"/api/share-download/history/{rid}/cover"
+            items.append({k: v for k, v in row.items() if not k.startswith("_")})
 
     return {
         "items": items,
@@ -1873,7 +2024,7 @@ async def list_media_hub(
 
 
 @router.get("/api/matrix/media-hub/detail")
-async def media_hub_detail(source_kind: str, id: int):
+def media_hub_detail(source_kind: str, id: int):
     kind = str(source_kind or "").strip().lower()
     with get_session() as session:
         if kind == "monitor":
@@ -2084,7 +2235,7 @@ async def media_hub_detail(source_kind: str, id: int):
 
 
 @router.api_route("/api/matrix/media-hub/local-file", methods=["GET", "HEAD"])
-async def serve_media_hub_local_file(source_kind: str, id: int, index: int = 0):
+def serve_media_hub_local_file(source_kind: str, id: int, index: int = 0):
     kind = str(source_kind or "").strip().lower()
     with get_session() as session:
         rec = (
@@ -2252,7 +2403,7 @@ def _delete_share_record_files(rec: ShareDownloadRecord) -> int:
 
 
 @router.post("/api/matrix/media-hub/delete")
-async def delete_media_hub_items(body: MediaHubDeleteIn):
+def delete_media_hub_items(body: MediaHubDeleteIn):
     """统一删除汇总预览库中的单条或批量素材（支持同步清理对应本地媒体、封面与文案文件）。"""
     from app.api.transcripts import cleanup_transcript_local_files
     from app.transcript.pipeline import ACTIVE_TRANSCRIPT_STATUSES, cancel_transcript
@@ -2442,7 +2593,7 @@ def preflight_matrix(body: MatrixBatchPublishIn):
 
 
 @router.post("/api/matrix/publish-batch")
-async def create_matrix_batch_publish(body: MatrixBatchPublishIn, request: Request = None):
+def create_matrix_batch_publish(body: MatrixBatchPublishIn, request: Request = None):
     # Commit the whole batch and its replay receipt in the same transaction.
     with get_session() as session:
         result, _ = submit_once(

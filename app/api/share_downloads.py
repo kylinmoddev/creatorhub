@@ -474,7 +474,7 @@ class ShareDownloadIn(BaseModel):
 
 
 @router.post("/api/share-download/links")
-async def parse_share_links(body: ShareLinksIn):
+def parse_share_links(body: ShareLinksIn):
     """只做本地文本清洗和链接提取，不访问分享站点。"""
     text = share_downloads_service._share_input(body.share_text)
     limit = max(1, min(int(body.limit or 10), 20))
@@ -1186,7 +1186,7 @@ async def create_share_download_job(body: ShareDownloadIn):
 
 
 @router.get("/api/share-download/jobs")
-async def list_share_download_jobs():
+def list_share_download_jobs():
     jobs = [
         {k: v for k, v in job.items() if not k.startswith("_")}
         for job in reversed(list(app_runtime._share_download_jobs.values()))
@@ -1195,7 +1195,7 @@ async def list_share_download_jobs():
 
 
 @router.get("/api/share-download/jobs/{job_id}")
-async def get_share_download_job(job_id: str):
+def get_share_download_job(job_id: str):
     job = app_runtime._share_download_jobs.get(job_id)
     if not job:
         raise HTTPException(404, "下载任务不存在")
@@ -1217,7 +1217,7 @@ async def cancel_share_download_job(job_id: str):
 
 
 @router.get("/api/share-download/history")
-async def get_share_download_history(limit: int = 100, platform: str = ""):
+def get_share_download_history(limit: int = 100, platform: str = ""):
     limit = max(1, min(int(limit or 100), 500))
     with get_session() as s:
         query = select(ShareDownloadRecord)
@@ -1239,7 +1239,7 @@ class ShareHistoryBatchDeleteIn(BaseModel):
 
 
 @router.post("/api/share-download/history/batch-delete")
-async def delete_share_download_history_batch(body: ShareHistoryBatchDeleteIn):
+def delete_share_download_history_batch(body: ShareHistoryBatchDeleteIn):
     """批量删除链接下载历史记录，不清理本地媒体文件。"""
     ids = {int(value) for value in (body.ids or []) if int(value) > 0}
     if len(ids) > 200:
@@ -1314,7 +1314,7 @@ async def share_download_history_cover(record_id: int):
 
 
 @router.api_route("/api/share-download/history/{record_id}/media/{media_index}", methods=["GET", "HEAD"])
-async def share_download_history_media(record_id: int, media_index: int):
+def share_download_history_media(record_id: int, media_index: int):
     """返回链接下载历史中的本地媒体，供作品预览复用。"""
     with get_session() as s:
         record = s.get(ShareDownloadRecord, record_id)
@@ -1332,7 +1332,7 @@ async def share_download_history_media(record_id: int, media_index: int):
 
 
 @router.get("/api/share-download/history/{record_id}/preview")
-async def share_download_history_preview(record_id: int):
+def share_download_history_preview(record_id: int):
     """返回链接下载历史的本地媒体地址，供前端复用作品预览弹窗。"""
     with get_session() as s:
         record = s.get(ShareDownloadRecord, record_id)
@@ -1388,7 +1388,7 @@ async def reveal_share_download_history(record_id: int, request: Request):
 
 
 @router.delete("/api/share-download/history/{record_id}")
-async def delete_share_download_history(record_id: int):
+def delete_share_download_history(record_id: int):
     """只删除历史行，不删除磁盘里的媒体文件。"""
     with get_session() as s:
         record = s.get(ShareDownloadRecord, record_id)

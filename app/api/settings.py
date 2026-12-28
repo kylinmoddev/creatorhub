@@ -82,17 +82,17 @@ def _settings_dict(download_dir_info: dict[str, Any] | None = None) -> dict:
 
 
 @router.get("/api/settings")
-async def get_settings():
+def get_settings():
     return _settings_dict()
 
 
 @router.get("/api/settings/engine")
-async def get_engine_settings():
+def get_engine_settings():
     return export_engine_settings(app_runtime.cfg)
 
 
 @router.get("/api/settings/transport-matrix")
-async def get_transport_matrix():
+def get_transport_matrix():
     """Expose actual route support plus account-level isolation diagnostics."""
     with get_session() as session:
         accounts = session.exec(
@@ -180,7 +180,7 @@ async def put_engine_settings(body: Any = Body(...)):
 
 
 @router.put("/api/settings")
-async def put_settings(body: SettingsIn):
+def put_settings(body: SettingsIn):
     saved_dl_info: dict[str, Any] | None = None
     if body.download_dir is not None:
         try:
@@ -405,7 +405,7 @@ class AiMigrateIn(BaseModel):
 
 
 @router.post("/api/settings/ai-migrate-to-channel")
-async def ai_migrate_to_channel(body: AiMigrateIn):
+def ai_migrate_to_channel(body: AiMigrateIn):
     """将当前独立自定义 AI 文案接口一键转存为 AI 助手共享渠道，并切换为渠道复用模式。"""
     try:
         result = migrate_custom_to_shared_channel(body.display_name)

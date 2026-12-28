@@ -395,13 +395,26 @@ export function AccountMatrixCenter({ ctx }) {
         load();
       }, 650);
     };
+    const ACCOUNT_RELEVANT_TABLES = new Set([
+      "douyinaccount", "proxypool", "appsetting", "dmconversation",
+      "accountriskstate", "publishtask", "keywordcollectionjob",
+      "commenttask", "accountactiontask", "monitortarget", "accountstatsnapshot",
+    ]);
+    const onDbChanged = e => {
+      if (document.hidden || ctx.tab !== "accounts" || editingMeta || groupModal || ytChannelModal || contextMenuRef.current) return;
+      const tables = e?.detail?.tables;
+      if (Array.isArray(tables) && tables.length > 0 && !tables.some(tb => ACCOUNT_RELEVANT_TABLES.has(tb))) return;
+      onAccountRowUpdated();
+    };
     syncBatchFromHub();
     window.addEventListener("creatorhub:progress:update", onProgressUpdate);
     window.addEventListener("creatorhub:sse:matrix.account_updated", onAccountRowUpdated);
+    window.addEventListener("creatorhub:sse:db.changed", onDbChanged);
 
+    const pollMs = window.CreatorHubProgress?.isConnected?.() ? 60000 : 9000;
     const timer = setInterval(() => {
       if (!document.hidden && ctx.tab === "accounts" && !editingMeta && !groupModal && !ytChannelModal && !contextMenuRef.current) load();
-    }, 9000);
+    }, pollMs);
     return () => {
       clearInterval(timer);
       clearTimeout(sseRefreshTimerRef.current);
@@ -411,6 +424,7 @@ export function AccountMatrixCenter({ ctx }) {
       window.removeEventListener("creatorhub:account-filter", onPreset);
       window.removeEventListener("creatorhub:progress:update", onProgressUpdate);
       window.removeEventListener("creatorhub:sse:matrix.account_updated", onAccountRowUpdated);
+      window.removeEventListener("creatorhub:sse:db.changed", onDbChanged);
     };
   }, [load, ctx.tab, editingMeta, groupModal, ytChannelModal]);
 

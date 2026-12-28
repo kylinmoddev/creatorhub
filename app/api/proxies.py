@@ -498,7 +498,7 @@ def _pool_dict(p: ProxyPool, used: int = 0, bound_accounts: list[dict] | None = 
 
 
 @router.get("/api/proxies")
-async def list_proxies():
+def list_proxies():
     from app.browser.manager import normalize_proxy
     with get_session() as s:
         rows = s.exec(select(ProxyPool).order_by(ProxyPool.id)).all()
@@ -524,7 +524,7 @@ async def list_proxies():
 
 
 @router.post("/api/proxies")
-async def add_proxy(body: PoolProxyIn):
+def add_proxy(body: PoolProxyIn):
     url = _proxy_input_url(body.url, body)
     with get_session() as s:
         if s.exec(select(ProxyPool).where(ProxyPool.url == url)).first():
@@ -547,7 +547,7 @@ class ProxyImportIn(ProxyInputOptions):
 
 
 @router.post("/api/proxies/import")
-async def import_proxies(body: ProxyImportIn):
+def import_proxies(body: ProxyImportIn):
     """批量粘贴多行导入代理池。每行一个,支持 # 注释/空行,自动校验+去重。"""
     added = skipped = invalid = 0
     invalid_lines = []
@@ -647,7 +647,7 @@ async def update_proxy(pid: int, body: PoolProxyUpdate):
 
 
 @router.delete("/api/proxies/{pid}")
-async def del_proxy(pid: int):
+def del_proxy(pid: int):
     from app.browser.manager import normalize_proxy
     warning = ""
     bound_count = 0
@@ -707,7 +707,7 @@ async def test_proxy_entry(pid: int):
 
 
 @router.get("/api/proxies/options")
-async def proxy_options():
+def proxy_options():
     """供账号/登录「选代理」下拉用:返回全部代理(启用优先,含停用并标记及同平台占用统计)。"""
     from app.browser.manager import normalize_proxy
     with get_session() as s:

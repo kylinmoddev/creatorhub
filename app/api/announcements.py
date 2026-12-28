@@ -34,7 +34,7 @@ async def post_refresh_announcements(force: bool = False):
 
 
 @router.post("/api/announcements/read")
-async def post_mark_announcements_read(body: AnnouncementReadIn):
+def post_mark_announcements_read(body: AnnouncementReadIn):
     """持久化用户的公告已读状态（跨重启与端口切换不重复弹窗）。"""
     mark_announcements_read(
         seq=body.seq,

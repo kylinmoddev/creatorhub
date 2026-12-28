@@ -127,7 +127,7 @@ async def youtube_media_thumb_proxy(url: str):
 
 
 @router.get("/api/contents")
-async def all_contents(limit: int = 100, platform: str | None = None,
+def all_contents(limit: int = 100, platform: str | None = None,
                        target_id: int | None = None, group_name: str = "",
                        tag: str = "", q: str = "", media_type: str = "",
                        download_status: str = "", min_like_count: int = 0,
@@ -242,7 +242,7 @@ async def content_cover(cid: int):
 
 
 @router.get("/api/contents/{cid}/media")
-async def content_media(cid: int):
+def content_media(cid: int):
     """返回一条作品/笔记的媒体直链列表（本地已下载媒体优先）,供前端预览与转发缩略图使用。"""
     with get_session() as s:
         rec = s.get(ContentRecord, cid)
@@ -285,7 +285,7 @@ async def content_media(cid: int):
 
 
 @router.api_route("/api/contents/{cid}/local-media", methods=["GET", "HEAD"])
-async def content_local_media(cid: int):
+def content_local_media(cid: int):
     """Stream downloaded media from the recorded path, including HTTP Range support."""
     with get_session() as s:
         rec = s.get(ContentRecord, cid)
@@ -304,7 +304,7 @@ async def content_local_media(cid: int):
 
 
 @router.api_route("/api/contents/{cid}/local-media/{media_index}", methods=["GET", "HEAD"])
-async def content_local_media_indexed(cid: int, media_index: int):
+def content_local_media_indexed(cid: int, media_index: int):
     """按序号返回监控作品已下载的本地图集或视频文件。"""
     with get_session() as s:
         rec = s.get(ContentRecord, cid)

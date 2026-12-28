@@ -20,7 +20,7 @@ router = APIRouter()
 
 
 @router.get("/api/stats/series")
-async def stats_series(platform: str | None = None, days: int = 7):
+def stats_series(platform: str | None = None, days: int = 7):
     """近 N 天每天采集到的新作品 / 新评论计数(按入库时间 created_at 分桶),供总览图表用。"""
     from datetime import timedelta
     days = max(1, min(days, 31))

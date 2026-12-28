@@ -181,8 +181,7 @@ def _item_capabilities(
     return False, False, False
 
 
-@router.get("/api/task-queue/summary")
-async def task_queue_summary(platform: str | None = None):
+def compute_task_queue_summary(platform: str | None = None) -> dict[str, Any]:
     """轻量 SQL 聚合接口：供侧边栏角标与概览卡片读取，避免全表加载到内存。"""
     platform = str(platform or "").strip().lower()
     if platform == "all":
@@ -243,8 +242,17 @@ async def task_queue_summary(platform: str | None = None):
     }
 
 
+@router.get("/api/task-queue/summary")
+def task_queue_summary_endpoint(platform: str | None = None):
+    return compute_task_queue_summary(platform)
+
+
+async def task_queue_summary(platform: str | None = None):
+    return compute_task_queue_summary(platform)
+
+
 @router.get("/api/task-queue")
-async def list_task_queue(platform: str | None = None, queue_type: str = "",
+def list_task_queue(platform: str | None = None, queue_type: str = "",
                           state: str = "active", q: str = "", page: int = 1,
                           page_size: int = 20):
     """Return persistent jobs from every worker queue in one normalized view."""
@@ -595,7 +603,7 @@ class TaskResolutionIn(BaseModel):
 
 
 @router.post("/api/task-queue/{queue_type}/{task_id}/resolve")
-async def resolve_task_result(queue_type: str, task_id: int,
+def resolve_task_result(queue_type: str, task_id: int,
                               body: TaskResolutionIn, request: Request):
     """Record a human platform-result check; never execute or retry a write."""
     actor = metadata_service._require_risk_admin(request)
@@ -1199,7 +1207,7 @@ def _collect_clear_buckets(session, *, platform: str, queue_type: str) -> dict[s
 
 
 @router.get("/api/task-queue/clear-stats")
-async def task_queue_clear_stats(platform: str | None = None, queue_type: str = ""):
+def task_queue_clear_stats(platform: str | None = None, queue_type: str = ""):
     """返回任务队列「一键清理」弹窗所需的各清理范围实时计数。"""
     pf = str(platform or "").strip().lower()
     if pf == "all":

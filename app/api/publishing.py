@@ -325,7 +325,7 @@ def _publish_dict(t: PublishTask) -> dict:
 
 
 @router.get("/api/publish/{tid}/cover")
-async def get_publish_cover(tid: int):
+def get_publish_cover(tid: int):
     """返回指定发布任务的自定义封面本地图片（仅限数据库记录路径）。"""
     with get_session() as s:
         t = s.get(PublishTask, tid)
@@ -351,7 +351,7 @@ async def get_publish_cover(tid: int):
 
 
 @router.get("/api/publish")
-async def list_publish(platform: str | None = None):
+def list_publish(platform: str | None = None):
     with get_session() as s:
         q = select(PublishTask).where(PublishTask.archived == False)  # noqa: E712
         if platform:
@@ -643,7 +643,7 @@ def _prepare_saved_publish(session, task: PublishTask, edit: PublishUpdate | Non
 
 
 @router.put("/api/publish/{tid}")
-async def update_publish(tid: int, body: PublishUpdate):
+def update_publish(tid: int, body: PublishUpdate):
     with get_session() as s:
         t = s.get(PublishTask, tid)
         if not t or t.archived:
@@ -681,7 +681,7 @@ async def update_publish(tid: int, body: PublishUpdate):
 
 
 @router.post("/api/publish/{tid}/enqueue")
-async def enqueue_publish_draft(tid: int):
+def enqueue_publish_draft(tid: int):
     """将本地草稿（或失败/取消任务）一键转为 pending 加入自动发布/推送队列。"""
     with get_session() as s:
         t = s.get(PublishTask, tid)
@@ -826,7 +826,7 @@ class PublishClearIn(BaseModel):
 
 
 @router.delete("/api/publish/{tid}")
-async def del_publish(tid: int):
+def del_publish(tid: int):
     outcome = "missing"
     with get_session() as s:
         t = s.get(PublishTask, tid)
@@ -841,7 +841,7 @@ async def del_publish(tid: int):
 
 
 @router.post("/api/publish/batch-delete")
-async def batch_del_publish(body: PublishBatchDeleteIn):
+def batch_del_publish(body: PublishBatchDeleteIn):
     """批量清理选中的发布任务，自动跳过执行中与结果待确认任务。"""
     ids = list(dict.fromkeys(int(i) for i in (body.ids or []) if int(i) > 0))
     if not ids:
@@ -878,7 +878,7 @@ async def batch_del_publish(body: PublishBatchDeleteIn):
 
 
 @router.post("/api/publish/clear")
-async def clear_publish_tasks(body: PublishClearIn):
+def clear_publish_tasks(body: PublishClearIn):
     """按平台与状态范围一键清理发布记录；自动跳过 publishing / uncertain。"""
     platform = str(body.platform or "").strip().lower()
     if platform == "all":

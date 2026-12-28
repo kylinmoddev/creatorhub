@@ -37,7 +37,7 @@ class GroupSnapshotIn(BaseModel):
 
 
 @router.post("/api/group-snapshots")
-async def create_group_snapshot(body: GroupSnapshotIn):
+def create_group_snapshot(body: GroupSnapshotIn):
     platform = body.platform.strip().lower()
     group_id = body.group_id.strip()
     if platform not in {"douyin", "xhs", "kuaishou"} or not group_id:
@@ -63,7 +63,7 @@ async def create_group_snapshot(body: GroupSnapshotIn):
 
 
 @router.get("/api/groups")
-async def list_groups(account_id: int | None = None, platform: str = ""):
+def list_groups(account_id: int | None = None, platform: str = ""):
     with get_session() as session:
         stmt = select(GroupConversation)
         if account_id is not None:
@@ -78,7 +78,7 @@ async def list_groups(account_id: int | None = None, platform: str = ""):
 
 
 @router.get("/api/groups/{group_id}/members")
-async def list_group_members(group_id: str, account_id: int,
+def list_group_members(group_id: str, account_id: int,
                              active_only: bool = True):
     with get_session() as session:
         stmt = select(GroupMember).where(
@@ -95,7 +95,7 @@ async def list_group_members(group_id: str, account_id: int,
 
 
 @router.get("/api/groups/{group_id}/events")
-async def list_group_member_events(group_id: str, account_id: int, limit: int = 200):
+def list_group_member_events(group_id: str, account_id: int, limit: int = 200):
     with get_session() as session:
         rows = session.exec(select(GroupMemberEvent).where(
             GroupMemberEvent.group_id == group_id,
@@ -130,7 +130,7 @@ class LiveLeadUpdate(BaseModel):
 
 
 @router.post("/api/live-leads")
-async def create_live_lead(body: LiveLeadIn):
+def create_live_lead(body: LiveLeadIn):
     if not body.room_id.strip() or not body.user_id.strip():
         raise HTTPException(422, "直播间 ID 和用户 ID 必填")
     with get_session() as session:
@@ -154,7 +154,7 @@ async def create_live_lead(body: LiveLeadIn):
 
 
 @router.get("/api/live-leads")
-async def list_live_leads(platform: str = "", account_id: int | None = None,
+def list_live_leads(platform: str = "", account_id: int | None = None,
                           status: str = "", limit: int = 200):
     with get_session() as session:
         stmt = select(LiveLead)
@@ -176,7 +176,7 @@ async def list_live_leads(platform: str = "", account_id: int | None = None,
 
 
 @router.patch("/api/live-leads/{lead_id}")
-async def update_live_lead(lead_id: int, body: LiveLeadUpdate):
+def update_live_lead(lead_id: int, body: LiveLeadUpdate):
     with get_session() as session:
         row = session.get(LiveLead, lead_id)
         if not row:

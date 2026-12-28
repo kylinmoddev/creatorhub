@@ -319,7 +319,7 @@ async def _resolve_rule_target(
 
 
 @router.get("/api/comment-rules/effective-policy")
-async def get_comment_effective_policy(
+def get_comment_effective_policy(
     platform: str = "douyin",
     rule_daily_cap: int = 0,
     rule_min_gap: int = 0,
@@ -348,7 +348,7 @@ async def get_comment_effective_policy(
 
 
 @router.get("/api/comment-rules")
-async def list_comment_rules(platform: str | None = None):
+def list_comment_rules(platform: str | None = None):
     with get_session() as s:
         q = select(CommentRule)
         if platform:
@@ -600,7 +600,7 @@ async def update_comment_rule(rid: int, body: CommentRuleUpdate):
 
 
 @router.delete("/api/comment-rules/{rid}")
-async def del_comment_rule(rid: int, with_tasks: bool = True):
+def del_comment_rule(rid: int, with_tasks: bool = True):
     with get_session() as s:
         r = s.get(CommentRule, rid)
         if not r:
@@ -624,7 +624,7 @@ class DuplicateRuleIn(BaseModel):
 
 
 @router.post("/api/comment-rules/{rid}/duplicate")
-async def duplicate_comment_rule(rid: int, body: DuplicateRuleIn | None = None):
+def duplicate_comment_rule(rid: int, body: DuplicateRuleIn | None = None):
     """一键复制规则（可绑定到同平台其他账号，默认关闭以便确认后启用）。"""
     body = body or DuplicateRuleIn()
     with get_session() as s:
@@ -872,7 +872,7 @@ def _clean_comment_task_row(s, t: CommentTask, *, keep_dedupe: bool = True) -> s
 
 
 @router.get("/api/comment-tasks/stats")
-async def comment_task_stats(platform: str | None = None, rule_id: int | None = None):
+def comment_task_stats(platform: str | None = None, rule_id: int | None = None):
     """统计未归档评论任务在各状态下的精确数量，供一键清理与列表总数展示。"""
     counts = {st: 0 for st in ("draft", "pending", "doing", "uncertain", "done", "failed", "canceled")}
     with get_session() as s:
@@ -904,7 +904,7 @@ async def comment_task_stats(platform: str | None = None, rule_id: int | None = 
 
 
 @router.get("/api/comment-tasks")
-async def list_comment_tasks(platform: str | None = None, rule_id: int | None = None,
+def list_comment_tasks(platform: str | None = None, rule_id: int | None = None,
                              status: str | None = None, limit: int = 200):
     limit = max(1, min(int(limit or 200), 1000))
     with get_session() as s:
@@ -1115,7 +1115,7 @@ class TaskContentIn(BaseModel):
 
 
 @router.put("/api/comment-tasks/{tid}")
-async def edit_comment_task(tid: int, body: TaskContentIn):
+def edit_comment_task(tid: int, body: TaskContentIn):
     """编辑草稿/待发任务的文案(草稿审核时人工微调用)。"""
     content = (body.content or "").strip()
     if not content:
@@ -1147,7 +1147,7 @@ def _approve_one(s, t) -> bool:
 
 
 @router.post("/api/comment-tasks/{tid}/approve")
-async def approve_comment_task(tid: int):
+def approve_comment_task(tid: int):
     """通过单条草稿:draft -> pending,引擎随后按节流自动发出。"""
     with get_session() as s:
         t = s.get(CommentTask, tid)
@@ -1169,7 +1169,7 @@ class CommentBatchApproveIn(BaseModel):
 
 
 @router.post("/api/comment-tasks/batch-approve")
-async def batch_approve_comment_tasks(body: CommentBatchApproveIn):
+def batch_approve_comment_tasks(body: CommentBatchApproveIn):
     """Only approve an explicit, scope-checked selection, atomically."""
     if body.platform not in {"douyin", "xhs", "kuaishou", "shipinhao", "tiktok", "bilibili", "instagram", "twitter", "facebook", "youtube"}:
         raise HTTPException(422, "平台类型无效")
@@ -1195,7 +1195,7 @@ async def batch_approve_comment_tasks(body: CommentBatchApproveIn):
 
 
 @router.post("/api/comment-tasks/batch-cancel")
-async def batch_cancel_comment_tasks(body: IdsIn2):
+def batch_cancel_comment_tasks(body: IdsIn2):
     """批量弃用/取消选中的草稿、排队中或失败任务。"""
     ids = list(dict.fromkeys(body.ids or []))
     if not ids:
@@ -1217,7 +1217,7 @@ async def batch_cancel_comment_tasks(body: IdsIn2):
 
 
 @router.delete("/api/comment-tasks/{tid}")
-async def del_comment_task(tid: int, keep_dedupe: bool = True):
+def del_comment_task(tid: int, keep_dedupe: bool = True):
     outcome = "missing"
     with get_session() as s:
         t = s.get(CommentTask, tid)
@@ -1230,7 +1230,7 @@ async def del_comment_task(tid: int, keep_dedupe: bool = True):
 
 
 @router.post("/api/comment-tasks/batch-delete")
-async def batch_del_comment_tasks(body: CommentTaskBatchDeleteIn):
+def batch_del_comment_tasks(body: CommentTaskBatchDeleteIn):
     """批量清理选中的评论任务，自动跳过正在执行或结果待确认的任务。"""
     ids = list(dict.fromkeys(int(i) for i in (body.ids or []) if int(i) > 0))
     if not ids:
@@ -1259,7 +1259,7 @@ async def batch_del_comment_tasks(body: CommentTaskBatchDeleteIn):
 
 
 @router.post("/api/comment-tasks/clear")
-async def clear_comment_tasks(body: CommentTaskClearIn):
+def clear_comment_tasks(body: CommentTaskClearIn):
     """按平台与状态范围一键清理评论任务；自动跳过 doing / uncertain。"""
     platform = str(body.platform or "").strip().lower()
     if platform not in _VALID_COMMENT_PLATFORMS:

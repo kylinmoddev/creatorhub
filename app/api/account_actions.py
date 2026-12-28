@@ -51,7 +51,7 @@ async def _exec_action(task_id: int) -> tuple[bool, str]:
 
 
 @router.get("/api/account-actions")
-async def list_account_actions(account_id: int | None = None, limit: int = 100):
+def list_account_actions(account_id: int | None = None, limit: int = 100):
     with get_session() as s:
         q = select(AccountActionTask)
         if account_id:
@@ -112,7 +112,7 @@ async def run_account_action(task_id: int):
 
 
 @router.put("/api/account-actions/{task_id}")
-async def edit_account_action(task_id: int, body: metadata_service.DmActionEditIn):
+def edit_account_action(task_id: int, body: metadata_service.DmActionEditIn):
     content = " ".join(str(body.content or "").strip().split())[:500]
     if not content:
         raise HTTPException(400, "私信内容为空")
@@ -128,7 +128,7 @@ async def edit_account_action(task_id: int, body: metadata_service.DmActionEditI
 
 
 @router.post("/api/account-actions/{task_id}/approve")
-async def approve_account_action(task_id: int):
+def approve_account_action(task_id: int):
     with get_session() as session:
         task = session.get(AccountActionTask, task_id)
         if not task:

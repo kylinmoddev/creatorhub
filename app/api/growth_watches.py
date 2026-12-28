@@ -728,7 +728,7 @@ def _alert_log_dict(row: WorkGrowthAlertLog, watch_titles: dict[int, str] | None
 
 
 @router.get("/api/growth-watches/capabilities")
-async def get_growth_capabilities():
+def get_growth_capabilities():
     return {
         "platforms": [
             {"key": pf, "label": PLATFORM_LABELS.get(pf, pf)}
@@ -789,7 +789,7 @@ async def parse_growth_link(body: ParseLinkIn):
 
 
 @router.get("/api/growth-watches")
-async def list_growth_watches(
+def list_growth_watches(
     platform: str | None = None,
     enabled: str | None = None,
     q: str = "",
@@ -896,7 +896,7 @@ async def list_growth_watches(
 
 
 @router.get("/api/growth-watches/alerts")
-async def list_growth_alerts(
+def list_growth_alerts(
     platform: str | None = None,
     watch_id: int | None = None,
     page: int = 1,
@@ -983,7 +983,7 @@ def export_growth_overview_xlsx(platform: str | None = None):
 
 
 @router.get("/api/growth-watches/health-summary")
-async def get_growth_health_summary(platform: str | None = None):
+def get_growth_health_summary(platform: str | None = None):
     """自有账号「作品健康（0播/异常）与增长监控」统一收口视图。"""
     pf = (platform or "").strip().lower()
     if pf in {"all", ""}:
@@ -1348,7 +1348,7 @@ async def create_growth_watch(body: GrowthWatchCreate):
 
 
 @router.get("/api/growth-watches/{watch_id}")
-async def get_growth_watch_detail(watch_id: int, include_inactive: bool = True):
+def get_growth_watch_detail(watch_id: int, include_inactive: bool = True):
     with get_session() as s:
         w = s.get(WorkGrowthWatch, watch_id)
         if not w:
@@ -1393,7 +1393,7 @@ async def get_growth_watch_detail(watch_id: int, include_inactive: bool = True):
 
 
 @router.patch("/api/growth-watches/{watch_id}")
-async def update_growth_watch(watch_id: int, body: GrowthWatchUpdate):
+def update_growth_watch(watch_id: int, body: GrowthWatchUpdate):
     _validate_bounds(
         interval_seconds=body.interval_seconds,
         recent_works=body.recent_works,
@@ -1657,7 +1657,7 @@ def _enqueue_growth_watch_scan_bg(
 
 
 @router.delete("/api/growth-watches/{watch_id}")
-async def delete_growth_watch(watch_id: int):
+def delete_growth_watch(watch_id: int):
     with get_session() as s:
         w = s.get(WorkGrowthWatch, watch_id)
         if not w:
@@ -1698,7 +1698,7 @@ async def trigger_growth_watch_scan(watch_id: int, async_mode: bool = False):
 
 
 @router.get("/api/growth-watches/{watch_id}/items/{item_id}/trend")
-async def get_work_growth_trend(
+def get_work_growth_trend(
     watch_id: int,
     item_id: str,
     days: int = 30,
@@ -1792,7 +1792,7 @@ async def get_work_growth_trend(
 
 
 @router.get("/api/growth-watches/{watch_id}/compare")
-async def compare_work_growth_trends(
+def compare_work_growth_trends(
     watch_id: int,
     item_ids: str = "",
     days: int = 30,

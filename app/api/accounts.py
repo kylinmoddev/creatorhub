@@ -80,7 +80,7 @@ class AccountMetaUpdateIn(BaseModel):
 
 
 @router.put("/api/accounts/{account_id}/meta")
-async def update_account_meta(account_id: int, body: AccountMetaUpdateIn):
+def update_account_meta(account_id: int, body: AccountMetaUpdateIn):
     """更新单个账号的矩阵分组、备注别名、标签、角色定位与置顶状态。"""
     with get_session() as s:
         acc = s.get(DouyinAccount, account_id)
@@ -117,7 +117,7 @@ async def update_account_meta(account_id: int, body: AccountMetaUpdateIn):
 
 
 @router.get("/api/accounts")
-async def list_accounts(platform: str | None = None):
+def list_accounts(platform: str | None = None):
     from app.browser.manager import normalize_proxy
     from app.profiles import inspect_account_proxy_risk
 
@@ -305,7 +305,7 @@ async def list_accounts(platform: str | None = None):
 
 
 @router.get("/api/accounts/{account_id}/environment")
-async def account_browser_environment(account_id: int):
+def account_browser_environment(account_id: int):
     """Return redacted browser-backend diagnostics for one account."""
     if app_runtime.browser is None:
         raise HTTPException(503, "浏览器未就绪")
@@ -399,7 +399,7 @@ def _account_fingerprint_payload(account: DouyinAccount) -> dict:
 
 
 @router.get("/api/accounts/{account_id}/fingerprint")
-async def account_fingerprint(account_id: int):
+def account_fingerprint(account_id: int):
     with get_session() as session:
         account = session.get(DouyinAccount, account_id)
         if account is None:
@@ -907,7 +907,7 @@ class KeepaliveBatchIn(BaseModel):
 
 
 @router.post("/api/accounts/keepalive-all")
-async def keepalive_all_accounts(body: KeepaliveBatchIn | None = None, platform: str = "all"):
+def keepalive_all_accounts(body: KeepaliveBatchIn | None = None, platform: str = "all"):
     """将指定平台或全部有效账号加入后台保活队列，按风控错峰节律依次执行续期/同步。"""
     if app_runtime.engine is None:
         raise HTTPException(503, "监控引擎未就绪")

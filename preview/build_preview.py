@@ -294,6 +294,9 @@ def _build_files(destination: Path) -> None:
     for asset in ("appearance.js", "appearance.css", "engine-settings.js", "workspace-ui.js", "workbench.js", "workbench.css", "agent.css", "favicon.svg", "favicon.ico", "workbench.js.LEGAL.txt", "workbench-licenses.txt"):
         html = html.replace(f"/static/{asset}", f"./{asset}")
         shutil.copy2(SOURCE / asset, destination / asset)
+    chunks_src = SOURCE / "chunks"
+    if chunks_src.is_dir():
+        shutil.copytree(chunks_src, destination / "chunks", dirs_exist_ok=True)
     (destination / "index.html").write_text(html, encoding="utf-8")
     shutil.copy2(SOURCE / "app.js", destination / "app.js")
     shutil.copy2(PREVIEW / "demo-api.js", destination / "demo-api.js")

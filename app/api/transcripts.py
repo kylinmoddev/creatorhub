@@ -98,13 +98,13 @@ def _validation_http_error(exc: ValidationError) -> HTTPException:
 # ─────────────────── 设置与 ASR 连通性测试 ───────────────────
 
 @router.get("/api/transcripts/settings")
-async def get_settings_endpoint(response: Response):
+def get_settings_endpoint(response: Response):
     response.headers["Cache-Control"] = "no-store"
     return public_transcript_settings()
 
 
 @router.put("/api/transcripts/settings")
-async def put_settings_endpoint(body: dict = Body(...)):
+def put_settings_endpoint(body: dict = Body(...)):
     try:
         parsed = TranscriptSettingsUpdate.model_validate(body)
         saved = save_transcript_settings(parsed)
@@ -463,7 +463,7 @@ async def create_batch_extract_endpoint(body: BatchExtractIn):
 
 
 @router.get("/api/transcripts/batches/{batch_id:int}")
-async def get_batch_extract_endpoint(batch_id: int):
+def get_batch_extract_endpoint(batch_id: int):
     with get_session() as session:
         job = session.get(TranscriptBatchJob, batch_id)
         if not job:
@@ -526,7 +526,7 @@ def _filter_transcripts_query(
 
 
 @router.get("/api/transcripts")
-async def list_transcripts_endpoint(
+def list_transcripts_endpoint(
     platform: str = "",
     source_kind: str = "",
     source_id: int = Query(default=0, ge=0),
@@ -562,7 +562,7 @@ async def list_transcripts_endpoint(
 
 
 @router.get("/api/transcripts/{transcript_id:int}")
-async def get_transcript_endpoint(transcript_id: int):
+def get_transcript_endpoint(transcript_id: int):
     with get_session() as session:
         rec = session.get(ContentTranscript, transcript_id)
         if not rec:
@@ -616,7 +616,7 @@ async def update_transcript_endpoint(transcript_id: int, body: TranscriptEditIn)
 
 
 @router.delete("/api/transcripts/{transcript_id:int}")
-async def delete_transcript_endpoint(transcript_id: int, with_files: bool = True):
+def delete_transcript_endpoint(transcript_id: int, with_files: bool = True):
     with get_session() as session:
         rec = session.get(ContentTranscript, transcript_id)
         if not rec:
@@ -653,7 +653,7 @@ def _attachment_headers(filename: str) -> dict[str, str]:
 
 
 @router.get("/api/transcripts/{transcript_id:int}/export")
-async def export_single_transcript_endpoint(
+def export_single_transcript_endpoint(
     transcript_id: int,
     format: str = Query(default="md", pattern=r"^(txt|md|srt|json)$"),
 ):

@@ -55,7 +55,7 @@ def _work_dict(w: AccountWork) -> dict:
 
 
 @router.get("/api/account-works")
-async def list_account_works(account_id: int, limit: int = 1000):
+def list_account_works(account_id: int, limit: int = 1000):
     limit = max(1, min(int(limit or 1000), 2000))
     with get_session() as s:
         q = (select(AccountWork).where(AccountWork.account_id == account_id)
@@ -563,7 +563,7 @@ async def sync_account_works(account_id: int, async_mode: bool = False):
 
 # ─────────── 本账号数据分析(粉丝/作品/互动趋势 + 单篇作品表)───────────
 @router.get("/api/account-stats/{account_id}")
-async def account_stats(account_id: int, days: int = 30):
+def account_stats(account_id: int, days: int = 30):
     """返回该账号近 days 天的每日快照趋势 + 当前本账号作品的单篇互动明细。
     快照由引擎在账号体检/作品健康时写入(见 EngineConfig.work_health_*)。"""
     days = max(1, min(days, 180))
@@ -610,7 +610,7 @@ async def account_stats(account_id: int, days: int = 30):
 
 # ─────────── 本账号管理:作品评论(抖音直连分页 / 小红书客户端 / 快手拦截)───────────
 @router.get("/api/account-works/{work_id}/comments")
-async def list_work_comments(work_id: int, limit: int = 300,
+def list_work_comments(work_id: int, limit: int = 300,
                              q: str = "", reply_type: str = "",
                              sort: str = "latest",
                              paginate: bool = False, page: int = 1,
@@ -820,7 +820,7 @@ async def sync_work_comments(work_id: int, async_mode: bool = False):
 
 # ─────────── 本账号管理:作品弹幕(抖音创作者中心)───────────
 @router.get("/api/account-works/{work_id}/danmaku")
-async def list_work_danmaku(work_id: int, limit: int = 300):
+def list_work_danmaku(work_id: int, limit: int = 300):
     with get_session() as s:
         w = s.get(AccountWork, work_id)
         if not w:

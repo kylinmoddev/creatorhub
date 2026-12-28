@@ -214,7 +214,7 @@ def _watch_dict(
 
 
 @router.get("/api/comment-watches")
-async def list_watches(platform: str | None = None):
+def list_watches(platform: str | None = None):
     with get_session() as s:
         q = select(CommentWatch)
         if platform:
@@ -805,7 +805,7 @@ async def batch_add_watches(body: WatchBatchIn):
 
 
 @router.post("/api/comment-watches/batch-update")
-async def batch_update_watches(body: WatchBatchUpdateIn):
+def batch_update_watches(body: WatchBatchUpdateIn):
     watch_ids = list(dict.fromkeys(int(i) for i in body.ids if int(i) > 0))
     if not watch_ids:
         raise HTTPException(400, "请先选择要修改的评论监控")
@@ -880,7 +880,7 @@ async def batch_update_watches(body: WatchBatchUpdateIn):
 
 
 @router.put("/api/comment-watches/{wid}")
-async def update_watch(wid: int, body: WatchUpdate):
+def update_watch(wid: int, body: WatchUpdate):
     with get_session() as s:
         w = s.get(CommentWatch, wid)
         if not w:
@@ -980,7 +980,7 @@ class WatchBatchDeleteIn(BaseModel):
 
 
 @router.delete("/api/comment-watches/{wid}")
-async def del_watch(wid: int, with_comments: bool = False):
+def del_watch(wid: int, with_comments: bool = False):
     with get_session() as s:
         w = s.get(CommentWatch, wid)
         if not w:
@@ -997,7 +997,7 @@ async def del_watch(wid: int, with_comments: bool = False):
 
 
 @router.post("/api/comment-watches/batch-delete")
-async def batch_del_watches(body: WatchBatchDeleteIn):
+def batch_del_watches(body: WatchBatchDeleteIn):
     watch_ids = list(dict.fromkeys(int(i) for i in body.ids if int(i) > 0))
     deleted = 0
     if watch_ids:
@@ -1183,7 +1183,7 @@ async def scan_watch_now(wid: int, async_mode: bool = False):
 
 
 @router.get("/api/comments")
-async def list_comments(limit: int = 100, watch_id: int | None = None,
+def list_comments(limit: int = 100, watch_id: int | None = None,
                         aweme_id: str | None = None, platform: str | None = None,
                         group_name: str = "", tag: str = "", q: str = "",
                         ip_label: str = "",
@@ -1271,7 +1271,7 @@ def _refresh_watch_comment_counts(session, watch_ids: set[int]) -> None:
 
 
 @router.delete("/api/comments/{cmid}")
-async def del_comment(cmid: int):
+def del_comment(cmid: int):
     with get_session() as s:
         c = s.get(CommentRecord, cmid)
         if c:
@@ -1286,7 +1286,7 @@ async def del_comment(cmid: int):
 
 
 @router.post("/api/comments/batch-delete")
-async def batch_del_comments(body: contents_service.IdsIn):
+def batch_del_comments(body: contents_service.IdsIn):
     deleted = 0
     with get_session() as s:
         rows: list[CommentRecord] = []
@@ -1307,7 +1307,7 @@ async def batch_del_comments(body: contents_service.IdsIn):
 
 
 @router.delete("/api/comments")
-async def clear_comments(watch_id: int | None = None, platform: str | None = None):
+def clear_comments(watch_id: int | None = None, platform: str | None = None):
     with get_session() as s:
         q = select(CommentRecord)
         if watch_id is not None:

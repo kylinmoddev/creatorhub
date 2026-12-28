@@ -289,24 +289,76 @@ class PublishJobMixin:
             )
 
     def nudge_publish_queue(self) -> None:
-        """账号手动窗口释放后尽快唤醒待发队列，避免干等下一轮轮询。"""
+        """账号手动窗口释放或入队后尽快唤醒待发队列，避免干等下一轮轮询（跨线程安全）。"""
         if not getattr(self, "_running", False):
             return
+        wake = getattr(self, "_publish_wake_event", None)
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            bound = getattr(progress_hub, "_loop", None)
+            if bound is not None and not bound.is_closed():
+                try:
+                    if wake is not None:
+                        bound.call_soon_threadsafe(wake.set)
+                    else:
+                        bound.call_soon_threadsafe(lambda: bound.create_task(self._process_publish()))
+                except RuntimeError:
+                    pass
             return
         if not loop.is_closed():
-            loop.create_task(self._process_publish())
+            if wake is not None:
+                wake.set()
+            else:
+                loop.create_task(self._process_publish())
+
+    def _next_publish_wait_seconds(self) -> float:
+        """按最近一条待发任务的预约/风控解封时间动态计算下次唤醒秒数；无待发任务时休眠 60s 等待写库事件。"""
+        now = datetime.utcnow()
+        nearest: Optional[float] = None
+        try:
+            with get_session() as s:
+                rows = s.exec(
+                    select(PublishTask.scheduled_at, PublishTask.next_allowed_at, PublishTask.scheduled_at_is_utc)
+                    .where(PublishTask.status == "pending")
+                ).all()
+            if not rows:
+                return 60.0
+            for sched_at, next_at, is_utc in rows:
+                if sched_at and not is_utc:
+                    continue
+                deadlines = [d for d in (sched_at, next_at) if d is not None]
+                if not deadlines:
+                    return 5.0
+                due_at = max(deadlines)
+                delta = (due_at - now).total_seconds()
+                if delta <= 0:
+                    return 5.0
+                if nearest is None or delta < nearest:
+                    nearest = delta
+        except Exception:
+            return 15.0
+        if nearest is None:
+            return 60.0
+        return max(1.0, min(60.0, nearest))
 
     async def _poll_publish_queue(self):
+        wake = getattr(self, "_publish_wake_event", None)
+        if wake is None:
+            wake = asyncio.Event()
+            self._publish_wake_event = wake
         while self._running:
+            wake.clear()
             try:
                 await self._process_publish()
                 self._last_publish_tick_at = datetime.utcnow()
             except Exception:
                 log.exception("预约发布队列检查失败")
-            await asyncio.sleep(15)
+            wait_s = self._next_publish_wait_seconds()
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=wait_s)
+            except asyncio.TimeoutError:
+                pass
 
     async def _process_publish(self):
         if not self._running:

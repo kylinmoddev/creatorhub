@@ -1,19 +1,20 @@
-import React, { useState, useEffect, useLayoutEffect, useRef } from "react";
+import React, { Suspense, lazy, useState, useEffect, useLayoutEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { createPortal, flushSync } from "react-dom";
 import { Sheet, ActionMenu, Tabs, Icon } from "./ui/primitives";
 import { installMotion, reveal, selectionMarker } from "./ui/motion";
 import { AnnouncementCenter } from "./announcements";
-import { AgentAssistant } from "./agent";
 import { MatrixOverviewCommand } from "./matrix/overview-command";
-import { AccountMatrixCenter } from "./matrix/account-matrix";
-import { MediaHubGallery } from "./matrix/media-hub";
-import { HubMatrixDashboard } from "./matrix/hub-matrix";
-import { WorkGrowthMonitor } from "./matrix/growth-monitor";
-import { FeedCollectionsCenter } from "./matrix/feed-collections";
-import { MatrixBatchPublisher } from "./matrix/matrix-publish";
-import { LinkConverterStudio } from "./matrix/link-converter";
 import { PF_MAP } from "./matrix/constants";
+
+const AgentAssistant = lazy(() => import("./agent").then(m => ({ default: m.AgentAssistant })));
+const AccountMatrixCenter = lazy(() => import("./matrix/account-matrix").then(m => ({ default: m.AccountMatrixCenter })));
+const MediaHubGallery = lazy(() => import("./matrix/media-hub").then(m => ({ default: m.MediaHubGallery })));
+const HubMatrixDashboard = lazy(() => import("./matrix/hub-matrix").then(m => ({ default: m.HubMatrixDashboard })));
+const WorkGrowthMonitor = lazy(() => import("./matrix/growth-monitor").then(m => ({ default: m.WorkGrowthMonitor })));
+const FeedCollectionsCenter = lazy(() => import("./matrix/feed-collections").then(m => ({ default: m.FeedCollectionsCenter })));
+const MatrixBatchPublisher = lazy(() => import("./matrix/matrix-publish").then(m => ({ default: m.MatrixBatchPublisher })));
+const LinkConverterStudio = lazy(() => import("./matrix/link-converter").then(m => ({ default: m.LinkConverterStudio })));
 
 const $ = id => document.getElementById(id);
 const bridge = window.CreatorHubBridge;
@@ -402,6 +403,8 @@ window.CreatorHubWorkbench = {
 
 function App() {
   const [ctx, setContext] = useState(context);
+  const [visitedTabs, setVisitedTabs] = useState(() => new Set([context().tab]));
+  const [agentReady, setAgentReady] = useState(() => context().tab === "agent");
   const [composer, setComposer] = useState(null);
   const [account, setAccount] = useState(null);
   const [accountsVersion, setAccountsVersion] = useState(0);
@@ -446,6 +449,36 @@ function App() {
     };
   }, []);
   useLayoutEffect(() => { sheetOpen = !!(composer || account); return () => { sheetOpen = false; }; }, [composer, account]);
+  useEffect(() => {
+    setVisitedTabs(prev => {
+      if (prev.has(ctx.tab)) return prev;
+      const next = new Set(prev);
+      next.add(ctx.tab);
+      return next;
+    });
+    if (ctx.tab === "agent") setAgentReady(true);
+  }, [ctx.tab]);
+  useEffect(() => {
+    if (agentReady) return;
+    const wakeAgent = () => setAgentReady(true);
+    if (!window.CreatorHubOpenAssistant) {
+      window.CreatorHubOpenAssistant = () => {
+        setAgentReady(true);
+        setTimeout(() => window.dispatchEvent(new Event("creatorhub:assistant:open")), 60);
+      };
+    }
+    window.addEventListener("creatorhub:assistant:open", wakeAgent);
+    window.addEventListener("creatorhub:assistant:diagnose", wakeAgent);
+    const idleId = typeof window.requestIdleCallback === "function"
+      ? window.requestIdleCallback(wakeAgent, { timeout: 900 })
+      : setTimeout(wakeAgent, 400);
+    return () => {
+      window.removeEventListener("creatorhub:assistant:open", wakeAgent);
+      window.removeEventListener("creatorhub:assistant:diagnose", wakeAgent);
+      if (typeof window.cancelIdleCallback === "function") window.cancelIdleCallback(idleId);
+      else clearTimeout(idleId);
+    };
+  }, [agentReady]);
   useEffect(() => { if (oldPlatform.current !== ctx.platform) { setSummary(null); oldPlatform.current = ctx.platform; } }, [ctx.platform]);
   useLayoutEffect(() => {
     if (account && previousAccount.current && account !== previousAccount.current) reveal(inspector.current, "x", Number(account) > Number(previousAccount.current) ? 1 : -1);
@@ -503,14 +536,14 @@ function App() {
     {createPortal(showConnection && <div className="wb-connection" role="status"><Icon name={!online ? "offline" : "alert"} /><span><b>{!online ? "当前离线" : "部分数据刷新失败"}</b> · 已保留输入与已加载的记录；提交前请确认连接恢复。</span>
       <button className="ghost sm" onClick={retry} disabled={!online || retrying}>{retrying ? "正在重试…" : "重新加载"}</button></div>, connectionTarget)}
     {createPortal(<MatrixOverviewCommand ctx={ctx} />, overviewTarget)}
-    {accountMatrixTarget && createPortal(<AccountMatrixCenter ctx={ctx} />, accountMatrixTarget)}
-    {mediaHubTarget && createPortal(<MediaHubGallery ctx={ctx} />, mediaHubTarget)}
-    {hubMatrixTarget && createPortal(<HubMatrixDashboard ctx={ctx} />, hubMatrixTarget)}
-    {growthMonitorTarget && createPortal(<WorkGrowthMonitor ctx={ctx} />, growthMonitorTarget)}
-    {feedCollectionsTarget && createPortal(<FeedCollectionsCenter ctx={ctx} />, feedCollectionsTarget)}
-    {matrixPublishTarget && createPortal(<MatrixBatchPublisher ctx={ctx} />, matrixPublishTarget)}
-    {linkConvertTarget && createPortal(<LinkConverterStudio ctx={ctx} />, linkConvertTarget)}
-    {createPortal(<AgentAssistant page={ctx} pageTarget={agentPageTarget} />, $("agent-root"))}
+    {accountMatrixTarget && visitedTabs.has("accounts") && createPortal(<Suspense fallback={null}><AccountMatrixCenter ctx={ctx} /></Suspense>, accountMatrixTarget)}
+    {mediaHubTarget && visitedTabs.has("media-hub") && createPortal(<Suspense fallback={null}><MediaHubGallery ctx={ctx} /></Suspense>, mediaHubTarget)}
+    {hubMatrixTarget && visitedTabs.has("hub") && createPortal(<Suspense fallback={null}><HubMatrixDashboard ctx={ctx} /></Suspense>, hubMatrixTarget)}
+    {growthMonitorTarget && visitedTabs.has("growth-monitor") && createPortal(<Suspense fallback={null}><WorkGrowthMonitor ctx={ctx} /></Suspense>, growthMonitorTarget)}
+    {feedCollectionsTarget && visitedTabs.has("feed-collections") && createPortal(<Suspense fallback={null}><FeedCollectionsCenter ctx={ctx} /></Suspense>, feedCollectionsTarget)}
+    {matrixPublishTarget && visitedTabs.has("publish") && createPortal(<Suspense fallback={null}><MatrixBatchPublisher ctx={ctx} /></Suspense>, matrixPublishTarget)}
+    {linkConvertTarget && visitedTabs.has("link-convert") && createPortal(<Suspense fallback={null}><LinkConverterStudio ctx={ctx} /></Suspense>, linkConvertTarget)}
+    {(agentReady || visitedTabs.has("agent")) && createPortal(<Suspense fallback={null}><AgentAssistant page={ctx} pageTarget={agentPageTarget} /></Suspense>, $("agent-root"))} 
     {createPortal(<PublishPreview revision={previewVersion} contextVersion={`${ctx.platform}/${accountsVersion}`} />, previewTarget)}
     {rows.map(row => { const slot = row.querySelector("[data-account-menu]");
       return slot && createPortal(<ActionMenu label={`${row.querySelector('[data-account-detail]')?.textContent.trim()}的更多操作`}

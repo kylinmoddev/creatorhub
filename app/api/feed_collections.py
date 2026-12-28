@@ -372,7 +372,7 @@ async def feed_task_capabilities():
 
 
 @router.get("/api/feed-tasks/summary")
-async def feed_summary(platform: str = ""):
+def feed_summary(platform: str = ""):
     pf = str(platform or "").strip().lower()
     if pf == "all":
         pf = ""
@@ -419,7 +419,7 @@ async def feed_summary(platform: str = ""):
 
 
 @router.get("/api/feed-tasks")
-async def list_feed_tasks(
+def list_feed_tasks(
     platform: str = "",
     page: int | None = None,
     page_size: int = 20,
@@ -527,7 +527,7 @@ def _ensure_feed_task_account_active(s, task: FeedCollectionTask, *, action: str
 
 
 @router.patch("/api/feed-tasks/{task_id}")
-async def update_feed_task(task_id: int, body: FeedTaskUpdateIn):
+def update_feed_task(task_id: int, body: FeedTaskUpdateIn):
     with get_session() as s:
         task = s.get(FeedCollectionTask, task_id)
         if not task:
@@ -567,7 +567,7 @@ async def update_feed_task(task_id: int, body: FeedTaskUpdateIn):
 
 
 @router.post("/api/feed-tasks/{task_id}/toggle")
-async def toggle_feed_task(task_id: int):
+def toggle_feed_task(task_id: int):
     """暂停或恢复推荐流采集任务（恢复时清除自动风控暂停标记并重置连败计数）。"""
     with get_session() as s:
         task = s.get(FeedCollectionTask, task_id)
@@ -597,7 +597,7 @@ async def toggle_feed_task(task_id: int):
 
 
 @router.delete("/api/feed-tasks/{task_id}")
-async def delete_feed_task(task_id: int):
+def delete_feed_task(task_id: int):
     with get_session() as s:
         task = s.get(FeedCollectionTask, task_id)
         if not task:
@@ -854,7 +854,7 @@ async def feed_works_insights(
 
 
 @router.get("/api/feed-works")
-async def list_feed_works(
+def list_feed_works(
     platform: str = "",
     task_id: int | None = None,
     account_id: int | None = None,
@@ -950,7 +950,7 @@ async def list_feed_works(
 
 
 @router.post("/api/feed-works/{work_id}/track-growth")
-async def track_feed_work_growth(work_id: int):
+def track_feed_work_growth(work_id: int):
     """一键将首页推荐流发现的高潜作品转入「作品增长监控」，持续追踪点赞/评论/收藏增速。"""
     with get_session() as s:
         work = s.get(FeedWork, work_id)
@@ -1041,7 +1041,7 @@ async def track_feed_work_growth(work_id: int):
 
 
 @router.get("/api/feed-works/{work_id}/discoveries")
-async def list_feed_work_discoveries(
+def list_feed_work_discoveries(
     work_id: int,
     page: int = 1,
     page_size: int = 20,
@@ -1111,7 +1111,7 @@ async def feed_work_cover(work_id: int):
 
 
 @router.get("/api/feed-works/{work_id}/media")
-async def feed_work_media(work_id: int):
+def feed_work_media(work_id: int):
     with get_session() as s:
         row = s.get(FeedWork, work_id)
         if not row:
@@ -1156,7 +1156,7 @@ async def feed_work_media(work_id: int):
 
 
 @router.api_route("/api/feed-works/{work_id}/local-media/{media_index}", methods=["GET", "HEAD"])
-async def feed_work_local_media(work_id: int, media_index: int):
+def feed_work_local_media(work_id: int, media_index: int):
     with get_session() as s:
         row = s.get(FeedWork, work_id)
         if not row:
@@ -1234,7 +1234,7 @@ def _delete_work_rows(session, work_ids: list[int], *, with_file: bool) -> int:
 
 
 @router.delete("/api/feed-works/{work_id}")
-async def delete_feed_work(work_id: int, with_file: bool = False):
+def delete_feed_work(work_id: int, with_file: bool = False):
     with get_session() as s:
         if s.get(FeedWork, work_id) is None:
             raise HTTPException(404, "推荐流作品不存在")
@@ -1243,7 +1243,7 @@ async def delete_feed_work(work_id: int, with_file: bool = False):
 
 
 @router.post("/api/feed-works/batch-delete")
-async def batch_delete_feed_works(body: FeedBatchDeleteIn):
+def batch_delete_feed_works(body: FeedBatchDeleteIn):
     ids = [int(x) for x in (body.work_ids or []) if int(x or 0) > 0]
     if not ids:
         raise HTTPException(400, "请先勾选要删除的记录")

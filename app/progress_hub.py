@@ -93,6 +93,10 @@ class ProgressHub:
         self._cancels: dict[str, Callable[[], Any]] = {}
         self._subscribers: set[asyncio.Queue] = set()
         self._flush_handles: dict[str, asyncio.TimerHandle] = {}
+        self._db_wake_callbacks: list[Callable[[set[str]], Any]] = []
+        self._pending_db_tables: set[str] = set()
+        self._pending_db_seq: int = 0
+        self._db_emit_handle: asyncio.TimerHandle | None = None
         self._seq: int = 0
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
@@ -407,6 +411,61 @@ class ProgressHub:
         """向全部在线客户端广播轻量业务通知（如单行账号/任务变更，避免整表轮询）。"""
         self._enqueue_event("event", {"name": event_name, "payload": payload})
 
+    def register_db_wake(self, callback: Callable[[set[str]], Any]) -> Callable[[], None]:
+        """注册数据库写提交即时唤醒回调（用于事件驱动调度引擎、Webhook 与媒体清理协程）。"""
+        with self._lock:
+            if callback not in self._db_wake_callbacks:
+                self._db_wake_callbacks.append(callback)
+
+        def _unregister() -> None:
+            with self._lock:
+                try:
+                    self._db_wake_callbacks.remove(callback)
+                except ValueError:
+                    pass
+
+        return _unregister
+
+    def notify_db_changed(self, seq: int, tables: set[str] | list[str]) -> None:
+        """事务提交后立即唤醒后台调度器，并以 120ms 窗口合并向在线 SSE 客户端广播 db.changed。"""
+        table_set = {str(t) for t in (tables or ()) if t}
+        if not table_set:
+            return
+        with self._lock:
+            callbacks = list(self._db_wake_callbacks)
+            self._pending_db_tables.update(table_set)
+            self._pending_db_seq = max(self._pending_db_seq, int(seq or 0))
+        loop = self._capture_loop()
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._on_db_changed_loop, callbacks, table_set)
+        except RuntimeError:
+            pass
+
+    def _on_db_changed_loop(self, callbacks: list[Callable[[set[str]], Any]], table_set: set[str]) -> None:
+        for cb in callbacks:
+            try:
+                cb(table_set)
+            except Exception:
+                pass
+        with self._lock:
+            if not self._subscribers:
+                self._pending_db_tables.clear()
+                return
+            if self._db_emit_handle is None:
+                loop = asyncio.get_running_loop()
+                self._db_emit_handle = loop.call_later(0.12, self._flush_db_changed_on_loop)
+
+    def _flush_db_changed_on_loop(self) -> None:
+        with self._lock:
+            self._db_emit_handle = None
+            tables = sorted(self._pending_db_tables)
+            self._pending_db_tables.clear()
+            seq = self._pending_db_seq
+        if tables:
+            self._deliver_on_loop("event", {"name": "db.changed", "payload": {"seq": seq, "tables": tables}})
+
     def _schedule_broadcast(self, task_key: str, snapshot: dict[str, Any], *, force_now: bool) -> None:
         loop = self._capture_loop()
         if loop is None or loop.is_closed():
@@ -537,6 +596,14 @@ class ProgressHub:
 
     def shutdown(self) -> None:
         with self._lock:
+            if self._db_emit_handle is not None:
+                try:
+                    self._db_emit_handle.cancel()
+                except Exception:
+                    pass
+                self._db_emit_handle = None
+            self._pending_db_tables.clear()
+            self._db_wake_callbacks.clear()
             for handle in self._flush_handles.values():
                 try:
                     handle.cancel()

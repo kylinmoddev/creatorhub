@@ -34,7 +34,7 @@ router = APIRouter()
 
 
 @router.get("/api/browser-backends")
-async def list_browser_backends():
+def list_browser_backends():
     if app_runtime.browser is None:
         raise HTTPException(503, "浏览器未就绪")
     return app_runtime.browser.backend_catalog()
@@ -131,7 +131,7 @@ class BrowserRuntimeUpdateIn(BaseModel):
 
 
 @router.get("/api/browser-runtimes")
-async def list_browser_runtimes():
+def list_browser_runtimes():
     roots = browser_runtimes_service._browser_runtime_scan_roots()
     with get_session() as session:
         rows = session.exec(select(BrowserRuntime).order_by(
@@ -468,7 +468,7 @@ class AdsPowerImportIn(BaseModel):
 
 
 @router.get("/api/external-browsers/adspower/config")
-async def get_adspower_browser_config():
+def get_adspower_browser_config():
     return public_adspower_config(app_runtime.cfg)
 
 

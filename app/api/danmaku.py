@@ -156,7 +156,7 @@ def _danmaku_watch_dict(
 
 
 @router.get("/api/danmaku-watches")
-async def list_danmaku_watches(platform: str | None = None):
+def list_danmaku_watches(platform: str | None = None):
     with get_session() as s:
         q = select(DanmakuWatch).order_by(DanmakuWatch.id.desc())
         if platform:
@@ -330,7 +330,7 @@ async def add_danmaku_watch(body: DanmakuWatchIn):
 
 
 @router.put("/api/danmaku-watches/{wid}")
-async def update_danmaku_watch(wid: int, body: DanmakuWatchUpdate):
+def update_danmaku_watch(wid: int, body: DanmakuWatchUpdate):
     with get_session() as s:
         watch = s.get(DanmakuWatch, wid)
         if not watch:
@@ -446,7 +446,7 @@ class DanmakuWatchBatchDeleteIn(BaseModel):
 
 
 @router.delete("/api/danmaku-watches/{wid}")
-async def delete_danmaku_watch(wid: int, with_records: bool = False):
+def delete_danmaku_watch(wid: int, with_records: bool = False):
     with get_session() as s:
         watch = s.get(DanmakuWatch, wid)
         if not watch:
@@ -465,7 +465,7 @@ async def delete_danmaku_watch(wid: int, with_records: bool = False):
 
 
 @router.post("/api/danmaku-watches/batch-delete")
-async def batch_delete_danmaku_watches(body: DanmakuWatchBatchDeleteIn):
+def batch_delete_danmaku_watches(body: DanmakuWatchBatchDeleteIn):
     watch_ids = list(dict.fromkeys(int(i) for i in body.ids if int(i) > 0))
     deleted = 0
     records_deleted = 0
@@ -622,7 +622,7 @@ async def scan_danmaku_watch_now(wid: int, async_mode: bool = False):
 
 
 @router.get("/api/danmaku")
-async def list_danmaku(limit: int = 100, watch_id: int | None = None,
+def list_danmaku(limit: int = 100, watch_id: int | None = None,
                        aweme_id: str | None = None, platform: str | None = None,
                        group_name: str = "", tag: str = "", q: str = "",
                        min_video_time_ms: int = 0, max_video_time_ms: int = 0,
@@ -695,7 +695,7 @@ async def list_danmaku(limit: int = 100, watch_id: int | None = None,
 
 
 @router.delete("/api/danmaku/{did}")
-async def delete_danmaku(did: int):
+def delete_danmaku(did: int):
     with get_session() as s:
         row = s.get(DanmakuRecord, did)
         if row:
@@ -705,7 +705,7 @@ async def delete_danmaku(did: int):
 
 
 @router.post("/api/danmaku/batch-delete")
-async def batch_delete_danmaku(body: contents_service.IdsIn):
+def batch_delete_danmaku(body: contents_service.IdsIn):
     deleted = 0
     with get_session() as s:
         for did in body.ids:
@@ -718,7 +718,7 @@ async def batch_delete_danmaku(body: contents_service.IdsIn):
 
 
 @router.delete("/api/danmaku")
-async def clear_danmaku(watch_id: int | None = None, platform: str | None = None):
+def clear_danmaku(watch_id: int | None = None, platform: str | None = None):
     with get_session() as s:
         q = select(DanmakuRecord)
         if watch_id is not None:
